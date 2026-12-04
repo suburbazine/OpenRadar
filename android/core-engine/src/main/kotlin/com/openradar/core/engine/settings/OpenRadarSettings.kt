@@ -1,0 +1,273 @@
+package com.openradar.core.engine.settings
+
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+
+@Serializable
+enum class ThemeMode {
+    AUTO_SUN,
+    NIGHT,
+    DAY,
+}
+
+@Serializable
+enum class UnitSystem {
+    IMPERIAL, // MPH, miles, feet
+    METRIC,   // KM/H, km, meters
+}
+
+@Serializable
+enum class BackButtonAction {
+    ASK,
+    BACKGROUND,
+    PIP,
+    SHUTDOWN,
+}
+
+@Serializable
+enum class DetectorDriverMode {
+    UNIDEN_BLE,
+    VALENTINE_V1G2_BLE,
+    STANDALONE,
+}
+
+@Serializable
+enum class FrequencyRuleAction {
+    MUTE,
+    LOCKOUT,
+    PRIORITIZE,
+}
+
+@Serializable
+data class FrequencyRule(
+    val id: String,
+    val label: String,
+    val bandName: String, // "X", "K", "KA", "MRCD", "MRCT"
+    val minFreqMhz: Double,
+    val maxFreqMhz: Double,
+    val action: FrequencyRuleAction = FrequencyRuleAction.MUTE,
+    val enabled: Boolean = true,
+)
+
+@Serializable
+enum class AudioStreamMode {
+    NAVIGATION,
+    MEDIA,
+    ALARM,
+    NOTIFICATION,
+}
+
+@Serializable
+enum class ToneProfile {
+    TACTICAL,
+    UNIDEN_CLASSIC,
+    MINIMAL_CHIME,
+}
+
+@Serializable
+data class MapDisplaySettings(
+    val themeMode: ThemeMode = ThemeMode.NIGHT,
+    val unitSystem: UnitSystem = UnitSystem.IMPERIAL,
+    val keepScreenOn: Boolean = true,
+    val showRangeRings: Boolean = true,
+    val rangeRingMiles: List<Double> = listOf(0.5, 1.0, 2.0),
+    val mapTiltDeg: Float = 38f,
+    val zoomBias: Float = 0f,
+    val speedingAlertOffsetMph: Int = 10,
+    val showRiskScoreGauge: Boolean = true,
+    val showStreetName: Boolean = true,
+    val topLeftOverlayClearanceDp: Int = 52, // Clears StingerLauncher 800x480 clock pill
+    val backButtonAction: BackButtonAction = BackButtonAction.ASK,
+    val terrainOverlayEnabled: Boolean = true,
+    val weatherOverlayEnabled: Boolean = false,
+    val heatmapOverlayEnabled: Boolean = true,
+)
+
+@Serializable
+data class AlertFilterSettings(
+    val activationSpeedMph: Int = 0, // Suppresses non-critical alerts below this speed (0 = always alert)
+    val policeRangeMiles: Double = 5.0,
+    val cameraRangeMiles: Double = 2.0,
+    val aircraftRangeMiles: Double = 8.0,
+    val aheadConeDegrees: Double = 60.0,
+    val maxReportAgeMinutes: Int = 45,
+    val alertPolice: Boolean = true,
+    val alertPoliceOpposite: Boolean = true,
+    val alertCameras: Boolean = true,
+    val alertAlprCameras: Boolean = true,
+    val alertAircraft: Boolean = true,
+    val patrolAircraftOnly: Boolean = true,
+    val maxAircraftAltitudeFt: Int = 5_500,
+    val alertHazards: Boolean = true,
+    val alertAccidents: Boolean = true,
+    val alertAnimals: Boolean = true,
+    val alertPotholes: Boolean = false,
+    val aircraftWatchlist: List<String> = emptyList(),
+    val aircraftBlocklist: List<String> = emptyList(),
+)
+
+@Serializable
+data class DetectorSettings(
+    val driverMode: DetectorDriverMode = DetectorDriverMode.UNIDEN_BLE,
+    val quietRideSpeedMph: Int = 25, // Software auto-mute below this speed for non-Laser bogeys
+    val autoLockoutEnabled: Boolean = true,
+    val autoLockoutRadiusMeters: Double = 250.0,
+    val autoLockoutPasses: Int = 3,
+    val v1DarkModeOnConnect: Boolean = false,
+    val autoMuteKaLockoutsAllowed: Boolean = false, // Always false by default for safety
+    val frequencyRules: List<FrequencyRule> = defaultFrequencyRules(),
+) {
+    companion object {
+        fun defaultFrequencyRules(): List<FrequencyRule> = listOf(
+            FrequencyRule(
+                id = "bsm_k_honda",
+                label = "Common K-Band BSM Filter (24.195–24.205)",
+                bandName = "K",
+                minFreqMhz = 24_195.0,
+                maxFreqMhz = 24_205.0,
+                action = FrequencyRuleAction.MUTE,
+                enabled = false,
+            ),
+            FrequencyRule(
+                id = "ka_347_priority",
+                label = "Prioritize Ka 34.7 GHz (Stalker)",
+                bandName = "KA",
+                minFreqMhz = 34_600.0,
+                maxFreqMhz = 34_800.0,
+                action = FrequencyRuleAction.PRIORITIZE,
+                enabled = true,
+            ),
+        )
+    }
+}
+
+@Serializable
+data class AudioSettings(
+    val masterMuted: Boolean = false,
+    val volumeGain: Float = 0.85f,
+    val streamMode: AudioStreamMode = AudioStreamMode.NAVIGATION,
+    val toneProfile: ToneProfile = ToneProfile.TACTICAL,
+    val duckMusicOnCritical: Boolean = true,
+    val dynamicBeeperEnabled: Boolean = true,
+    val ttsEnabled: Boolean = true,
+    val ttsSpeakFrequency: Boolean = true,
+    val ttsSpeakDistance: Boolean = true,
+    val visualScreenFlashOnCritical: Boolean = true,
+    val vibrateOnCritical: Boolean = true,
+)
+
+@Serializable
+data class AutomationSettings(
+    val directRaceBoxBleEnabled: Boolean = true,
+    val autoStartOnBluetooth: Boolean = false,
+    val autoStartBluetoothDeviceName: String = "",
+    val launchFloatingHudOnBackground: Boolean = false,
+    val customExCamPath: String = "",
+)
+
+@Serializable
+data class SettingsProfile(
+    val id: String,
+    val name: String,
+    val triggerBluetoothName: String? = null,
+    val triggerAndroidAuto: Boolean = false,
+    val display: MapDisplaySettings = MapDisplaySettings(),
+    val alerts: AlertFilterSettings = AlertFilterSettings(),
+    val detector: DetectorSettings = DetectorSettings(),
+    val audio: AudioSettings = AudioSettings(),
+)
+
+@Serializable
+data class AlertHistoryEntry(
+    val id: String,
+    val timestampMs: Long,
+    val kind: String,
+    val severity: String,
+    val title: String,
+    val subtitle: String,
+    val lat: Double,
+    val lon: Double,
+    val speedMph: Int,
+)
+
+@Serializable
+data class LocalSightingRecord(
+    val lat: Double,
+    val lon: Double,
+    val kind: String,
+    val epochMs: Long,
+    val hourOfDay: Int,
+    val dayOfWeek: Int, // 1=Sun..7=Sat
+)
+
+@Serializable
+data class OpenRadarSettings(
+    val schemaVersion: Int = 1,
+    val activeProfileId: String = "default",
+    val display: MapDisplaySettings = MapDisplaySettings(),
+    val alerts: AlertFilterSettings = AlertFilterSettings(),
+    val detector: DetectorSettings = DetectorSettings(),
+    val audio: AudioSettings = AudioSettings(),
+    val automation: AutomationSettings = AutomationSettings(),
+    val profiles: List<SettingsProfile> = defaultProfiles(),
+) {
+    companion object {
+        fun defaultProfiles(): List<SettingsProfile> = listOf(
+            SettingsProfile(
+                id = "highway_cruise",
+                name = "Highway Cruise",
+                alerts = AlertFilterSettings(
+                    activationSpeedMph = 35,
+                    policeRangeMiles = 6.0,
+                    aircraftRangeMiles = 10.0,
+                    alertPotholes = false,
+                ),
+                detector = DetectorSettings(quietRideSpeedMph = 35),
+            ),
+            SettingsProfile(
+                id = "city_stealth",
+                name = "City Stealth",
+                alerts = AlertFilterSettings(
+                    activationSpeedMph = 20,
+                    policeRangeMiles = 2.0,
+                    cameraRangeMiles = 1.5,
+                    alertAircraft = false,
+                    alertPotholes = true,
+                ),
+                detector = DetectorSettings(quietRideSpeedMph = 25),
+                audio = AudioSettings(dynamicBeeperEnabled = false, toneProfile = ToneProfile.MINIMAL_CHIME),
+            ),
+            SettingsProfile(
+                id = "max_awareness",
+                name = "Max Awareness",
+                alerts = AlertFilterSettings(
+                    activationSpeedMph = 0,
+                    policeRangeMiles = 8.0,
+                    cameraRangeMiles = 3.0,
+                    aircraftRangeMiles = 12.0,
+                    patrolAircraftOnly = false,
+                    alertPotholes = true,
+                ),
+                detector = DetectorSettings(quietRideSpeedMph = 0),
+                audio = AudioSettings(volumeGain = 0.95f, dynamicBeeperEnabled = true),
+            ),
+        )
+    }
+}
+
+object SettingsCodec {
+    private val json = Json {
+        ignoreUnknownKeys = true
+        isLenient = true
+        prettyPrint = true
+        encodeDefaults = true
+    }
+
+    fun stripBom(raw: String): String = raw.removePrefix("\uFEFF").trim()
+
+    fun parse(rawJson: String): Result<OpenRadarSettings> = runCatching {
+        json.decodeFromString<OpenRadarSettings>(stripBom(rawJson))
+    }
+
+    fun encode(settings: OpenRadarSettings): String = json.encodeToString(settings)
+}

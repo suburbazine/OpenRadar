@@ -83,7 +83,7 @@ class AdsbAndCrowdsourcedTests {
         assertEquals(2, alerts.size)
         assertEquals(ThreatKind.POLICE, alerts[0].kind)
         assertTrue(alerts[0].title.contains("Police Hidden"))
-        assertEquals(ThreatKind.HAZARD, alerts[1].kind)
+        assertEquals(ThreatKind.STOPPED_VEHICLE, alerts[1].kind)
         assertTrue(alerts[1].title.contains("Stopped Vehicle"))
     }
 

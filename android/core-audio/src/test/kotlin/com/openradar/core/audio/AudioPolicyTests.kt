@@ -47,4 +47,21 @@ class AudioPolicyTests {
         assertTrue(pcm.size > 2_000)
         assertTrue(pcm.any { it > 5_000 })
     }
+
+    @Test
+    fun dynamicBeeperAcceleratesWithSignalStrengthAndRespectsToneProfiles() {
+        val policy = AlertAudioPolicy()
+        val cfg = com.openradar.core.engine.settings.AudioSettings(
+            dynamicBeeperEnabled = true,
+            toneProfile = com.openradar.core.engine.settings.ToneProfile.UNIDEN_CLASSIC,
+        )
+        val weak = policy.planDynamicBeep(strength = 2, isCriticalBand = true, nowMs = 1_000L, audioSettings = cfg)
+        assertNotNull(weak)
+        // Too soon for strength=2 (~776ms cadence)
+        assertNull(policy.planDynamicBeep(strength = 2, isCriticalBand = true, nowMs = 1_300L, audioSettings = cfg))
+        // Strength=8 (~164ms cadence) triggers immediately at +220ms
+        val strong = policy.planDynamicBeep(strength = 8, isCriticalBand = true, nowMs = 1_250L, audioSettings = cfg)
+        assertNotNull(strong)
+        assertTrue(strong!!.freqHz > weak!!.freqHz)
+    }
 }

@@ -3,13 +3,19 @@ package com.openradar.app.ui.hud
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -19,10 +25,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
@@ -37,15 +41,13 @@ import androidx.compose.material.icons.filled.Terrain
 import androidx.compose.material.icons.filled.WaterDrop
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -67,16 +69,23 @@ import androidx.compose.ui.window.Dialog
 import com.openradar.app.engine.RadarEngineController
 import com.openradar.app.overlay.FloatingHudService
 import com.openradar.app.ui.map.LockstepMapSurface
-import com.openradar.core.data.ManifestLoadState
+import com.openradar.app.ui.obsidian.Obsidian
+import com.openradar.app.ui.settings.ObsidianSettingsStudio
 import com.openradar.core.engine.model.EngineState
 import com.openradar.core.engine.model.GpsHealthState
+import com.openradar.core.engine.model.MPS_TO_KPH
 import com.openradar.core.engine.model.MPS_TO_MPH
+import com.openradar.core.engine.model.MapThreat
+import com.openradar.core.engine.model.ThreatKind
+import com.openradar.core.engine.model.ThreatSeverity
+import com.openradar.core.engine.settings.BackButtonAction
 import com.openradar.core.engine.viewport.HudLayoutMode
 import com.openradar.core.engine.viewport.ViewportCenteringSolver
-import com.openradar.core.radar.DetectorStatus
 import com.openradar.core.radar.RadarBand
 import com.openradar.core.radar.RadarBogey
 import com.openradar.core.radar.RadarDirection
+import kotlinx.coroutines.delay
+import java.util.Locale
 import kotlin.math.roundToInt
 
 private val PanelBg = Color(0xE60B111C)
@@ -91,24 +100,44 @@ private val TextMuted = Color(0xFF94A3B8)
 @Composable
 fun TacticalHudScreen(
     controller: RadarEngineController,
+    onMoveToBackground: () -> Unit = {},
+    onEnterPip: () -> Unit = {},
+    onShutdownApp: () -> Unit = {},
+    onLaunchWaze: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val engineState by controller.engineState.collectAsState()
+    val settings by controller.settings.collectAsState()
     val manifestState by controller.manifestState.collectAsState()
     val detectorStatus by controller.detectorStatus.collectAsState()
-    val unidenBleEnabled by controller.unidenBleEnabled.collectAsState()
-    val directBleEnabled by controller.directRaceBoxBleEnabled.collectAsState()
-    val simulationEnabled by controller.simulationEnabled.collectAsState()
-    val externalBridgeDetected by controller.externalBridgeDetected.collectAsState()
-    val lockoutCount by controller.lockoutCount.collectAsState()
     val resolvedWeatherUrl by controller.resolvedWeatherTileUrl.collectAsState()
     val floatingHudRunning by controller.floatingHudRunning.collectAsState()
 
     var manualZoomDelta by remember { mutableFloatStateOf(0f) }
     var recenterNonce by remember { mutableIntStateOf(0) }
     var freePanMode by remember { mutableStateOf(false) }
-    var showSettingsDialog by remember { mutableStateOf(false) }
+    var showSettingsStudio by remember { mutableStateOf(false) }
+    var showBackDialog by remember { mutableStateOf(false) }
+    var showFlashFrame by remember { mutableStateOf(false) }
+
+    // Brief 900ms crimson cockpit flash when a CRITICAL threat triggers
+    LaunchedEffect(engineState.criticalFlashEpochMs) {
+        if (engineState.criticalFlashEpochMs > 0L && settings.audio.visualScreenFlashOnCritical) {
+            showFlashFrame = true
+            delay(900L)
+            showFlashFrame = false
+        }
+    }
+
+    BackHandler(enabled = !showSettingsStudio) {
+        when (settings.display.backButtonAction) {
+            BackButtonAction.ASK -> showBackDialog = true
+            BackButtonAction.BACKGROUND -> onMoveToBackground()
+            BackButtonAction.PIP -> onEnterPip()
+            BackButtonAction.SHUTDOWN -> onShutdownApp()
+        }
+    }
 
     val activeStyleUri = if (engineState.darkTheme) {
         manifestState.manifest.basemap.styleNightUrl
@@ -135,7 +164,7 @@ fun TacticalHudScreen(
             ViewportCenteringSolver.resolveLayout(maxWidth.value, maxHeight.value)
         }
 
-        // 1. Full-bleed 60 FPS Lockstep MapLibre Surface (true visible-viewport centered)
+        // 1. Full-bleed 60 FPS Lockstep MapLibre Surface
         LockstepMapSurface(
             controller = controller,
             engineState = engineState,
@@ -146,6 +175,8 @@ fun TacticalHudScreen(
             weatherMaxZoom = manifestState.manifest.weather?.maxZoom ?: 7,
             heatmapUrl = manifestState.manifest.heatmap?.urlTemplate,
             heatmapOpacity = manifestState.manifest.heatmap?.opacity ?: 0.55f,
+            mapTiltDeg = settings.display.mapTiltDeg,
+            zoomBias = settings.display.zoomBias,
             manualZoomDelta = manualZoomDelta,
             recenterNonce = recenterNonce,
             onFreePanChanged = { freePanMode = it },
@@ -159,9 +190,12 @@ fun TacticalHudScreen(
                     state = engineState,
                     railWidthDp = layoutSpec.railWidthDp,
                     dense = layoutSpec.denseTypography,
+                    topClearanceDp = settings.display.topLeftOverlayClearanceDp,
+                    speedingOffset = settings.display.speedingAlertOffsetMph,
+                    showStreet = settings.display.showStreetName,
                     onToggleMute = controller::toggleMute,
                     onToggleTheme = controller::toggleDarkTheme,
-                    onOpenSettings = { showSettingsDialog = true },
+                    onOpenSettings = { showSettingsStudio = true },
                     modifier = Modifier
                         .align(Alignment.CenterStart)
                         .fillMaxHeight()
@@ -195,7 +229,7 @@ fun TacticalHudScreen(
                         manualZoomDelta = 0f
                         recenterNonce++
                     },
-                    onOpenSettings = { showSettingsDialog = true },
+                    onOpenSettings = { showSettingsStudio = true },
                     modifier = Modifier.fillMaxSize(),
                 )
             }
@@ -229,9 +263,10 @@ fun TacticalHudScreen(
                 BottomTacticalCard(
                     state = engineState,
                     cardHeightDp = layoutSpec.bottomCardHeightDp,
+                    speedingOffset = settings.display.speedingAlertOffsetMph,
                     onToggleMute = controller::toggleMute,
                     onToggleTheme = controller::toggleDarkTheme,
-                    onOpenSettings = { showSettingsDialog = true },
+                    onOpenSettings = { showSettingsStudio = true },
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
@@ -240,48 +275,211 @@ fun TacticalHudScreen(
             }
         }
 
-        // 3. Live Uniden Radar Detector Bogey Tactical Banner (positioned inside unobstructed viewport)
-        val primaryBogey = detectorStatus.activeBogeys.firstOrNull()
-        if (primaryBogey != null) {
-            val leftPad = if (layoutSpec.mode == HudLayoutMode.SIDE_RAIL_LEFT) {
-                (layoutSpec.railWidthDp + 12f).dp
-            } else 10.dp
-            val topPad = if (layoutSpec.mode == HudLayoutMode.BOTTOM_CARD) 56.dp else 8.dp
-            RadarBogeyBanner(
-                bogey = primaryBogey,
-                extraCount = (detectorStatus.activeBogeys.size - 1).coerceAtLeast(0),
-                onMuteRd = controller::muteDetector,
-                onLockoutRd = { controller.lockoutPrimaryBogey() },
+        // 3. Live Uniden/V1G2 Bogey Banner + Multi-Alert Badge Stack (1–5 severity dots + tap-to-acknowledge!)
+        val leftPad = if (layoutSpec.mode == HudLayoutMode.SIDE_RAIL_LEFT) {
+            (layoutSpec.railWidthDp + 12f).dp
+        } else 10.dp
+        val topPad = if (layoutSpec.mode == HudLayoutMode.BOTTOM_CARD) 56.dp else 8.dp
+
+        Column(
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(start = leftPad, top = topPad, end = 56.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            val primaryBogey = detectorStatus.activeBogeys.firstOrNull()
+            if (primaryBogey != null) {
+                RadarBogeyBanner(
+                    bogey = primaryBogey,
+                    extraCount = (detectorStatus.activeBogeys.size - 1).coerceAtLeast(0),
+                    onMuteRd = controller::muteDetector,
+                    onLockoutRd = { controller.lockoutPrimaryBogey() },
+                )
+            }
+
+            // Up to 3 active spatial alert badges with 1-5 severity dots (tap to mute/acknowledge)
+            val spatialThreats = engineState.activeThreats
+                .filter { it.kind != ThreatKind.RADAR && it.kind != ThreatKind.LASER && !it.acknowledged }
+                .take(3)
+            spatialThreats.forEach { threat ->
+                TacticalAlertBadge(
+                    threat = threat,
+                    onAcknowledge = { controller.acknowledgeThreat(threat.id) },
+                )
+            }
+        }
+
+        // 4. Predictive Risk Score Gauge (bottom-left of unobstructed map viewport)
+        if (engineState.showRiskScoreGauge && layoutSpec.mode != HudLayoutMode.COMPACT_OVERLAY) {
+            val riskBottomPad = if (layoutSpec.mode == HudLayoutMode.BOTTOM_CARD) (layoutSpec.bottomCardHeightDp + 14f).dp else 10.dp
+            RiskScorePill(
+                score = engineState.riskScore,
+                label = engineState.riskLabel,
                 modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(start = leftPad, top = topPad, end = 56.dp),
+                    .align(Alignment.BottomStart)
+                    .padding(start = leftPad, bottom = riskBottomPad),
             )
         }
 
-        // 4. Drop-In Data Sources & Controls Dialog
-        if (showSettingsDialog) {
-            SourcesAndSettingsDialog(
-                manifestState = manifestState,
-                engineState = engineState,
-                detectorStatus = detectorStatus,
-                unidenBleEnabled = unidenBleEnabled,
-                lockoutCount = lockoutCount,
-                directBleEnabled = directBleEnabled,
-                externalBridgeDetected = externalBridgeDetected,
-                simulationEnabled = simulationEnabled,
-                floatingHudRunning = floatingHudRunning,
-                onLoadManifestUrl = controller::loadManifestUrl,
-                onResetManifest = controller::resetManifestToDefaults,
-                onToggleUnidenBle = controller::setUnidenBleEnabled,
-                onClearLockouts = controller::clearAllLockouts,
-                onToggleDirectBle = controller::setDirectRaceBoxBleEnabled,
-                onToggleTerrain = controller::toggleTerrainOverlay,
-                onToggleWeather = controller::toggleWeatherOverlay,
-                onToggleTheme = controller::toggleDarkTheme,
-                onToggleFloatingHud = toggleFloatingHud,
-                onToggleSimulation = controller::setSimulationEnabled,
-                onDismiss = { showSettingsDialog = false },
+        // 5. Critical Alert Visual Screen-Edge Flash
+        AnimatedVisibility(
+            visible = showFlashFrame,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .border(6.dp, AccentRed.copy(alpha = 0.85f)),
             )
+        }
+
+        // 6. Full-Screen Module Master Motorsport Obsidian Settings Studio
+        if (showSettingsStudio) {
+            ObsidianSettingsStudio(
+                controller = controller,
+                onToggleFloatingHud = toggleFloatingHud,
+                onLaunchWaze = onLaunchWaze,
+                onEnterPip = {
+                    showSettingsStudio = false
+                    onEnterPip()
+                },
+                onClose = { showSettingsStudio = false },
+            )
+        }
+
+        // 7. Highway Radar–style Back Button Action Dialog
+        if (showBackDialog) {
+            Dialog(onDismissRequest = { showBackDialog = false }) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = Obsidian.Card,
+                    border = BorderStroke(1.dp, Obsidian.BorderHi),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text("Back Button Action", color = Obsidian.TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                        Text("Choose what OpenRadar should do next:", color = Obsidian.TextSecondary, fontSize = 12.sp)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = {
+                                    showBackDialog = false
+                                    onMoveToBackground()
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = Obsidian.Cyan, contentColor = Color.Black),
+                                modifier = Modifier.weight(1f),
+                            ) { Text("Background", fontSize = 11.5.sp, fontWeight = FontWeight.Bold) }
+                            OutlinedButton(
+                                onClick = {
+                                    showBackDialog = false
+                                    onEnterPip()
+                                },
+                                modifier = Modifier.weight(1f),
+                            ) { Text("PiP", color = Obsidian.TextPrimary, fontSize = 11.5.sp) }
+                            OutlinedButton(
+                                onClick = {
+                                    showBackDialog = false
+                                    onShutdownApp()
+                                },
+                                modifier = Modifier.weight(1f),
+                            ) { Text("Shutdown", color = Obsidian.Crimson, fontSize = 11.5.sp) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TacticalAlertBadge(
+    threat: MapThreat,
+    onAcknowledge: () -> Unit,
+) {
+    val accent = when (threat.severity) {
+        ThreatSeverity.CRITICAL -> AccentRed
+        ThreatSeverity.HIGH -> Color(0xFFF97316)
+        ThreatSeverity.MEDIUM -> Color(0xFFFACC15)
+        ThreatSeverity.ADVISORY -> AccentCyan
+    }
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = Color(0xE00D1422),
+        border = BorderStroke(1.dp, if (threat.muted) PanelBorder else accent.copy(alpha = 0.7f)),
+        modifier = Modifier.clickable(onClick = onAcknowledge),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            // 1–5 Severity Dots (HR Parity)
+            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                for (i in 1..5) {
+                    Box(
+                        modifier = Modifier
+                            .size(5.dp)
+                            .clip(CircleShape)
+                            .background(if (i <= threat.severityDots) accent else Color(0xFF1E293B)),
+                    )
+                }
+            }
+            Column {
+                Text(
+                    text = threat.title,
+                    color = if (threat.muted) TextMuted else TextPrimary,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (threat.subtitle.isNotBlank()) {
+                    Text(
+                        text = threat.subtitle + " · Tap to mute",
+                        color = TextMuted,
+                        fontSize = 9.5.sp,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RiskScorePill(
+    score: Double,
+    label: String,
+    modifier: Modifier = Modifier,
+) {
+    val color = when {
+        score >= 7.0 -> AccentRed
+        score >= 4.0 -> AccentAmber
+        else -> AccentGreen
+    }
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(10.dp),
+        color = PanelBg,
+        border = BorderStroke(1.dp, color.copy(alpha = 0.55f)),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(Modifier.size(7.dp).clip(CircleShape).background(color))
+            Text(
+                text = "RISK ${String.format(Locale.US, "%.1f", score)}",
+                color = color,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Black,
+            )
+            Text(label, color = TextMuted, fontSize = 9.5.sp, fontWeight = FontWeight.Bold)
         }
     }
 }
@@ -330,19 +528,9 @@ private fun RadarBogeyBanner(
                         fontWeight = FontWeight.Black,
                         fontFamily = FontFamily.Monospace,
                     )
-                    Text(
-                        text = dirArrow,
-                        color = TextPrimary,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
+                    Text(dirArrow, color = TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     if (extraCount > 0) {
-                        Text(
-                            text = "+$extraCount",
-                            color = AccentAmber,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
+                        Text("+$extraCount", color = AccentAmber, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     }
                     if (bogey.muted) {
                         Text(
@@ -353,7 +541,6 @@ private fun RadarBogeyBanner(
                         )
                     }
                 }
-                // 8-segment hardware signal bar
                 Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                     for (i in 0 until 8) {
                         val filled = i < bogey.signalStrength
@@ -379,7 +566,7 @@ private fun RadarBogeyBanner(
                     onClick = onMuteRd,
                     shape = RoundedCornerShape(8.dp),
                     border = BorderStroke(1.dp, PanelBorder),
-                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                     modifier = Modifier.height(30.dp),
                 ) {
                     Text("MUTE", color = TextPrimary, fontSize = 10.sp, fontWeight = FontWeight.Bold)
@@ -389,7 +576,7 @@ private fun RadarBogeyBanner(
                         onClick = onLockoutRd,
                         shape = RoundedCornerShape(8.dp),
                         border = BorderStroke(1.dp, AccentAmber),
-                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                         modifier = Modifier.height(30.dp),
                     ) {
                         Text("LOCK", color = AccentAmber, fontSize = 10.sp, fontWeight = FontWeight.Bold)
@@ -405,6 +592,9 @@ private fun LeftTacticalSideRail(
     state: EngineState,
     railWidthDp: Float,
     dense: Boolean,
+    topClearanceDp: Int,
+    speedingOffset: Int,
+    showStreet: Boolean,
     onToggleMute: () -> Unit,
     onToggleTheme: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -419,7 +609,7 @@ private fun LeftTacticalSideRail(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 10.dp, vertical = 8.dp),
+                .padding(start = 10.dp, end = 10.dp, top = (8 + topClearanceDp.coerceIn(0, 80)).dp, bottom = 8.dp),
             verticalArrangement = Arrangement.SpaceBetween,
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -450,12 +640,18 @@ private fun LeftTacticalSideRail(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                val speedMph = state.pose?.speedMph?.roundToInt() ?: 0
-                val pslMph = state.postedSpeedLimitMps?.times(MPS_TO_MPH)?.roundToInt()
-                val speeding = pslMph != null && speedMph >= pslMph + 10
+                val speed = if (state.unitMetric) {
+                    state.pose?.speedKph?.roundToInt() ?: 0
+                } else {
+                    state.pose?.speedMph?.roundToInt() ?: 0
+                }
+                val psl = state.postedSpeedLimitMps?.let {
+                    (it * if (state.unitMetric) MPS_TO_KPH else MPS_TO_MPH).roundToInt()
+                }
+                val speeding = psl != null && speed >= psl + speedingOffset
 
                 Text(
-                    text = "$speedMph",
+                    text = "$speed",
                     color = if (speeding) AccentRed else TextPrimary,
                     fontSize = if (dense) 42.sp else 52.sp,
                     fontWeight = FontWeight.Black,
@@ -466,43 +662,16 @@ private fun LeftTacticalSideRail(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text("MPH", color = TextMuted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                    if (pslMph != null) {
-                        PslSignBadge(pslMph)
-                    }
+                    Text(
+                        if (state.unitMetric) "KM/H" else "MPH",
+                        color = TextMuted,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    if (psl != null) PslSignBadge(psl)
                 }
 
-                val topThreat = state.activeThreats.firstOrNull { !it.muted } ?: state.activeThreats.firstOrNull()
-                if (topThreat != null) {
-                    Spacer(Modifier.height(6.dp))
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(Color(0x33F97316))
-                            .border(1.dp, Color(0x88F97316), RoundedCornerShape(8.dp))
-                            .padding(horizontal = 6.dp, vertical = 4.dp),
-                    ) {
-                        Column {
-                            Text(
-                                text = topThreat.title,
-                                color = Color(0xFFFDBA74),
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            if (topThreat.subtitle.isNotBlank()) {
-                                Text(
-                                    text = topThreat.subtitle,
-                                    color = TextPrimary,
-                                    fontSize = 10.sp,
-                                    maxLines = 1,
-                                )
-                            }
-                        }
-                    }
-                } else if (!state.currentStreetName.isNullOrBlank()) {
+                if (showStreet && !state.currentStreetName.isNullOrBlank()) {
                     Spacer(Modifier.height(4.dp))
                     Text(
                         text = state.currentStreetName!!,
@@ -541,7 +710,7 @@ private fun LeftTacticalSideRail(
                 IconButton(onClick = onOpenSettings, modifier = Modifier.size(34.dp)) {
                     Icon(
                         imageVector = Icons.Default.Settings,
-                        contentDescription = "Sources & Settings",
+                        contentDescription = "Settings Studio",
                         tint = AccentCyan,
                         modifier = Modifier.size(18.dp),
                     )
@@ -572,9 +741,9 @@ private fun CompactCornerHud(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 GpsHealthDot(state.health)
-                val speedMph = state.pose?.speedMph?.roundToInt() ?: 0
+                val speed = if (state.unitMetric) state.pose?.speedKph?.roundToInt() ?: 0 else state.pose?.speedMph?.roundToInt() ?: 0
                 Text(
-                    text = "$speedMph mph",
+                    text = "$speed ${if (state.unitMetric) "km/h" else "mph"}",
                     color = TextPrimary,
                     fontSize = 15.sp,
                     fontWeight = FontWeight.Bold,
@@ -617,10 +786,8 @@ private fun TopStatusBanner(state: EngineState, modifier: Modifier = Modifier) {
                 Text(formatGpsBadge(state), color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
             }
             Text(
-                text = state.activeThreats.firstOrNull()?.let { "${it.title} · ${it.subtitle}" }
-                    ?: state.currentStreetName
-                    ?: state.manifestName,
-                color = if (state.activeThreats.isNotEmpty()) Color(0xFFFDBA74) else TextMuted,
+                text = state.currentStreetName ?: state.manifestName,
+                color = TextMuted,
                 fontSize = 12.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -633,6 +800,7 @@ private fun TopStatusBanner(state: EngineState, modifier: Modifier = Modifier) {
 private fun BottomTacticalCard(
     state: EngineState,
     cardHeightDp: Float,
+    speedingOffset: Int,
     onToggleMute: () -> Unit,
     onToggleTheme: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -652,22 +820,23 @@ private fun BottomTacticalCard(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                val speedMph = state.pose?.speedMph?.roundToInt() ?: 0
+                val speed = if (state.unitMetric) state.pose?.speedKph?.roundToInt() ?: 0 else state.pose?.speedMph?.roundToInt() ?: 0
+                val psl = state.postedSpeedLimitMps?.let {
+                    (it * if (state.unitMetric) MPS_TO_KPH else MPS_TO_MPH).roundToInt()
+                }
+                val speeding = psl != null && speed >= psl + speedingOffset
                 Column {
                     Text(
-                        text = "$speedMph",
-                        color = TextPrimary,
+                        text = "$speed",
+                        color = if (speeding) AccentRed else TextPrimary,
                         fontSize = 44.sp,
                         fontWeight = FontWeight.Black,
                         fontFamily = FontFamily.Monospace,
                         lineHeight = 46.sp,
                     )
-                    Text("MPH", color = TextMuted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Text(if (state.unitMetric) "KM/H" else "MPH", color = TextMuted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 }
-                val pslMph = state.postedSpeedLimitMps?.times(MPS_TO_MPH)?.roundToInt()
-                if (pslMph != null) {
-                    PslSignBadge(pslMph)
-                }
+                if (psl != null) PslSignBadge(psl)
             }
 
             Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -679,11 +848,7 @@ private fun BottomTacticalCard(
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     IconButton(onClick = onToggleMute, modifier = Modifier.size(38.dp)) {
                         Icon(
-                            if (state.audioMuted) {
-                                Icons.AutoMirrored.Filled.VolumeOff
-                            } else {
-                                Icons.AutoMirrored.Filled.VolumeUp
-                            },
+                            if (state.audioMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
                             "Mute",
                             tint = if (state.audioMuted) AccentAmber else TextPrimary,
                         )
@@ -696,7 +861,7 @@ private fun BottomTacticalCard(
                         )
                     }
                     IconButton(onClick = onOpenSettings, modifier = Modifier.size(38.dp)) {
-                        Icon(Icons.Default.Settings, "Sources & Settings", tint = AccentCyan)
+                        Icon(Icons.Default.Settings, "Settings Studio", tint = AccentCyan)
                     }
                 }
             }
@@ -773,9 +938,7 @@ private fun SmallMapButton(
         color = PanelBg,
         border = BorderStroke(1.dp, if (highlight) AccentCyan else PanelBorder),
     ) {
-        Box(contentAlignment = Alignment.Center) {
-            content()
-        }
+        Box(contentAlignment = Alignment.Center) { content() }
     }
 }
 
@@ -796,7 +959,7 @@ private fun GpsHealthDot(health: GpsHealthState) {
 }
 
 @Composable
-private fun PslSignBadge(limitMph: Int) {
+private fun PslSignBadge(limitValue: Int) {
     Box(
         modifier = Modifier
             .clip(RoundedCornerShape(4.dp))
@@ -806,167 +969,12 @@ private fun PslSignBadge(limitMph: Int) {
         contentAlignment = Alignment.Center,
     ) {
         Text(
-            text = "$limitMph",
+            text = "$limitValue",
             color = Color.Black,
             fontSize = 14.sp,
             fontWeight = FontWeight.Black,
             fontFamily = FontFamily.Monospace,
         )
-    }
-}
-
-@Composable
-private fun SourcesAndSettingsDialog(
-    manifestState: ManifestLoadState,
-    engineState: EngineState,
-    detectorStatus: DetectorStatus,
-    unidenBleEnabled: Boolean,
-    lockoutCount: Int,
-    directBleEnabled: Boolean,
-    externalBridgeDetected: Boolean,
-    simulationEnabled: Boolean,
-    floatingHudRunning: Boolean,
-    onLoadManifestUrl: (String) -> Unit,
-    onResetManifest: () -> Unit,
-    onToggleUnidenBle: (Boolean) -> Unit,
-    onClearLockouts: () -> Unit,
-    onToggleDirectBle: (Boolean) -> Unit,
-    onToggleTerrain: () -> Unit,
-    onToggleWeather: () -> Unit,
-    onToggleTheme: () -> Unit,
-    onToggleFloatingHud: () -> Unit,
-    onToggleSimulation: (Boolean) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    var urlInput by remember { mutableStateOf(manifestState.sourceUrl ?: "") }
-
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(
-            shape = RoundedCornerShape(16.dp),
-            color = Color(0xFF0F172A),
-            border = BorderStroke(1.dp, PanelBorder),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Column(
-                modifier = Modifier
-                    .padding(16.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Text("OpenRadar Sources & Engine", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                Text(manifestState.statusMessage, color = AccentCyan, fontSize = 12.sp)
-                if (manifestState.lastError != null) {
-                    Text(manifestState.lastError!!, color = AccentRed, fontSize = 11.sp)
-                }
-
-                OutlinedTextField(
-                    value = urlInput,
-                    onValueChange = { urlInput = it },
-                    label = { Text("Drop-In Manifest URL (WHM / file://)", fontSize = 12.sp) },
-                    placeholder = { Text("https://data.yourdomain.com/manifest.json", fontSize = 12.sp) },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = { onLoadManifestUrl(urlInput) },
-                        colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color.Black),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Text("Load Manifest", fontWeight = FontWeight.Bold)
-                    }
-                    OutlinedButton(onClick = {
-                        urlInput = ""
-                        onResetManifest()
-                    }) {
-                        Text("Open Defaults")
-                    }
-                }
-
-                HorizontalDivider(color = PanelBorder)
-
-                SettingToggleRow(
-                    title = "Uniden R8/R4/R9 Direct BLE",
-                    subtitle = "${detectorStatus.displayName} · ${detectorStatus.connectionState.name} · $lockoutCount GPS lockouts",
-                    checked = unidenBleEnabled,
-                    onCheckedChange = onToggleUnidenBle,
-                )
-                if (lockoutCount > 0) {
-                    OutlinedButton(onClick = onClearLockouts, modifier = Modifier.fillMaxWidth()) {
-                        Text("Clear $lockoutCount GPS Auto-Lockouts", color = AccentAmber, fontSize = 12.sp)
-                    }
-                }
-
-                SettingToggleRow(
-                    title = "Direct RaceBox 25 Hz BLE",
-                    subtitle = if (externalBridgeDetected) "Paused — StingerLauncher high-rate bridge active" else "Scan & connect directly to RaceBox Mini",
-                    checked = directBleEnabled,
-                    onCheckedChange = onToggleDirectBle,
-                )
-                SettingToggleRow(
-                    title = "Floating HUD Overlay (Maps / Waze)",
-                    subtitle = if (floatingHudRunning) "Overlay active — tap × on pill to dismiss" else "Launch draggable speed/RD pill over navigation apps",
-                    checked = floatingHudRunning,
-                    onCheckedChange = { onToggleFloatingHud() },
-                )
-                SettingToggleRow(
-                    title = "Weather Radar Overlay",
-                    subtitle = "Live RainViewer / custom XYZ precipitation layer",
-                    checked = engineState.weatherOverlayEnabled,
-                    onCheckedChange = { onToggleWeather() },
-                )
-                SettingToggleRow(
-                    title = "3D Terrain Relief",
-                    subtitle = "Terrarium DEM hillshade layer",
-                    checked = engineState.terrainOverlayEnabled,
-                    onCheckedChange = { onToggleTerrain() },
-                )
-                SettingToggleRow(
-                    title = "Tactical Night Map",
-                    subtitle = "High-contrast dark WME road palette",
-                    checked = engineState.darkTheme,
-                    onCheckedChange = { onToggleTheme() },
-                )
-                SettingToggleRow(
-                    title = "Simulate 70 mph Highway Drive (25 Hz)",
-                    subtitle = "Test 60 FPS lockstep sync, Uniden R8w Ka bogey, patrol aircraft & Floating HUD",
-                    checked = simulationEnabled,
-                    onCheckedChange = onToggleSimulation,
-                )
-
-                HorizontalDivider(color = PanelBorder)
-                Text(
-                    text = "Active Layers: Basemap=${manifestState.manifest.name} · Roads=${manifestState.manifest.roadsPsl?.type ?: "none"} · Aircraft=${manifestState.manifest.aircraft.type}",
-                    color = TextMuted,
-                    fontSize = 11.sp,
-                )
-
-                Button(onClick = onDismiss, modifier = Modifier.fillMaxWidth()) {
-                    Text("Done")
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun SettingToggleRow(
-    title: String,
-    subtitle: String,
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
-        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-            Text(title, color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-            Text(subtitle, color = TextMuted, fontSize = 11.sp)
-        }
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }
 

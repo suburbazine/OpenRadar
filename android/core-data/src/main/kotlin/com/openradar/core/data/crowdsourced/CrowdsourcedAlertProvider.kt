@@ -167,7 +167,9 @@ class CrowdsourcedAlertProvider(
                 val id = props["id"]?.jsonPrimitive?.contentOrNull
                     ?: feat["id"]?.jsonPrimitive?.contentOrNull
                     ?: "geo_$idx"
-                val kind = mapThreatKind(rawType)
+                val kind = mapThreatKind(rawType, subtype)
+                val opposite = subtype?.contains("OTHER_SIDE", ignoreCase = true) == true ||
+                    subtype?.contains("OPPOSITE", ignoreCase = true) == true
                 val title = props["title"]?.jsonPrimitive?.contentOrNull
                     ?: formatTitle(kind, subtype, props["street"]?.jsonPrimitive?.contentOrNull)
                 out.add(
@@ -179,6 +181,7 @@ class CrowdsourcedAlertProvider(
                         confidence = props["confidence"]?.jsonPrimitive?.intOrNull ?: 1,
                         reliability = props["reliability"]?.jsonPrimitive?.intOrNull ?: 5,
                         timestampMs = props["timestampMs"]?.jsonPrimitive?.longOrNull ?: nowMs,
+                        oppositeSide = opposite,
                     ),
                 )
             }
@@ -198,7 +201,9 @@ class CrowdsourcedAlertProvider(
                     ?: "HAZARD"
                 val subtype = obj["subtype"]?.jsonPrimitive?.contentOrNull
                 val street = obj["street"]?.jsonPrimitive?.contentOrNull
-                val kind = mapThreatKind(rawType)
+                val kind = mapThreatKind(rawType, subtype)
+                val opposite = subtype?.contains("OTHER_SIDE", ignoreCase = true) == true ||
+                    subtype?.contains("OPPOSITE", ignoreCase = true) == true
                 val id = obj["uuid"]?.jsonPrimitive?.contentOrNull
                     ?: obj["id"]?.jsonPrimitive?.contentOrNull
                     ?: "alert_$idx"
@@ -214,25 +219,39 @@ class CrowdsourcedAlertProvider(
                         timestampMs = obj["pubMillis"]?.jsonPrimitive?.longOrNull
                             ?: obj["timestampMs"]?.jsonPrimitive?.longOrNull
                             ?: nowMs,
+                        oppositeSide = opposite,
                     ),
                 )
             }
             return out
         }
 
-        private fun mapThreatKind(raw: String): ThreatKind = when (raw.uppercase(Locale.US)) {
-            "POLICE", "COP", "PATROL" -> ThreatKind.POLICE
-            "CAMERA", "SPEED_CAMERA", "RED_LIGHT" -> ThreatKind.CAMERA
-            else -> ThreatKind.HAZARD
+        private fun mapThreatKind(raw: String, subtype: String? = null): ThreatKind {
+            val u = raw.uppercase(Locale.US)
+            val sub = (subtype ?: "").uppercase(Locale.US)
+            return when {
+                u in setOf("POLICE", "COP", "PATROL") -> ThreatKind.POLICE
+                u in setOf("CAMERA", "SPEED_CAMERA", "RED_LIGHT") -> ThreatKind.CAMERA
+                u == "ALPR" || u == "FLOCK" -> ThreatKind.ALPR
+                u == "ACCIDENT" || sub.contains("ACCIDENT") -> ThreatKind.ACCIDENT
+                sub.contains("POTHOLE") || u == "POTHOLE" -> ThreatKind.POTHOLE
+                sub.contains("ROADKILL") || sub.contains("ANIMAL") || u == "ANIMAL" -> ThreatKind.ANIMAL
+                sub.contains("STOPPED") || sub.contains("SHOULDER") -> ThreatKind.STOPPED_VEHICLE
+                sub.contains("OBJECT") -> ThreatKind.OBJECT_ON_ROAD
+                else -> ThreatKind.HAZARD
+            }
         }
 
         private fun formatTitle(kind: ThreatKind, subtype: String?, street: String?): String {
             val base = when {
                 kind == ThreatKind.POLICE && subtype?.contains("HIDING", ignoreCase = true) == true -> "Police Hidden"
+                kind == ThreatKind.POLICE && subtype?.contains("OTHER_SIDE", ignoreCase = true) == true -> "Police (Opposite)"
                 kind == ThreatKind.POLICE -> "Police Reported"
-                subtype?.contains("STOPPED", ignoreCase = true) == true ||
-                    subtype?.contains("SHOULDER", ignoreCase = true) == true -> "Stopped Vehicle"
-                subtype?.contains("OBJECT", ignoreCase = true) == true -> "Object on Road"
+                kind == ThreatKind.ACCIDENT -> "Accident"
+                kind == ThreatKind.ANIMAL -> "Animal / Roadkill"
+                kind == ThreatKind.POTHOLE -> "Pothole"
+                kind == ThreatKind.STOPPED_VEHICLE -> "Stopped Vehicle"
+                kind == ThreatKind.OBJECT_ON_ROAD -> "Object on Road"
                 else -> "Road Hazard"
             }
             return if (!street.isNullOrBlank()) "$base · $street" else base

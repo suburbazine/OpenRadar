@@ -6,8 +6,10 @@ import com.openradar.core.audio.PriorityAudioRouter
 import com.openradar.core.data.ManifestLoadState
 import com.openradar.core.data.ManifestRepository
 import com.openradar.core.data.adsb.AdsbAircraftProvider
+import com.openradar.core.data.cameras.ExCamCameraLoader
 import com.openradar.core.data.crowdsourced.CrowdsourcedAlertProvider
 import com.openradar.core.data.roads.RoadsAndCamerasProvider
+import com.openradar.core.data.settings.SettingsRepository
 import com.openradar.core.data.weather.WeatherTileResolver
 import com.openradar.core.engine.kinematics.KinematicInterpolator
 import com.openradar.core.engine.model.EngineState
@@ -17,18 +19,30 @@ import com.openradar.core.engine.model.GpsSourceKind
 import com.openradar.core.engine.model.KinematicPose
 import com.openradar.core.engine.model.MILE_TO_METERS
 import com.openradar.core.engine.model.ThreatKind
+import com.openradar.core.engine.model.ThreatSeverity
+import com.openradar.core.engine.risk.RiskScoreEstimator
+import com.openradar.core.engine.settings.AlertHistoryEntry
+import com.openradar.core.engine.settings.DetectorDriverMode
+import com.openradar.core.engine.settings.FrequencyRule
+import com.openradar.core.engine.settings.LocalSightingRecord
+import com.openradar.core.engine.settings.OpenRadarSettings
+import com.openradar.core.engine.settings.ThemeMode
+import com.openradar.core.engine.settings.UnitSystem
 import com.openradar.core.engine.threat.AircraftTrack
 import com.openradar.core.engine.threat.CrowdsourcedAlertRecord
 import com.openradar.core.engine.threat.DetectorBogeyInput
 import com.openradar.core.engine.threat.FixedCameraRecord
 import com.openradar.core.engine.threat.ThreatFusionEngine
+import com.openradar.core.engine.time.AstronomicalThemeSolver
 import com.openradar.core.gps.HybridGpsArbitrator
 import com.openradar.core.gps.RaceBoxBleClient
 import com.openradar.core.gps.RawGpsFix
 import com.openradar.core.gps.SystemLocationSource
 import com.openradar.core.radar.DetectorConnectionState
 import com.openradar.core.radar.DetectorStatus
+import com.openradar.core.radar.FrequencyRuleEngine
 import com.openradar.core.radar.GpsLockoutStore
+import com.openradar.core.radar.LockoutEntry
 import com.openradar.core.radar.MuteReason
 import com.openradar.core.radar.RadarBand
 import com.openradar.core.radar.RadarBogey
@@ -36,6 +50,7 @@ import com.openradar.core.radar.RadarDetectorDriver
 import com.openradar.core.radar.RadarDirection
 import com.openradar.core.radar.StandaloneDetectorDriver
 import com.openradar.core.radar.UnidenBleDriver
+import com.openradar.core.radar.ValentineV1G2BleDriver
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -48,17 +63,21 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
+import java.util.Locale
+import java.util.UUID
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
  * Single-source-of-truth engine coordinator shared across MainActivity,
- * Floating HUD Overlay Service, and Android Auto CarAppService.
+ * Obsidian Settings Studio, Floating HUD Overlay Service, and Android Auto CarAppService.
  */
 class RadarEngineController(private val appContext: Context) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     val manifestRepository = ManifestRepository(appContext)
+    val settingsRepository = SettingsRepository(appContext)
     val audioRouter = PriorityAudioRouter(appContext)
     val interpolator = KinematicInterpolator()
     val lockoutStore = GpsLockoutStore(File(appContext.filesDir, "gps_lockouts.json"))
@@ -75,29 +94,38 @@ class RadarEngineController(private val appContext: Context) {
         lockoutStore = lockoutStore,
         currentPositionProvider = { interpolator.sampleAt(SystemClock.elapsedRealtimeNanos())?.position },
     )
+    private val v1g2Driver = ValentineV1G2BleDriver(
+        context = appContext,
+        lockoutStore = lockoutStore,
+        currentPositionProvider = { interpolator.sampleAt(SystemClock.elapsedRealtimeNanos())?.position },
+        darkModeOnConnectProvider = { settings.value.detector.v1DarkModeOnConnect },
+    )
+
+    val settings: StateFlow<OpenRadarSettings> = settingsRepository.settings
+    val sightings: StateFlow<List<LocalSightingRecord>> = settingsRepository.sightings
+    val alertLog: StateFlow<List<AlertHistoryEntry>> = settingsRepository.alertLog
+    val manifestState: StateFlow<ManifestLoadState> = manifestRepository.state
 
     private val _engineState = MutableStateFlow(EngineState())
     val engineState: StateFlow<EngineState> = _engineState.asStateFlow()
 
-    val manifestState: StateFlow<ManifestLoadState> = manifestRepository.state
-
     private val _detectorStatus = MutableStateFlow(DetectorStatus())
     val detectorStatus: StateFlow<DetectorStatus> = _detectorStatus.asStateFlow()
 
-    private val _unidenBleEnabled = MutableStateFlow(true)
-    val unidenBleEnabled: StateFlow<Boolean> = _unidenBleEnabled.asStateFlow()
+    private val _lockoutEntries = MutableStateFlow(lockoutStore.allEntries())
+    val lockoutEntries: StateFlow<List<LockoutEntry>> = _lockoutEntries.asStateFlow()
 
-    private val _directRaceBoxBleEnabled = MutableStateFlow(true)
-    val directRaceBoxBleEnabled: StateFlow<Boolean> = _directRaceBoxBleEnabled.asStateFlow()
+    private val _lockoutCount = MutableStateFlow(lockoutStore.activeLockouts().size)
+    val lockoutCount: StateFlow<Int> = _lockoutCount.asStateFlow()
+
+    private val _exCamCount = MutableStateFlow(0)
+    val exCamCount: StateFlow<Int> = _exCamCount.asStateFlow()
 
     private val _simulationEnabled = MutableStateFlow(false)
     val simulationEnabled: StateFlow<Boolean> = _simulationEnabled.asStateFlow()
 
     private val _externalBridgeDetected = MutableStateFlow(false)
     val externalBridgeDetected: StateFlow<Boolean> = _externalBridgeDetected.asStateFlow()
-
-    private val _lockoutCount = MutableStateFlow(lockoutStore.activeLockouts().size)
-    val lockoutCount: StateFlow<Int> = _lockoutCount.asStateFlow()
 
     private val _resolvedWeatherTileUrl = MutableStateFlow<String?>(null)
     val resolvedWeatherTileUrl: StateFlow<String?> = _resolvedWeatherTileUrl.asStateFlow()
@@ -106,38 +134,45 @@ class RadarEngineController(private val appContext: Context) {
     val floatingHudRunning: StateFlow<Boolean> = _floatingHudRunning.asStateFlow()
 
     // Cached live feed records for deterministic ThreatFusionEngine execution
-    @Volatile private var liveCameras: List<FixedCameraRecord> = emptyList()
+    @Volatile private var livePmTilesCameras: List<FixedCameraRecord> = emptyList()
+    @Volatile private var customExCamCameras: List<FixedCameraRecord> = emptyList()
     @Volatile private var liveAircraft: List<AircraftTrack> = emptyList()
     @Volatile private var liveCrowdsourced: List<CrowdsourcedAlertRecord> = emptyList()
+    @Volatile private var acknowledgedThreatIds: MutableSet<String> = HashSet()
     @Volatile private var lastFusionMs: Long = 0L
+    @Volatile private var activeDriverMode: DetectorDriverMode = settingsRepository.settings.value.detector.driverMode
 
     private var started = false
     private var watchdogJob: Job? = null
     private var dataLoopJob: Job? = null
+    private var beeperJob: Job? = null
     private var simJob: Job? = null
 
     private val activeDriver: RadarDetectorDriver
-        get() = if (_unidenBleEnabled.value) unidenDriver else standaloneDriver
+        get() = when (settings.value.detector.driverMode) {
+            DetectorDriverMode.UNIDEN_BLE -> unidenDriver
+            DetectorDriverMode.VALENTINE_V1G2_BLE -> v1g2Driver
+            DetectorDriverMode.STANDALONE -> standaloneDriver
+        }
 
     private val systemLocationSource = SystemLocationSource(appContext) { fix ->
-        if (!_simulationEnabled.value) {
-            handleRawFix(fix)
-        }
+        if (!_simulationEnabled.value) handleRawFix(fix)
     }
 
     private val raceBoxBleClient = RaceBoxBleClient(
         context = appContext,
-        onFix = { fix ->
-            if (!_simulationEnabled.value) {
-                handleRawFix(fix)
-            }
-        },
-        onLinkStateChanged = { active, _ ->
-            arbitrator.setBleLinkActive(active)
-        },
+        onFix = { fix -> if (!_simulationEnabled.value) handleRawFix(fix) },
+        onLinkStateChanged = { active, _ -> arbitrator.setBleLinkActive(active) },
     )
 
     init {
+        applySettingsToSubsystems(settingsRepository.settings.value, initial = true)
+
+        scope.launch {
+            settingsRepository.settings.collect { cfg ->
+                applySettingsToSubsystems(cfg, initial = false)
+            }
+        }
         scope.launch {
             manifestRepository.state.collect { ms ->
                 roadsAndCamerasProvider.configure(ms.manifest.roadsPsl, ms.manifest.cameras)
@@ -147,44 +182,66 @@ class RadarEngineController(private val appContext: Context) {
                     crowdsourcedProvider.unregisterExternalPluginReceiver()
                 }
                 _engineState.update {
-                    it.copy(
-                        manifestName = ms.manifest.name,
-                        manifestUrl = ms.sourceUrl,
-                    )
+                    it.copy(manifestName = ms.manifest.name, manifestUrl = ms.sourceUrl)
                 }
                 refreshWeatherUrlAsync()
             }
         }
         scope.launch {
             unidenDriver.status.collect { ds ->
-                if (_unidenBleEnabled.value && !_simulationEnabled.value) {
+                if (settings.value.detector.driverMode == DetectorDriverMode.UNIDEN_BLE && !_simulationEnabled.value) {
+                    applyDetectorStatus(ds)
+                }
+            }
+        }
+        scope.launch {
+            v1g2Driver.status.collect { ds ->
+                if (settings.value.detector.driverMode == DetectorDriverMode.VALENTINE_V1G2_BLE && !_simulationEnabled.value) {
                     applyDetectorStatus(ds)
                 }
             }
         }
         scope.launch {
             standaloneDriver.status.collect { ds ->
-                if (!_unidenBleEnabled.value && !_simulationEnabled.value) {
+                if (settings.value.detector.driverMode == DetectorDriverMode.STANDALONE && !_simulationEnabled.value) {
                     applyDetectorStatus(ds)
                 }
             }
         }
     }
 
+    fun updateSettings(transform: (OpenRadarSettings) -> OpenRadarSettings) {
+        settingsRepository.update(transform)
+    }
+
+    fun applyProfile(profileId: String): Boolean = settingsRepository.applyProfile(profileId)
+
+    fun saveCurrentAsProfile(name: String, btTrigger: String? = null, autoTrigger: Boolean = false) {
+        settingsRepository.saveCurrentAsProfile(name, btTrigger, autoTrigger)
+    }
+
+    fun deleteProfile(profileId: String) = settingsRepository.deleteProfile(profileId)
+
+    fun resetAllSettings() = settingsRepository.resetToDefaults()
+
+    fun exportSettingsJson(): String = settingsRepository.exportSettingsJson()
+
+    fun importSettingsJson(rawJson: String): Result<OpenRadarSettings> =
+        settingsRepository.importSettingsJson(rawJson)
+
+    fun clearAlertLog() = settingsRepository.clearAlertLog()
+
     fun startSensors() {
         if (started) return
         started = true
         systemLocationSource.start()
-        if (_directRaceBoxBleEnabled.value && !_externalBridgeDetected.value) {
+        if (settings.value.automation.directRaceBoxBleEnabled && !_externalBridgeDetected.value) {
             raceBoxBleClient.start()
         }
-        if (_unidenBleEnabled.value) {
-            unidenDriver.start()
-        } else {
-            standaloneDriver.start()
-        }
+        startSelectedDetectorDriver()
         startHealthWatchdog()
         startLiveDataLoop()
+        startDynamicBeeperLoop()
         refreshWeatherUrlAsync()
     }
 
@@ -194,42 +251,45 @@ class RadarEngineController(private val appContext: Context) {
         watchdogJob = null
         dataLoopJob?.cancel()
         dataLoopJob = null
+        beeperJob?.cancel()
+        beeperJob = null
         simJob?.cancel()
         simJob = null
         systemLocationSource.stop()
         raceBoxBleClient.stop()
         unidenDriver.stop()
+        v1g2Driver.stop()
         standaloneDriver.stop()
         adsbProvider.disconnectWebSocket()
         crowdsourcedProvider.unregisterExternalPluginReceiver()
     }
 
-    fun setDirectRaceBoxBleEnabled(enabled: Boolean) {
-        _directRaceBoxBleEnabled.value = enabled
-        if (!started) return
-        if (enabled && !_externalBridgeDetected.value) {
-            raceBoxBleClient.start()
-        } else {
-            raceBoxBleClient.stop()
-        }
-    }
-
-    fun setUnidenBleEnabled(enabled: Boolean) {
-        if (_unidenBleEnabled.value == enabled) return
-        _unidenBleEnabled.value = enabled
-        if (enabled) {
-            standaloneDriver.stop()
-            if (started) unidenDriver.start()
-            applyDetectorStatus(unidenDriver.status.value)
-        } else {
-            unidenDriver.stop()
-            if (started) standaloneDriver.start()
-            applyDetectorStatus(standaloneDriver.status.value)
-        }
-    }
-
     fun muteDetector() {
         activeDriver.requestMute(true)
+    }
+
+    fun setDetectorDarkMode(dark: Boolean) {
+        updateSettings { it.copy(detector = it.detector.copy(v1DarkModeOnConnect = dark)) }
+        activeDriver.setDarkMode(dark)
+    }
+
+    fun acknowledgeThreat(threatId: String) {
+        acknowledgedThreatIds.add(threatId)
+        val pose = _engineState.value.pose
+        if (pose != null) {
+            recomputeThreatFusion(pose.position, pose.bearingDeg, force = true)
+        }
+    }
+
+    fun muteAllActiveAlerts() {
+        _engineState.value.activeThreats.forEach { acknowledgedThreatIds.add(it.id) }
+        if (_detectorStatus.value.activeBogeys.isNotEmpty()) {
+            activeDriver.requestMute(true)
+        }
+        val pose = _engineState.value.pose
+        if (pose != null) {
+            recomputeThreatFusion(pose.position, pose.bearingDeg, force = true)
+        }
     }
 
     /** Manually locks out the highest-priority active non-Laser radar bogey at the current GPS position. */
@@ -240,10 +300,8 @@ class RadarEngineController(private val appContext: Context) {
             ?: return false
         val freq = primary.frequencyMhz ?: return false
         val added = lockoutStore.addManualLockout(primary.band, freq, pos) ?: return false
-        _lockoutCount.value = lockoutStore.activeLockouts().size
-        // Mirror lockout to Uniden's hardware Mute Memory as well
+        refreshLockoutFlows()
         activeDriver.requestMuteMemory(true)
-        // Immediately reflect lockedOut state on current bogeys
         val updatedBogeys = _detectorStatus.value.activeBogeys.map { b ->
             if (b.id == primary.id) b.copy(lockedOut = true, muteReason = MuteReason.GPS_LOCKOUT) else b
         }
@@ -251,9 +309,47 @@ class RadarEngineController(private val appContext: Context) {
         return added.isLockedActive
     }
 
+    fun removeLockout(id: String) {
+        lockoutStore.removeLockout(id)
+        refreshLockoutFlows()
+    }
+
     fun clearAllLockouts() {
         lockoutStore.clearAll()
-        _lockoutCount.value = 0
+        refreshLockoutFlows()
+    }
+
+    fun addFrequencyRule(rule: FrequencyRule) {
+        updateSettings { cfg ->
+            cfg.copy(detector = cfg.detector.copy(frequencyRules = cfg.detector.frequencyRules + rule))
+        }
+    }
+
+    fun toggleFrequencyRule(ruleId: String, enabled: Boolean) {
+        updateSettings { cfg ->
+            cfg.copy(
+                detector = cfg.detector.copy(
+                    frequencyRules = cfg.detector.frequencyRules.map {
+                        if (it.id == ruleId) it.copy(enabled = enabled) else it
+                    },
+                ),
+            )
+        }
+    }
+
+    fun removeFrequencyRule(ruleId: String) {
+        updateSettings { cfg ->
+            cfg.copy(
+                detector = cfg.detector.copy(
+                    frequencyRules = cfg.detector.frequencyRules.filterNot { it.id == ruleId },
+                ),
+            )
+        }
+    }
+
+    fun reloadExCamDatabase(path: String) {
+        updateSettings { it.copy(automation = it.automation.copy(customExCamPath = path.trim())) }
+        loadExCamAsync(path.trim())
     }
 
     fun setFloatingHudRunning(running: Boolean) {
@@ -261,26 +357,46 @@ class RadarEngineController(private val appContext: Context) {
     }
 
     fun toggleDarkTheme() {
-        _engineState.update { it.copy(darkTheme = !it.darkTheme) }
+        val currentlyDark = _engineState.value.darkTheme
+        updateSettings {
+            it.copy(
+                display = it.display.copy(
+                    themeMode = if (currentlyDark) ThemeMode.DAY else ThemeMode.NIGHT,
+                ),
+            )
+        }
     }
 
     fun toggleMute() {
-        _engineState.update { st ->
-            val next = !st.audioMuted
-            audioRouter.muted = next
-            st.copy(audioMuted = next)
+        updateSettings {
+            it.copy(audio = it.audio.copy(masterMuted = !it.audio.masterMuted))
         }
     }
 
     fun toggleTerrainOverlay() {
-        _engineState.update { it.copy(terrainOverlayEnabled = !it.terrainOverlayEnabled) }
+        updateSettings {
+            it.copy(display = it.display.copy(terrainOverlayEnabled = !it.display.terrainOverlayEnabled))
+        }
     }
 
     fun toggleWeatherOverlay() {
-        val next = !_engineState.value.weatherOverlayEnabled
-        _engineState.update { it.copy(weatherOverlayEnabled = next) }
-        if (next) {
-            refreshWeatherUrlAsync()
+        val next = !settings.value.display.weatherOverlayEnabled
+        updateSettings {
+            it.copy(display = it.display.copy(weatherOverlayEnabled = next))
+        }
+        if (next) refreshWeatherUrlAsync()
+    }
+
+    fun toggleHeatmapOverlay() {
+        updateSettings {
+            it.copy(display = it.display.copy(heatmapOverlayEnabled = !it.display.heatmapOverlayEnabled))
+        }
+    }
+
+    fun testAudioAlert(critical: Boolean) {
+        audioRouter.playTestAlert(critical)
+        if (critical && settings.value.audio.visualScreenFlashOnCritical) {
+            _engineState.update { it.copy(criticalFlashEpochMs = System.currentTimeMillis()) }
         }
     }
 
@@ -291,29 +407,25 @@ class RadarEngineController(private val appContext: Context) {
         simJob = null
         arbitrator.reset()
         interpolator.reset()
+        acknowledgedThreatIds.clear()
 
         if (!enabled) {
-            liveCameras = emptyList()
+            livePmTilesCameras = emptyList()
             liveAircraft = emptyList()
             liveCrowdsourced = emptyList()
             applyDetectorStatus(activeDriver.status.value)
             _engineState.update {
-                it.copy(
-                    activeThreats = emptyList(),
-                    postedSpeedLimitMps = null,
-                    currentStreetName = null,
-                )
+                it.copy(activeThreats = emptyList(), postedSpeedLimitMps = null, currentStreetName = null)
             }
             return
         }
 
-        // Smooth 25 Hz simulated highway cruise along I-71 with fused threats + simulated Uniden R8w bogey
         simJob = scope.launch(Dispatchers.Default) {
             var pos = GeoPoint(39.9612, -82.9988)
             var heading = 42.0
             var tick = 0
             val speedMps = 31.3 // ~70 mph
-            val stepMs = 40L // 25 Hz
+            val stepMs = 40L
 
             while (isActive) {
                 val nowNanos = SystemClock.elapsedRealtimeNanos()
@@ -351,9 +463,8 @@ class RadarEngineController(private val appContext: Context) {
                                 direction = RadarDirection.FRONT,
                             ),
                         )
-                    } else {
-                        emptyList()
-                    }
+                    } else emptyList()
+
                     applyDetectorStatus(
                         DetectorStatus(
                             driverId = "uniden_sim",
@@ -365,16 +476,16 @@ class RadarEngineController(private val appContext: Context) {
                             activeBogeys = simBogeys,
                         ),
                     )
-
                     liveCrowdsourced = listOf(
                         CrowdsourcedAlertRecord(
                             id = "sim-police-1",
                             kind = ThreatKind.POLICE,
                             position = pos.offsetBy(0.9 * MILE_TO_METERS, heading),
                             title = "Police Hidden · I-71 N",
+                            confidence = 4,
                         ),
                     )
-                    liveCameras = listOf(
+                    livePmTilesCameras = listOf(
                         FixedCameraRecord(
                             id = "sim-cam-1",
                             position = pos.offsetBy(1.5 * MILE_TO_METERS, (heading + 6.0) % 360.0),
@@ -397,10 +508,7 @@ class RadarEngineController(private val appContext: Context) {
                         ),
                     )
                     _engineState.update {
-                        it.copy(
-                            postedSpeedLimitMps = 29.06, // 65 mph
-                            currentStreetName = "I-71 N · Demo 25 Hz",
-                        )
+                        it.copy(postedSpeedLimitMps = 29.06, currentStreetName = "I-71 N · Demo 25 Hz")
                     }
                     recomputeThreatFusion(pos, heading, force = true)
                 }
@@ -410,22 +518,119 @@ class RadarEngineController(private val appContext: Context) {
         }
     }
 
-    /** Called by the UI 60 FPS Choreographer loop to sample the exact lockstep pose for this frame. */
     fun samplePoseAt(frameNanos: Long): KinematicPose? = interpolator.sampleAt(frameNanos)
 
     fun loadManifestUrl(url: String) {
-        scope.launch {
-            manifestRepository.loadFromUrl(url)
+        scope.launch { manifestRepository.loadFromUrl(url) }
+    }
+
+    fun resetManifestToDefaults() = manifestRepository.resetToDefaults()
+
+    private fun applySettingsToSubsystems(cfg: OpenRadarSettings, initial: Boolean) {
+        // 1. Audio router sync
+        audioRouter.audioSettings = cfg.audio
+        audioRouter.unitMetric = cfg.display.unitSystem == UnitSystem.METRIC
+
+        // 2. GPS Lockout config sync
+        lockoutStore.updateConfig(
+            radiusMeters = cfg.detector.autoLockoutRadiusMeters,
+            passes = cfg.detector.autoLockoutPasses,
+            enabled = cfg.detector.autoLockoutEnabled,
+        )
+
+        // 3. RaceBox BLE enable/disable
+        if (!initial && started) {
+            if (cfg.automation.directRaceBoxBleEnabled && !_externalBridgeDetected.value) {
+                raceBoxBleClient.start()
+            } else {
+                raceBoxBleClient.stop()
+            }
+        }
+
+        // 4. Detector driver switching
+        if (!initial && cfg.detector.driverMode != activeDriverMode) {
+            activeDriverMode = cfg.detector.driverMode
+            if (started) startSelectedDetectorDriver()
+        }
+
+        // 5. Custom ExCam database load
+        if (cfg.automation.customExCamPath.isNotBlank()) {
+            loadExCamAsync(cfg.automation.customExCamPath)
+        } else {
+            customExCamCameras = emptyList()
+            _exCamCount.value = 0
+        }
+
+        // 6. Resolve Theme (Manual or Astronomical Sunrise/Sunset)
+        val pose = _engineState.value.pose
+        val dark = resolveIsDarkTheme(cfg.display.themeMode, pose?.position)
+        val profName = cfg.profiles.firstOrNull { it.id == cfg.activeProfileId }?.name ?: "Custom"
+
+        _engineState.update { st ->
+            st.copy(
+                darkTheme = dark,
+                audioMuted = cfg.audio.masterMuted,
+                terrainOverlayEnabled = cfg.display.terrainOverlayEnabled,
+                weatherOverlayEnabled = cfg.display.weatherOverlayEnabled,
+                heatmapOverlayEnabled = cfg.display.heatmapOverlayEnabled,
+                showRangeRings = cfg.display.showRangeRings,
+                showRiskScoreGauge = cfg.display.showRiskScoreGauge,
+                unitMetric = cfg.display.unitSystem == UnitSystem.METRIC,
+                activeProfileName = profName,
+                rangeRingDistancesMeters = cfg.display.rangeRingMiles.map { it * MILE_TO_METERS },
+            )
+        }
+
+        if (pose != null) {
+            recomputeThreatFusion(pose.position, pose.bearingDeg, force = true)
         }
     }
 
-    fun resetManifestToDefaults() {
-        manifestRepository.resetToDefaults()
+    private fun resolveIsDarkTheme(mode: ThemeMode, pos: GeoPoint?): Boolean = when (mode) {
+        ThemeMode.NIGHT -> true
+        ThemeMode.DAY -> false
+        ThemeMode.AUTO_SUN -> {
+            if (pos != null && pos.isValid()) {
+                AstronomicalThemeSolver.isNightAt(pos.lat, pos.lon, System.currentTimeMillis())
+            } else true
+        }
     }
 
-    private fun applyDetectorStatus(ds: DetectorStatus) {
-        _detectorStatus.value = ds
+    private fun startSelectedDetectorDriver() {
+        unidenDriver.stop()
+        v1g2Driver.stop()
+        standaloneDriver.stop()
+        when (settings.value.detector.driverMode) {
+            DetectorDriverMode.UNIDEN_BLE -> {
+                unidenDriver.start()
+                applyDetectorStatus(unidenDriver.status.value)
+            }
+            DetectorDriverMode.VALENTINE_V1G2_BLE -> {
+                v1g2Driver.start()
+                applyDetectorStatus(v1g2Driver.status.value)
+            }
+            DetectorDriverMode.STANDALONE -> {
+                standaloneDriver.start()
+                applyDetectorStatus(standaloneDriver.status.value)
+            }
+        }
+    }
+
+    private fun refreshLockoutFlows() {
+        _lockoutEntries.value = lockoutStore.allEntries()
         _lockoutCount.value = lockoutStore.activeLockouts().size
+    }
+
+    private fun applyDetectorStatus(rawDs: DetectorStatus) {
+        val speedMph = _engineState.value.pose?.speedMph ?: 0.0
+        val processedBogeys = FrequencyRuleEngine.apply(rawDs.activeBogeys, settings.value.detector, speedMph)
+        val ds = rawDs.copy(
+            activeBogeys = processedBogeys,
+            detectorMuted = processedBogeys.isNotEmpty() && processedBogeys.all { it.muted },
+        )
+        _detectorStatus.value = ds
+        refreshLockoutFlows()
+
         _engineState.update {
             it.copy(
                 detectorConnected = ds.connectionState == DetectorConnectionState.CONNECTED,
@@ -433,7 +638,7 @@ class RadarEngineController(private val appContext: Context) {
                     append(ds.displayName)
                     if (ds.connectionState == DetectorConnectionState.SCANNING) append(" (Scan)")
                     else if (ds.connectionState == DetectorConnectionState.CONNECTING) append(" (Link)")
-                    ds.voltageVolts?.let { v -> append(String.format(java.util.Locale.US, " · %.1fV", v)) }
+                    ds.voltageVolts?.let { v -> append(String.format(Locale.US, " · %.1fV", v)) }
                 },
             )
         }
@@ -448,6 +653,10 @@ class RadarEngineController(private val appContext: Context) {
         if (!force && (nowMs - lastFusionMs) < 500L) return
         lastFusionMs = nowMs
 
+        val cfg = settings.value
+        val speedMph = _engineState.value.pose?.speedMph ?: 0.0
+        val metric = cfg.display.unitSystem == UnitSystem.METRIC
+
         val bogeyInputs = _detectorStatus.value.activeBogeys.map { b ->
             DetectorBogeyInput(
                 id = b.id,
@@ -458,17 +667,72 @@ class RadarEngineController(private val appContext: Context) {
                 strength = b.signalStrength,
                 directionLabel = b.direction.name,
                 muted = b.muted,
+                prioritized = b.prioritized,
             )
         }
+
+        val allCameras = if (customExCamCameras.isEmpty()) livePmTilesCameras else livePmTilesCameras + customExCamCameras
+
         val fused = ThreatFusionEngine.fuse(
             driverPos = pos,
             driverBearingDeg = bearingDeg,
             detectorBogeys = bogeyInputs,
-            cameras = liveCameras,
+            cameras = allCameras,
             aircraft = liveAircraft,
             crowdsourced = liveCrowdsourced,
+            filters = cfg.alerts,
+            driverSpeedMph = speedMph,
+            acknowledgedIds = acknowledgedThreatIds,
+            unitMetric = metric,
+            nowMs = nowMs,
         )
-        _engineState.update { it.copy(activeThreats = fused) }
+
+        // Record local sightings & alert session log for unmuted enforcement threats
+        if (!_simulationEnabled.value) {
+            fused.firstOrNull { !it.muted && !it.acknowledged }?.let { top ->
+                if (top.kind in setOf(ThreatKind.POLICE, ThreatKind.LASER, ThreatKind.RADAR, ThreatKind.AIRCRAFT)) {
+                    settingsRepository.recordSighting(top.position, top.kind.name, nowMs)
+                }
+                if (top.severity == ThreatSeverity.CRITICAL || top.severity == ThreatSeverity.HIGH) {
+                    settingsRepository.recordAlertLog(
+                        AlertHistoryEntry(
+                            id = UUID.randomUUID().toString().take(8),
+                            timestampMs = nowMs,
+                            kind = top.kind.name,
+                            severity = top.severity.name,
+                            title = top.title,
+                            subtitle = top.subtitle,
+                            lat = pos.lat,
+                            lon = pos.lon,
+                            speedMph = speedMph.roundToInt(),
+                        ),
+                    )
+                }
+            }
+        }
+
+        // Dynamic Risk Score (0..10)
+        val risk = RiskScoreEstimator.estimate(
+            driverPos = pos,
+            activeThreats = fused,
+            historicalSightings = settingsRepository.sightings.value,
+            nowEpochMs = nowMs,
+        )
+
+        // Trigger critical edge flash when an unmuted CRITICAL threat is present
+        val hasCritical = fused.any { !it.muted && !it.acknowledged && it.severity == ThreatSeverity.CRITICAL }
+        val nextFlashMs = if (hasCritical && cfg.audio.visualScreenFlashOnCritical) nowMs else _engineState.value.criticalFlashEpochMs
+
+        val autoDark = resolveIsDarkTheme(cfg.display.themeMode, pos)
+        _engineState.update {
+            it.copy(
+                activeThreats = fused,
+                riskScore = risk.score,
+                riskLabel = risk.label,
+                darkTheme = autoDark,
+                criticalFlashEpochMs = nextFlashMs,
+            )
+        }
         audioRouter.onThreatsUpdated(fused, nowMs)
     }
 
@@ -480,7 +744,7 @@ class RadarEngineController(private val appContext: Context) {
             _externalBridgeDetected.value = result.externalBridgeDetected
             if (result.externalBridgeDetected) {
                 raceBoxBleClient.stop()
-            } else if (started && _directRaceBoxBleEnabled.value) {
+            } else if (started && settings.value.automation.directRaceBoxBleEnabled) {
                 raceBoxBleClient.start()
             }
         }
@@ -508,6 +772,23 @@ class RadarEngineController(private val appContext: Context) {
                     activeSource = result.activeSource,
                     gpsRateHz = result.activeRateHz,
                 )
+            }
+        }
+    }
+
+    private fun startDynamicBeeperLoop() {
+        beeperJob?.cancel()
+        beeperJob = scope.launch(Dispatchers.Default) {
+            while (isActive) {
+                val bogeys = _detectorStatus.value.activeBogeys.filter { !it.muted }
+                if (bogeys.isNotEmpty() && settings.value.audio.dynamicBeeperEnabled && !settings.value.audio.masterMuted) {
+                    val top = bogeys.maxByOrNull { it.signalStrength }
+                    if (top != null) {
+                        val crit = top.band == RadarBand.LASER || top.band == RadarBand.KA || top.band == RadarBand.KA_POP
+                        audioRouter.onRadarStrengthTick(top.signalStrength, crit, System.currentTimeMillis())
+                    }
+                }
+                delay(120L)
             }
         }
     }
@@ -540,11 +821,9 @@ class RadarEngineController(private val appContext: Context) {
                     val pose = _engineState.value.pose
                     val manifest = manifestRepository.state.value.manifest
                     if (pose != null && pose.position.isValid()) {
-                        // 1. Road / PSL snap + nearby fixed cameras (every 4s)
                         if (tick % 2 == 0) {
                             val road = roadsAndCamerasProvider.queryRoadContext(pose.position)
-                            val cams = roadsAndCamerasProvider.queryNearbyCameras(pose.position)
-                            liveCameras = cams
+                            livePmTilesCameras = roadsAndCamerasProvider.queryNearbyCameras(pose.position)
                             if (road != null) {
                                 _engineState.update {
                                     it.copy(
@@ -555,7 +834,6 @@ class RadarEngineController(private val appContext: Context) {
                             }
                         }
 
-                        // 2. ADS-B aircraft (WebSocket relay if configured, else HTTP polling)
                         val adsbPeriodTicks = (manifest.aircraft.pollIntervalSec / 2).coerceAtLeast(2)
                         val wsUrl = manifest.aircraft.wsRelayUrl?.takeIf { it.isNotBlank() }
                         if (wsUrl != null) {
@@ -574,12 +852,10 @@ class RadarEngineController(private val appContext: Context) {
                             }
                         }
 
-                        // 3. Crowdsourced alerts (plugin bus + optional manifest endpoint, every 8s)
                         if (tick % 4 == 0) {
                             liveCrowdsourced = crowdsourcedProvider.fetchAlerts(manifest.crowdsourced, pose.position)
                         }
 
-                        // 4. Refresh weather radar timestamp every ~5 minutes when overlay enabled
                         if (tick % 150 == 0 && _engineState.value.weatherOverlayEnabled) {
                             _resolvedWeatherTileUrl.value = weatherTileResolver.resolveTileUrl(manifest.weather)
                         }
@@ -590,6 +866,14 @@ class RadarEngineController(private val appContext: Context) {
                 tick++
                 delay(2_000L)
             }
+        }
+    }
+
+    private fun loadExCamAsync(path: String) {
+        scope.launch(Dispatchers.IO) {
+            val loaded = ExCamCameraLoader.loadFromFile(path)
+            customExCamCameras = loaded
+            _exCamCount.value = loaded.size
         }
     }
 

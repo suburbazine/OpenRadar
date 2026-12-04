@@ -124,7 +124,8 @@ object ManifestCodec {
     }
 
     fun parse(rawJson: String): Result<OpenRadarManifest> = runCatching {
-        val parsed = json.decodeFromString<OpenRadarManifest>(rawJson)
+        val cleaned = rawJson.removePrefix("\uFEFF").trim()
+        val parsed = json.decodeFromString<OpenRadarManifest>(cleaned)
         require(parsed.schemaVersion == 1) {
             "Unsupported OpenRadar manifest schemaVersion=${parsed.schemaVersion}"
         }

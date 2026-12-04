@@ -148,7 +148,13 @@ enum class ThreatKind {
     LASER,
     POLICE,
     CAMERA,
+    ALPR,
     AIRCRAFT,
+    ACCIDENT,
+    STOPPED_VEHICLE,
+    OBJECT_ON_ROAD,
+    ANIMAL,
+    POTHOLE,
     HAZARD,
 }
 
@@ -170,6 +176,13 @@ data class MapThreat(
     val relativeBearingDeg: Double = 0.0,
     val active: Boolean = true,
     val muted: Boolean = false,
+    val acknowledged: Boolean = false,
+    val severityDots: Int = when (severity) {
+        ThreatSeverity.CRITICAL -> 5
+        ThreatSeverity.HIGH -> 4
+        ThreatSeverity.MEDIUM -> 3
+        ThreatSeverity.ADVISORY -> 2
+    },
 )
 
 data class EngineState(
@@ -188,6 +201,14 @@ data class EngineState(
     val audioMuted: Boolean = false,
     val weatherOverlayEnabled: Boolean = false,
     val terrainOverlayEnabled: Boolean = true,
+    val heatmapOverlayEnabled: Boolean = true,
+    val showRangeRings: Boolean = true,
+    val showRiskScoreGauge: Boolean = true,
+    val unitMetric: Boolean = false,
+    val riskScore: Double = 0.8,
+    val riskLabel: String = "LOW",
+    val activeProfileName: String = "Custom",
+    val criticalFlashEpochMs: Long = 0L,
     val rangeRingDistancesMeters: List<Double> = listOf(
         0.5 * MILE_TO_METERS,
         1.0 * MILE_TO_METERS,

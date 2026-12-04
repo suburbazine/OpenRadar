@@ -1,0 +1,1151 @@
+package com.openradar.app.ui.settings
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.GpsFixed
+import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Map
+import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.NotificationsActive
+import androidx.compose.material.icons.filled.Radar
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberDrawerState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.openradar.app.BuildConfig
+import com.openradar.app.engine.RadarEngineController
+import com.openradar.app.ui.obsidian.AnchoredVerticalScrollColumn
+import com.openradar.app.ui.obsidian.Obsidian
+import com.openradar.app.ui.obsidian.ObsidianChipSelector
+import com.openradar.app.ui.obsidian.ObsidianCollapsibleCard
+import com.openradar.app.ui.obsidian.ObsidianDrawerNavRow
+import com.openradar.app.ui.obsidian.ObsidianDrawerSectionLabel
+import com.openradar.app.ui.obsidian.ObsidianHeroStrip
+import com.openradar.app.ui.obsidian.ObsidianMetricTile
+import com.openradar.app.ui.obsidian.ObsidianSectionCard
+import com.openradar.app.ui.obsidian.ObsidianSliderRow
+import com.openradar.app.ui.obsidian.ObsidianStatusPill
+import com.openradar.app.ui.obsidian.ObsidianToggleRow
+import com.openradar.core.engine.model.GpsHealthState
+import com.openradar.core.engine.settings.AudioStreamMode
+import com.openradar.core.engine.settings.BackButtonAction
+import com.openradar.core.engine.settings.DetectorDriverMode
+import com.openradar.core.engine.settings.FrequencyRule
+import com.openradar.core.engine.settings.FrequencyRuleAction
+import com.openradar.core.engine.settings.ThemeMode
+import com.openradar.core.engine.settings.ToneProfile
+import com.openradar.core.engine.settings.UnitSystem
+import com.openradar.core.radar.DetectorConnectionState
+import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+import kotlin.math.roundToInt
+
+private enum class SettingsCategory(
+    val group: String,
+    val title: String,
+    val subtitle: String,
+    val icon: ImageVector,
+    val accent: Color,
+) {
+    DISPLAY("MAP & DISPLAY", "Display & Theme", "Auto sun, units, tilt, rings & pill offset", Icons.Default.Map, Obsidian.Cyan),
+    OVERLAYS("MAP & DISPLAY", "Overlays & Risk", "3D terrain, weather, heatmap & risk gauge", Icons.Default.Layers, Obsidian.Teal),
+    ALERTS("RADAR & ALERTS", "Alerts & Filters", "Activation speed, ranges, cameras & aircraft", Icons.Default.NotificationsActive, Obsidian.Orange),
+    DETECTORS("RADAR & ALERTS", "Radar Detectors", "Uniden R8/R4/R9, Valentine V1G2 & rules", Icons.Default.Radar, Obsidian.Crimson),
+    LOCKOUTS("RADAR & ALERTS", "GPS Lockouts", "Auto-learn thresholds & lockout manager", Icons.Default.Lock, Obsidian.Amber),
+    SOURCES("DATA SOURCES", "Manifest & Cameras", "Drop-in WHM manifest & ExCam database", Icons.Default.Cloud, Obsidian.Blue),
+    GPS("DATA SOURCES", "GPS & Sensors", "RaceBox 25 Hz BLE, bridge & simulator", Icons.Default.GpsFixed, Obsidian.Emerald),
+    AUDIO("SYSTEM & AUDIO", "Audio & Haptics", "Stream, tones, beeper, TTS & screen flash", Icons.AutoMirrored.Filled.VolumeUp, Obsidian.Violet),
+    AUTOMATION("SYSTEM & AUDIO", "Profiles & Logs", "Settings packs, BT auto-start, Waze & log", Icons.Default.Tune, Obsidian.Rose),
+}
+
+/**
+ * Full-screen Module Master Motorsport Obsidian Settings Studio.
+ *
+ * Uses a persistent 228 dp left sidebar on landscape/Tbox (>= 680 dp) and a slide-out
+ * ModalNavigationDrawer on narrow portrait phones, keeping every Highway Radar parity
+ * setting cleanly organized and zero-scroll-jump anchored.
+ */
+@Composable
+fun ObsidianSettingsStudio(
+    controller: RadarEngineController,
+    onToggleFloatingHud: () -> Unit,
+    onLaunchWaze: () -> Unit,
+    onEnterPip: () -> Unit,
+    onClose: () -> Unit,
+) {
+    val context = LocalContext.current
+    val settings by controller.settings.collectAsState()
+    val engineState by controller.engineState.collectAsState()
+    val manifestState by controller.manifestState.collectAsState()
+    val detectorStatus by controller.detectorStatus.collectAsState()
+    val lockoutEntries by controller.lockoutEntries.collectAsState()
+    val lockoutCount by controller.lockoutCount.collectAsState()
+    val exCamCount by controller.exCamCount.collectAsState()
+    val simulationEnabled by controller.simulationEnabled.collectAsState()
+    val externalBridgeDetected by controller.externalBridgeDetected.collectAsState()
+    val floatingHudRunning by controller.floatingHudRunning.collectAsState()
+    val sightings by controller.sightings.collectAsState()
+    val alertLog by controller.alertLog.collectAsState()
+
+    var activeCategory by rememberSaveable { mutableStateOf(SettingsCategory.DISPLAY) }
+    val drawerState = rememberDrawerState(DrawerValue.Closed)
+    val scope = rememberCoroutineScope()
+
+    BackHandler {
+        if (drawerState.isOpen) {
+            scope.launch { drawerState.close() }
+        } else {
+            onClose()
+        }
+    }
+
+    val sidebarContent: @Composable (onSelect: (SettingsCategory) -> Unit) -> Unit = { onSelect ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Obsidian.Sidebar)
+                .verticalScroll(rememberScrollState())
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(bottom = 14.dp),
+        ) {
+            // Obsidian Brand Header
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Obsidian.Card)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Obsidian.Cyan.copy(alpha = 0.18f)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(Icons.Default.Radar, null, tint = Obsidian.Cyan, modifier = Modifier.size(17.dp))
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("OpenRadar Studio", color = Obsidian.TextPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 14.sp)
+                        Text("v${BuildConfig.VERSION_NAME} · ${engineState.activeProfileName}", color = Obsidian.TextSecondary, fontSize = 10.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    val gpsColor = when (engineState.health) {
+                        GpsHealthState.RACEBOX_LOCK -> Obsidian.Cyan
+                        GpsHealthState.SYSTEM_LOCK -> Obsidian.Emerald
+                        GpsHealthState.ACQUIRING -> Obsidian.Amber
+                        GpsHealthState.NO_FIX -> Obsidian.Crimson
+                    }
+                    ObsidianStatusPill(
+                        label = if (engineState.gpsRateHz >= 2.0) "${engineState.gpsRateHz.roundToInt()} Hz" else engineState.health.name.take(6),
+                        color = gpsColor,
+                    )
+                    detectorStatus.voltageVolts?.let { v ->
+                        ObsidianStatusPill(
+                            label = String.format(Locale.US, "%.1fV", v),
+                            color = if (v >= 12.0) Obsidian.Emerald else Obsidian.Amber,
+                        )
+                    }
+                }
+            }
+            HorizontalDivider(color = Obsidian.Border)
+
+            val groups = SettingsCategory.entries.groupBy { it.group }
+            groups.forEach { (groupName, items) ->
+                ObsidianDrawerSectionLabel(groupName)
+                items.forEach { cat ->
+                    val badge = when (cat) {
+                        SettingsCategory.LOCKOUTS -> if (lockoutCount > 0) "$lockoutCount" else null
+                        SettingsCategory.DETECTORS -> if (detectorStatus.connectionState == DetectorConnectionState.CONNECTED) "LINK" else null
+                        SettingsCategory.AUTOMATION -> if (alertLog.isNotEmpty()) "${alertLog.size}" else null
+                        else -> null
+                    }
+                    ObsidianDrawerNavRow(
+                        title = cat.title,
+                        subtitle = cat.subtitle,
+                        icon = cat.icon,
+                        accent = cat.accent,
+                        selected = activeCategory == cat,
+                        badge = badge,
+                        onClick = { onSelect(cat) },
+                    )
+                }
+            }
+        }
+    }
+
+    val detailPane: @Composable (showBurger: Boolean) -> Unit = { showBurger ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Obsidian.Bg)
+                .statusBarsPadding()
+                .navigationBarsPadding(),
+        ) {
+            // Compact Motorsport Top Header Bar
+            Surface(
+                color = Obsidian.Card,
+                border = BorderStroke(1.dp, Obsidian.Border),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (showBurger) {
+                        IconButton(
+                            onClick = { scope.launch { drawerState.open() } },
+                            modifier = Modifier.size(34.dp),
+                        ) {
+                            Icon(Icons.Default.Menu, "Menu", tint = Obsidian.TextPrimary)
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(activeCategory.accent.copy(alpha = 0.2f)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(activeCategory.icon, null, tint = activeCategory.accent, modifier = Modifier.size(17.dp))
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(activeCategory.title, color = Obsidian.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp, maxLines = 1)
+                        Text(activeCategory.subtitle, color = Obsidian.TextSecondary, fontSize = 10.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Button(
+                        onClick = onClose,
+                        colors = ButtonDefaults.buttonColors(containerColor = Obsidian.Cyan, contentColor = Color(0xFF03131D)),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        modifier = Modifier.height(32.dp),
+                    ) {
+                        Icon(Icons.Default.Close, null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("HUD", fontSize = 12.sp, fontWeight = FontWeight.ExtraBold)
+                    }
+                }
+            }
+
+            // Anchored Scroll Detail Body
+            AnchoredVerticalScrollColumn(
+                modifier = Modifier.fillMaxSize(),
+                spacing = 10.dp,
+                contentPadding = PaddingValues(12.dp),
+            ) {
+                when (activeCategory) {
+                    SettingsCategory.DISPLAY -> DisplayAndThemePane(controller, settings)
+                    SettingsCategory.OVERLAYS -> OverlaysAndRiskPane(controller, settings, engineState, sightings.size)
+                    SettingsCategory.ALERTS -> AlertsAndFiltersPane(controller, settings)
+                    SettingsCategory.DETECTORS -> RadarDetectorsPane(controller, settings, detectorStatus)
+                    SettingsCategory.LOCKOUTS -> GpsLockoutsPane(controller, settings, lockoutEntries)
+                    SettingsCategory.SOURCES -> ManifestAndCamerasPane(controller, settings, manifestState, exCamCount)
+                    SettingsCategory.GPS -> GpsAndSensorsPane(controller, settings, engineState, externalBridgeDetected, simulationEnabled)
+                    SettingsCategory.AUDIO -> AudioAndHapticsPane(controller, settings)
+                    SettingsCategory.AUTOMATION -> ProfilesAndAutomationPane(
+                        context = context,
+                        controller = controller,
+                        settings = settings,
+                        floatingHudRunning = floatingHudRunning,
+                        alertLog = alertLog,
+                        onToggleFloatingHud = onToggleFloatingHud,
+                        onLaunchWaze = onLaunchWaze,
+                        onEnterPip = onEnterPip,
+                    )
+                }
+            }
+        }
+    }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize().background(Obsidian.Bg)) {
+        val wideLayout = maxWidth >= 680.dp
+        if (wideLayout) {
+            Row(modifier = Modifier.fillMaxSize()) {
+                Box(modifier = Modifier.width(228.dp).fillMaxHeight()) {
+                    sidebarContent { activeCategory = it }
+                }
+                Box(modifier = Modifier.width(1.dp).fillMaxHeight().background(Obsidian.Border))
+                Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                    detailPane(false)
+                }
+            }
+        } else {
+            ModalNavigationDrawer(
+                drawerState = drawerState,
+                drawerContent = {
+                    ModalDrawerSheet(
+                        modifier = Modifier.width(280.dp),
+                        drawerContainerColor = Obsidian.Sidebar,
+                    ) {
+                        sidebarContent { cat ->
+                            activeCategory = cat
+                            scope.launch { drawerState.close() }
+                        }
+                    }
+                },
+            ) {
+                detailPane(true)
+            }
+        }
+    }
+}
+
+@Composable
+private fun DisplayAndThemePane(
+    controller: RadarEngineController,
+    settings: com.openradar.core.engine.settings.OpenRadarSettings,
+) {
+    val d = settings.display
+    ObsidianHeroStrip(
+        title = "Display, Theme & Layout",
+        subtitle = "${d.themeMode.name.replace('_', ' ')} · ${d.unitSystem.name} · Tilt ${d.mapTiltDeg.roundToInt()}°",
+        accent = Obsidian.Cyan,
+    )
+
+    ObsidianSectionCard(accentBarColor = Obsidian.Cyan) {
+        ObsidianChipSelector(
+            label = "Map Color Theme",
+            options = listOf(
+                ThemeMode.AUTO_SUN to "Auto Sunrise/Sunset",
+                ThemeMode.NIGHT to "Tactical Night",
+                ThemeMode.DAY to "High-Vis Day",
+            ),
+            selected = d.themeMode,
+            accent = Obsidian.Cyan,
+        ) { mode ->
+            controller.updateSettings { it.copy(display = it.display.copy(themeMode = mode)) }
+        }
+        HorizontalDivider(color = Obsidian.Border)
+        ObsidianChipSelector(
+            label = "Speed & Distance Units",
+            options = listOf(
+                UnitSystem.IMPERIAL to "Imperial (MPH / mi)",
+                UnitSystem.METRIC to "Metric (KM/H / km)",
+            ),
+            selected = d.unitSystem,
+            accent = Obsidian.Cyan,
+        ) { u ->
+            controller.updateSettings { it.copy(display = it.display.copy(unitSystem = u)) }
+        }
+    }
+
+    ObsidianCollapsibleCard("Camera & Tactical HUD Geometry", "3D tilt, zoom offset, range rings & StingerLauncher pill clearance", Obsidian.Cyan) {
+        ObsidianSliderRow(
+            title = "3D Perspective Tilt",
+            valueLabel = "${d.mapTiltDeg.roundToInt()}°",
+            value = d.mapTiltDeg,
+            range = 0f..60f,
+            accent = Obsidian.Cyan,
+        ) { v -> controller.updateSettings { it.copy(display = it.display.copy(mapTiltDeg = v)) } }
+
+        ObsidianSliderRow(
+            title = "Default Zoom Bias",
+            valueLabel = String.format(Locale.US, "%+.1f", d.zoomBias),
+            value = d.zoomBias,
+            range = -2.5f..2.5f,
+            accent = Obsidian.Cyan,
+        ) { v -> controller.updateSettings { it.copy(display = it.display.copy(zoomBias = v)) } }
+
+        ObsidianSliderRow(
+            title = "Top-Left Overlay Clearance",
+            subtitle = "Pushes left HUD status below StingerLauncher's clock pill on 800×480",
+            valueLabel = "${d.topLeftOverlayClearanceDp} dp",
+            value = d.topLeftOverlayClearanceDp.toFloat(),
+            range = 0f..80f,
+            accent = Obsidian.Cyan,
+        ) { v -> controller.updateSettings { it.copy(display = it.display.copy(topLeftOverlayClearanceDp = v.roundToInt())) } }
+
+        ObsidianSliderRow(
+            title = "Speeding Highlight Threshold",
+            subtitle = "Turns speedometer red when exceeding PSL by this offset",
+            valueLabel = "+${d.speedingAlertOffsetMph} ${if (d.unitSystem == UnitSystem.METRIC) "km/h" else "mph"}",
+            value = d.speedingAlertOffsetMph.toFloat(),
+            range = 0f..25f,
+            accent = Obsidian.Crimson,
+        ) { v -> controller.updateSettings { it.copy(display = it.display.copy(speedingAlertOffsetMph = v.roundToInt())) } }
+
+        ObsidianToggleRow("Show Concentric Range Rings", "0.5 / 1.0 / 2.0 mi GPU radar rings", d.showRangeRings, Obsidian.Cyan) { on ->
+            controller.updateSettings { it.copy(display = it.display.copy(showRangeRings = on)) }
+        }
+        ObsidianToggleRow("Show Current Street Name", "Display OSM road name on HUD", d.showStreetName, Obsidian.Cyan) { on ->
+            controller.updateSettings { it.copy(display = it.display.copy(showStreetName = on)) }
+        }
+        ObsidianToggleRow("Keep Screen Awake", "Prevent display sleep while OpenRadar is visible", d.keepScreenOn, Obsidian.Emerald) { on ->
+            controller.updateSettings { it.copy(display = it.display.copy(keepScreenOn = on)) }
+        }
+    }
+
+    ObsidianSectionCard {
+        ObsidianChipSelector(
+            label = "Back Button Behavior",
+            options = listOf(
+                BackButtonAction.ASK to "Ask",
+                BackButtonAction.BACKGROUND to "Background",
+                BackButtonAction.PIP to "Picture-in-Picture",
+                BackButtonAction.SHUTDOWN to "Shutdown",
+            ),
+            selected = d.backButtonAction,
+            accent = Obsidian.Cyan,
+        ) { act ->
+            controller.updateSettings { it.copy(display = it.display.copy(backButtonAction = act)) }
+        }
+    }
+}
+
+@Composable
+private fun OverlaysAndRiskPane(
+    controller: RadarEngineController,
+    settings: com.openradar.core.engine.settings.OpenRadarSettings,
+    engineState: com.openradar.core.engine.model.EngineState,
+    historicalCount: Int,
+) {
+    val d = settings.display
+    val riskColor = when {
+        engineState.riskScore >= 7.0 -> Obsidian.Crimson
+        engineState.riskScore >= 4.0 -> Obsidian.Amber
+        else -> Obsidian.Emerald
+    }
+    ObsidianHeroStrip(
+        title = "Map Overlays & Predictive Risk",
+        subtitle = "Current Risk Score: ${String.format(Locale.US, "%.1f", engineState.riskScore)} / 10 (${engineState.riskLabel})",
+        accent = Obsidian.Teal,
+        trailing = { ObsidianStatusPill(engineState.riskLabel, riskColor) },
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            ObsidianMetricTile("Risk Index", String.format(Locale.US, "%.1f / 10", engineState.riskScore), Modifier.weight(1f), riskColor)
+            ObsidianMetricTile("Local 365d Sightings", "$historicalCount", Modifier.weight(1f), Obsidian.Teal)
+        }
+    }
+
+    ObsidianSectionCard(accentBarColor = Obsidian.Teal) {
+        ObsidianToggleRow("3D Terrain Relief", "AWS Terrarium DEM hillshade layer", d.terrainOverlayEnabled, Obsidian.Emerald) {
+            controller.toggleTerrainOverlay()
+        }
+        ObsidianToggleRow("Live Weather Radar", "RainViewer GPU-overzoom or IEM NEXRAD Doppler", d.weatherOverlayEnabled, Obsidian.Cyan) {
+            controller.toggleWeatherOverlay()
+        }
+        ObsidianToggleRow("Enforcement Heatmap Overlay", "Render manifest heatmap XYZ tiles when configured", d.heatmapOverlayEnabled, Obsidian.Orange) {
+            controller.toggleHeatmapOverlay()
+        }
+        ObsidianToggleRow("Show Predictive Risk Score Gauge", "Display 0–10 patrol risk badge on the HUD", d.showRiskScoreGauge, Obsidian.Teal) { on ->
+            controller.updateSettings { it.copy(display = it.display.copy(showRiskScoreGauge = on)) }
+        }
+    }
+}
+
+@Composable
+private fun AlertsAndFiltersPane(
+    controller: RadarEngineController,
+    settings: com.openradar.core.engine.settings.OpenRadarSettings,
+) {
+    val a = settings.alerts
+    ObsidianHeroStrip(
+        title = "Spatial Alert Filters & Ranges",
+        subtitle = "Activation ${a.activationSpeedMph} mph · Police ${a.policeRangeMiles.roundToInt()} mi · Aircraft ${a.aircraftRangeMiles.roundToInt()} mi",
+        accent = Obsidian.Orange,
+    )
+
+    ObsidianCollapsibleCard("Speed Gate & Detection Geometry", "Activation speed (never blocks Laser or strong Ka) and warning distances", Obsidian.Orange) {
+        ObsidianSliderRow(
+            title = "Activation Speed Threshold",
+            subtitle = "Mutes non-critical road/camera/aircraft alerts below this speed (0 = always alert)",
+            valueLabel = if (a.activationSpeedMph == 0) "Always" else "${a.activationSpeedMph} mph",
+            value = a.activationSpeedMph.toFloat(),
+            range = 0f..65f,
+            accent = Obsidian.Orange,
+        ) { v -> controller.updateSettings { it.copy(alerts = it.alerts.copy(activationSpeedMph = v.roundToInt())) } }
+
+        ObsidianSliderRow("Police Warning Range", "${String.format(Locale.US, "%.1f", a.policeRangeMiles)} mi", a.policeRangeMiles.toFloat(), 1f..12f, accent = Obsidian.Orange) { v ->
+            controller.updateSettings { it.copy(alerts = it.alerts.copy(policeRangeMiles = v.toDouble())) }
+        }
+        ObsidianSliderRow("Fixed Camera Warning Range", "${String.format(Locale.US, "%.1f", a.cameraRangeMiles)} mi", a.cameraRangeMiles.toFloat(), 0.5f..5f, accent = Obsidian.Amber) { v ->
+            controller.updateSettings { it.copy(alerts = it.alerts.copy(cameraRangeMiles = v.toDouble())) }
+        }
+        ObsidianSliderRow("Aircraft Warning Range", "${String.format(Locale.US, "%.1f", a.aircraftRangeMiles)} mi", a.aircraftRangeMiles.toFloat(), 2f..20f, accent = Obsidian.Cyan) { v ->
+            controller.updateSettings { it.copy(alerts = it.alerts.copy(aircraftRangeMiles = v.toDouble())) }
+        }
+        ObsidianSliderRow("Forward Cone Angle", "±${a.aheadConeDegrees.roundToInt()}°", a.aheadConeDegrees.toFloat(), 30f..120f, accent = Obsidian.Orange) { v ->
+            controller.updateSettings { it.copy(alerts = it.alerts.copy(aheadConeDegrees = v.toDouble())) }
+        }
+        ObsidianSliderRow("Max Crowdsourced Report Age", "${a.maxReportAgeMinutes} min", a.maxReportAgeMinutes.toFloat(), 10f..120f, accent = Obsidian.Orange) { v ->
+            controller.updateSettings { it.copy(alerts = it.alerts.copy(maxReportAgeMinutes = v.roundToInt())) }
+        }
+    }
+
+    ObsidianCollapsibleCard("Threat Categories", "Enable or suppress individual enforcement & hazard alert types", Obsidian.Orange) {
+        ObsidianToggleRow("Police Reports", "Visible and hidden speed traps", a.alertPolice, Obsidian.Orange) { on ->
+            controller.updateSettings { it.copy(alerts = it.alerts.copy(alertPolice = on)) }
+        }
+        ObsidianToggleRow("Police (Opposite Side)", "Alert for officers reported on opposing lanes", a.alertPoliceOpposite, Obsidian.Orange) { on ->
+            controller.updateSettings { it.copy(alerts = it.alerts.copy(alertPoliceOpposite = on)) }
+        }
+        ObsidianToggleRow("Speed, Red-Light & Section Cameras", "PMTiles & custom ExCam databases", a.alertCameras, Obsidian.Amber) { on ->
+            controller.updateSettings { it.copy(alerts = it.alerts.copy(alertCameras = on)) }
+        }
+        ObsidianToggleRow("ALPR / Flock Plate Readers", "License plate recognition camera warnings", a.alertAlprCameras, Obsidian.Amber) { on ->
+            controller.updateSettings { it.copy(alerts = it.alerts.copy(alertAlprCameras = on)) }
+        }
+        ObsidianToggleRow("Patrol Aircraft (ADS-B)", "Orbiting & law-enforcement aviation alerts", a.alertAircraft, Obsidian.Cyan) { on ->
+            controller.updateSettings { it.copy(alerts = it.alerts.copy(alertAircraft = on)) }
+        }
+        ObsidianToggleRow("Patrol Aircraft Filter Only", "Hide non-patrol low GA planes", a.patrolAircraftOnly, Obsidian.Cyan) { on ->
+            controller.updateSettings { it.copy(alerts = it.alerts.copy(patrolAircraftOnly = on)) }
+        }
+        ObsidianSliderRow("Max Aircraft Altitude", "${a.maxAircraftAltitudeFt} ft", a.maxAircraftAltitudeFt.toFloat(), 2000f..10000f, accent = Obsidian.Cyan) { v ->
+            controller.updateSettings { it.copy(alerts = it.alerts.copy(maxAircraftAltitudeFt = v.roundToInt())) }
+        }
+        HorizontalDivider(color = Obsidian.Border)
+        ObsidianToggleRow("Accidents", "Major and minor crashes ahead", a.alertAccidents, Obsidian.Crimson) { on ->
+            controller.updateSettings { it.copy(alerts = it.alerts.copy(alertAccidents = on)) }
+        }
+        ObsidianToggleRow("Road Hazards & Stopped Cars", "Vehicles on shoulder/road and debris", a.alertHazards, Obsidian.Yellow) { on ->
+            controller.updateSettings { it.copy(alerts = it.alerts.copy(alertHazards = on)) }
+        }
+        ObsidianToggleRow("Animals / Roadkill", "Wildlife warnings on roadway", a.alertAnimals, Obsidian.Yellow) { on ->
+            controller.updateSettings { it.copy(alerts = it.alerts.copy(alertAnimals = on)) }
+        }
+        ObsidianToggleRow("Potholes", "Surface pothole reports", a.alertPotholes, Obsidian.Yellow) { on ->
+            controller.updateSettings { it.copy(alerts = it.alerts.copy(alertPotholes = on)) }
+        }
+    }
+}
+
+@Composable
+private fun RadarDetectorsPane(
+    controller: RadarEngineController,
+    settings: com.openradar.core.engine.settings.OpenRadarSettings,
+    status: com.openradar.core.radar.DetectorStatus,
+) {
+    val det = settings.detector
+    val connColor = when (status.connectionState) {
+        DetectorConnectionState.CONNECTED -> Obsidian.Emerald
+        DetectorConnectionState.SCANNING, DetectorConnectionState.CONNECTING -> Obsidian.Amber
+        DetectorConnectionState.DISCONNECTED -> Obsidian.TextSecondary
+    }
+
+    ObsidianHeroStrip(
+        title = status.displayName,
+        subtitle = "State: ${status.connectionState.name} · FW ${status.firmwareVersion ?: "—"}",
+        accent = Obsidian.Crimson,
+        trailing = { ObsidianStatusPill(status.connectionState.name, connColor) },
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            ObsidianMetricTile("Model", status.modelName ?: "None", Modifier.weight(1f), Obsidian.Cyan)
+            ObsidianMetricTile("Battery", status.voltageVolts?.let { String.format(Locale.US, "%.1f V", it) } ?: "—", Modifier.weight(1f), Obsidian.Emerald)
+            ObsidianMetricTile("Bogeys", "${status.activeBogeys.size}", Modifier.weight(1f), if (status.activeBogeys.isNotEmpty()) Obsidian.Crimson else Obsidian.TextPrimary)
+        }
+    }
+
+    ObsidianSectionCard(accentBarColor = Obsidian.Crimson) {
+        ObsidianChipSelector(
+            label = "Hardware Detector Driver",
+            options = listOf(
+                DetectorDriverMode.UNIDEN_BLE to "Uniden R8 / R4 / R9 BLE",
+                DetectorDriverMode.VALENTINE_V1G2_BLE to "Valentine V1 Gen 2 BLE",
+                DetectorDriverMode.STANDALONE to "Standalone (No RD)",
+            ),
+            selected = det.driverMode,
+            accent = Obsidian.Crimson,
+        ) { mode ->
+            controller.updateSettings { it.copy(detector = it.detector.copy(driverMode = mode)) }
+        }
+
+        ObsidianSliderRow(
+            title = "Quiet Ride Auto-Mute Speed",
+            subtitle = "Software-mutes low-speed X/K/weak Ka bogeys (never mutes Laser or strong Ka)",
+            valueLabel = if (det.quietRideSpeedMph == 0) "Off" else "< ${det.quietRideSpeedMph} mph",
+            value = det.quietRideSpeedMph.toFloat(),
+            range = 0f..55f,
+            accent = Obsidian.Crimson,
+        ) { v -> controller.updateSettings { it.copy(detector = it.detector.copy(quietRideSpeedMph = v.roundToInt())) } }
+
+        if (det.driverMode == DetectorDriverMode.VALENTINE_V1G2_BLE) {
+            ObsidianToggleRow(
+                title = "V1G2 Dark Mode on Connect",
+                subtitle = "Turns off physical V1G2 front display while OpenRadar HUD is active",
+                checked = det.v1DarkModeOnConnect,
+                accent = Obsidian.Violet,
+            ) { on -> controller.setDetectorDarkMode(on) }
+        }
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = controller::muteDetector, modifier = Modifier.weight(1f)) {
+                Text("Mute Detector", color = Obsidian.TextPrimary, fontSize = 12.sp)
+            }
+            OutlinedButton(onClick = { controller.lockoutPrimaryBogey() }, modifier = Modifier.weight(1f)) {
+                Text("Lockout Active Bogey", color = Obsidian.Amber, fontSize = 12.sp)
+            }
+        }
+    }
+
+    // Custom Frequency Rules Editor
+    var newBand by remember { mutableStateOf("K") }
+    var newMinStr by remember { mutableStateOf("24190") }
+    var newMaxStr by remember { mutableStateOf("24210") }
+    var newAction by remember { mutableStateOf(FrequencyRuleAction.MUTE) }
+
+    ObsidianCollapsibleCard(
+        title = "Custom Frequency Rules (${det.frequencyRules.size})",
+        subtitle = "Mute BSM ranges or prioritize known police radar frequencies",
+        accent = Obsidian.Amber,
+        initiallyExpanded = false,
+    ) {
+        det.frequencyRules.forEach { rule ->
+            Surface(
+                color = Obsidian.Tile,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, Obsidian.Border),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(rule.label, color = Obsidian.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            "${rule.bandName} · ${String.format(Locale.US, "%.3f–%.3f GHz", rule.minFreqMhz / 1000.0, rule.maxFreqMhz / 1000.0)} · ${rule.action.name}",
+                            color = Obsidian.TextSecondary,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.5.sp,
+                        )
+                    }
+                    androidx.compose.material3.Switch(
+                        checked = rule.enabled,
+                        onCheckedChange = { controller.toggleFrequencyRule(rule.id, it) },
+                    )
+                    IconButton(onClick = { controller.removeFrequencyRule(rule.id) }, modifier = Modifier.size(30.dp)) {
+                        Icon(Icons.Default.Delete, "Delete rule", tint = Obsidian.Crimson, modifier = Modifier.size(16.dp))
+                    }
+                }
+            }
+        }
+
+        HorizontalDivider(color = Obsidian.Border)
+        ObsidianChipSelector("Band", listOf("K" to "K", "X" to "X", "KA" to "Ka", "MRCD" to "MRCD"), newBand, Obsidian.Amber) { newBand = it }
+        ObsidianChipSelector("Action", listOf(FrequencyRuleAction.MUTE to "Mute", FrequencyRuleAction.LOCKOUT to "Lockout", FrequencyRuleAction.PRIORITIZE to "Prioritize"), newAction, Obsidian.Amber) { newAction = it }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(value = newMinStr, onValueChange = { newMinStr = it }, label = { Text("Min MHz", fontSize = 11.sp) }, singleLine = true, modifier = Modifier.weight(1f))
+            OutlinedTextField(value = newMaxStr, onValueChange = { newMaxStr = it }, label = { Text("Max MHz", fontSize = 11.sp) }, singleLine = true, modifier = Modifier.weight(1f))
+        }
+        Button(
+            onClick = {
+                val lo = newMinStr.toDoubleOrNull() ?: return@Button
+                val hi = newMaxStr.toDoubleOrNull() ?: return@Button
+                if (hi >= lo) {
+                    controller.addFrequencyRule(
+                        FrequencyRule(
+                            id = "rule_${UUID.randomUUID().toString().take(6)}",
+                            label = "$newBand ${newAction.name} (${lo.toInt()}–${hi.toInt()} MHz)",
+                            bandName = newBand,
+                            minFreqMhz = lo,
+                            maxFreqMhz = hi,
+                            action = newAction,
+                            enabled = true,
+                        ),
+                    )
+                }
+            },
+            colors = ButtonDefaults.buttonColors(containerColor = Obsidian.Amber, contentColor = Color.Black),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("Add Frequency Rule", fontWeight = FontWeight.Bold)
+        }
+    }
+}
+
+@Composable
+private fun GpsLockoutsPane(
+    controller: RadarEngineController,
+    settings: com.openradar.core.engine.settings.OpenRadarSettings,
+    entries: List<com.openradar.core.radar.LockoutEntry>,
+) {
+    val det = settings.detector
+    val active = entries.filter { it.isLockedActive }
+    ObsidianHeroStrip(
+        title = "GPS Auto-Lockout Engine",
+        subtitle = "${active.size} active lockouts · ${entries.size - active.size} learning candidates (Ka & Laser never auto-locked)",
+        accent = Obsidian.Amber,
+    )
+
+    ObsidianSectionCard(accentBarColor = Obsidian.Amber) {
+        ObsidianToggleRow("Enable GPS Auto-Lockouts", "Learn repeating stationary X / K / MRCD / MRCT false alerts", det.autoLockoutEnabled, Obsidian.Amber) { on ->
+            controller.updateSettings { it.copy(detector = it.detector.copy(autoLockoutEnabled = on)) }
+        }
+        ObsidianSliderRow("Lockout Zone Radius", "${det.autoLockoutRadiusMeters.roundToInt()} m", det.autoLockoutRadiusMeters.toFloat(), 100f..600f, accent = Obsidian.Amber) { v ->
+            controller.updateSettings { it.copy(detector = it.detector.copy(autoLockoutRadiusMeters = v.toDouble())) }
+        }
+        ObsidianSliderRow("Passes Before Auto-Lock", "${det.autoLockoutPasses} passes", det.autoLockoutPasses.toFloat(), 2f..6f, steps = 3, accent = Obsidian.Amber) { v ->
+            controller.updateSettings { it.copy(detector = it.detector.copy(autoLockoutPasses = v.roundToInt())) }
+        }
+        if (entries.isNotEmpty()) {
+            OutlinedButton(onClick = controller::clearAllLockouts, modifier = Modifier.fillMaxWidth()) {
+                Text("Clear All ${entries.size} Lockouts", color = Obsidian.Crimson, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+
+    ObsidianCollapsibleCard("Stored Lockouts (${entries.size})", "Tap trash icon to delete an individual lockout", Obsidian.Amber, initiallyExpanded = true) {
+        if (entries.isEmpty()) {
+            Text("No GPS lockouts stored yet. Drive past repeating false alerts or tap LOCK on the HUD.", color = Obsidian.TextSecondary, fontSize = 11.5.sp)
+        } else {
+            entries.forEach { e ->
+                Surface(
+                    color = Obsidian.Tile,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, if (e.isLockedActive) Obsidian.Amber.copy(alpha = 0.45f) else Obsidian.Border),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "${e.band.name} ${String.format(Locale.US, "%.3f GHz", e.frequencyMhz / 1000.0)} · ${if (e.isLockedActive) "LOCKED" else "LEARNING (${e.hitCount})"}",
+                                color = if (e.isLockedActive) Obsidian.Amber else Obsidian.TextPrimary,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(
+                                String.format(Locale.US, "%.5f, %.5f · r=%.0fm · %s", e.lat, e.lon, e.radiusMeters, if (e.manual) "Manual" else "Auto"),
+                                color = Obsidian.TextSecondary,
+                                fontSize = 10.sp,
+                            )
+                        }
+                        IconButton(onClick = { controller.removeLockout(e.id) }, modifier = Modifier.size(30.dp)) {
+                            Icon(Icons.Default.Delete, "Remove lockout", tint = Obsidian.Crimson, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ManifestAndCamerasPane(
+    controller: RadarEngineController,
+    settings: com.openradar.core.engine.settings.OpenRadarSettings,
+    manifestState: com.openradar.core.data.ManifestLoadState,
+    exCamCount: Int,
+) {
+    var urlInput by remember(manifestState.sourceUrl) { mutableStateOf(manifestState.sourceUrl ?: "") }
+    var exCamInput by remember(settings.automation.customExCamPath) { mutableStateOf(settings.automation.customExCamPath) }
+
+    ObsidianHeroStrip(
+        title = manifestState.manifest.name,
+        subtitle = manifestState.statusMessage,
+        accent = Obsidian.Blue,
+    ) {
+        if (manifestState.lastError != null) {
+            Text(manifestState.lastError!!, color = Obsidian.Crimson, fontSize = 11.sp)
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            ObsidianMetricTile("Roads/PSL", manifestState.manifest.roadsPsl?.type ?: "None", Modifier.weight(1f), Obsidian.Cyan)
+            ObsidianMetricTile("ADS-B", manifestState.manifest.aircraft.type, Modifier.weight(1f), Obsidian.Emerald)
+            ObsidianMetricTile("ExCam DB", "$exCamCount cams", Modifier.weight(1f), Obsidian.Amber)
+        }
+    }
+
+    ObsidianSectionCard(accentBarColor = Obsidian.Blue) {
+        OutlinedTextField(
+            value = urlInput,
+            onValueChange = { urlInput = it },
+            label = { Text("Drop-In Manifest URL (HTTPS or file://)", fontSize = 11.5.sp) },
+            placeholder = { Text("https://data.yourdomain.com/manifest.json", fontSize = 11.5.sp) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+                onClick = { controller.loadManifestUrl(urlInput) },
+                colors = ButtonDefaults.buttonColors(containerColor = Obsidian.Cyan, contentColor = Color.Black),
+                modifier = Modifier.weight(1f),
+            ) { Text("Load Manifest", fontWeight = FontWeight.Bold) }
+            OutlinedButton(onClick = {
+                urlInput = ""
+                controller.resetManifestToDefaults()
+            }) { Text("Open Defaults", color = Obsidian.TextPrimary) }
+        }
+    }
+
+    ObsidianCollapsibleCard("Custom ExCam Camera Database", "Import CSV / iGO SpeedCam / GeoJSON (all 13 camera & ALPR types)", Obsidian.Amber) {
+        OutlinedTextField(
+            value = exCamInput,
+            onValueChange = { exCamInput = it },
+            label = { Text("Local ExCam File Path", fontSize = 11.5.sp) },
+            placeholder = { Text("/sdcard/Android/data/com.openradar.app/files/cameras.csv", fontSize = 11.sp) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Button(
+            onClick = { controller.reloadExCamDatabase(exCamInput) },
+            colors = ButtonDefaults.buttonColors(containerColor = Obsidian.Amber, contentColor = Color.Black),
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text("Load ExCam Database ($exCamCount active)", fontWeight = FontWeight.Bold) }
+    }
+}
+
+@Composable
+private fun GpsAndSensorsPane(
+    controller: RadarEngineController,
+    settings: com.openradar.core.engine.settings.OpenRadarSettings,
+    engineState: com.openradar.core.engine.model.EngineState,
+    externalBridgeDetected: Boolean,
+    simulationEnabled: Boolean,
+) {
+    val pose = engineState.pose
+    ObsidianHeroStrip(
+        title = "Hybrid 25 Hz GPS & Kinematics",
+        subtitle = if (externalBridgeDetected) "StingerLauncher High-Rate GPS Bridge Active" else "Source: ${engineState.activeSource.name}",
+        accent = Obsidian.Emerald,
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            ObsidianMetricTile("Rate", String.format(Locale.US, "%.1f Hz", engineState.gpsRateHz), Modifier.weight(1f), Obsidian.Cyan)
+            ObsidianMetricTile("Accuracy", pose?.let { String.format(Locale.US, "±%.1f m", it.accuracyM) } ?: "—", Modifier.weight(1f), Obsidian.Emerald)
+            ObsidianMetricTile("Heading", pose?.let { "${it.bearingDeg.roundToInt()}°" } ?: "—", Modifier.weight(1f), Obsidian.TextPrimary)
+        }
+    }
+
+    ObsidianSectionCard(accentBarColor = Obsidian.Emerald) {
+        ObsidianToggleRow(
+            title = "Direct RaceBox 25 Hz BLE",
+            subtitle = if (externalBridgeDetected) "Auto-yielded to StingerLauncher high-rate system bridge" else "Scan and connect directly to RaceBox Mini over BLE",
+            checked = settings.automation.directRaceBoxBleEnabled,
+            accent = Obsidian.Emerald,
+        ) { on ->
+            controller.updateSettings { it.copy(automation = it.automation.copy(directRaceBoxBleEnabled = on)) }
+        }
+        HorizontalDivider(color = Obsidian.Border)
+        ObsidianToggleRow(
+            title = "Simulate 70 mph Highway Drive (25 Hz)",
+            subtitle = "Verify 60 FPS lockstep, Uniden Ka bogey, orbiting patrol aircraft & Risk Score indoors",
+            checked = simulationEnabled,
+            accent = Obsidian.Cyan,
+        ) { controller.setSimulationEnabled(it) }
+    }
+}
+
+@Composable
+private fun AudioAndHapticsPane(
+    controller: RadarEngineController,
+    settings: com.openradar.core.engine.settings.OpenRadarSettings,
+) {
+    val au = settings.audio
+    ObsidianHeroStrip(
+        title = "Priority Audio, Beeper & Haptics",
+        subtitle = "${au.streamMode.name} stream · ${au.toneProfile.name.replace('_', ' ')} · ${(au.volumeGain * 100).roundToInt()}%",
+        accent = Obsidian.Violet,
+    )
+
+    ObsidianSectionCard(accentBarColor = Obsidian.Violet) {
+        ObsidianToggleRow("Master Audio Mute", "Silence all alert tones, beeper, and voice callouts", au.masterMuted, Obsidian.Amber) { on ->
+            controller.updateSettings { it.copy(audio = it.audio.copy(masterMuted = on)) }
+        }
+        ObsidianSliderRow("Alert Volume Gain", "${(au.volumeGain * 100).roundToInt()}%", au.volumeGain, 0.15f..1.0f, accent = Obsidian.Violet) { v ->
+            controller.updateSettings { it.copy(audio = it.audio.copy(volumeGain = v)) }
+        }
+        ObsidianChipSelector(
+            label = "Audio Stream Routing",
+            options = listOf(
+                AudioStreamMode.NAVIGATION to "Navigation",
+                AudioStreamMode.MEDIA to "Media",
+                AudioStreamMode.ALARM to "Alarm",
+                AudioStreamMode.NOTIFICATION to "Notification",
+            ),
+            selected = au.streamMode,
+            accent = Obsidian.Violet,
+        ) { m -> controller.updateSettings { it.copy(audio = it.audio.copy(streamMode = m)) } }
+
+        ObsidianChipSelector(
+            label = "Alert Tone Pack",
+            options = listOf(
+                ToneProfile.TACTICAL to "Tactical",
+                ToneProfile.UNIDEN_CLASSIC to "Uniden Classic",
+                ToneProfile.MINIMAL_CHIME to "Minimal Chime",
+            ),
+            selected = au.toneProfile,
+            accent = Obsidian.Violet,
+        ) { p -> controller.updateSettings { it.copy(audio = it.audio.copy(toneProfile = p)) } }
+    }
+
+    ObsidianCollapsibleCard("Voice TTS, Dynamic Beeper & Visual Flash", "Fine-tune speech announcements, continuous signal cadence & critical screen flash", Obsidian.Violet) {
+        ObsidianToggleRow("Dynamic Proximity / Signal Beeper", "Continuous pulsing tone accelerating with RD signal strength 1–8", au.dynamicBeeperEnabled, Obsidian.Crimson) { on ->
+            controller.updateSettings { it.copy(audio = it.audio.copy(dynamicBeeperEnabled = on)) }
+        }
+        ObsidianToggleRow("Duck Music on Critical Alerts", "Transiently lower Spotify/radio during Laser, Ka, close Police & Patrol Aircraft", au.duckMusicOnCritical, Obsidian.Violet) { on ->
+            controller.updateSettings { it.copy(audio = it.audio.copy(duckMusicOnCritical = on)) }
+        }
+        ObsidianToggleRow("Voice Announcements (TTS)", "Spoken threat alerts via Android Text-to-Speech", au.ttsEnabled, Obsidian.Violet) { on ->
+            controller.updateSettings { it.copy(audio = it.audio.copy(ttsEnabled = on)) }
+        }
+        ObsidianToggleRow("Speak Radar Frequency", "Announce e.g. '34.712 GHz' for hardware bogeys", au.ttsSpeakFrequency, Obsidian.Violet) { on ->
+            controller.updateSettings { it.copy(audio = it.audio.copy(ttsSpeakFrequency = on)) }
+        }
+        ObsidianToggleRow("Speak Threat Distance", "Announce distance ahead for police/cameras/aircraft", au.ttsSpeakDistance, Obsidian.Violet) { on ->
+            controller.updateSettings { it.copy(audio = it.audio.copy(ttsSpeakDistance = on)) }
+        }
+        ObsidianToggleRow("Critical Screen-Edge Flash", "Red cockpit frame pulse during Laser or strong Ka", au.visualScreenFlashOnCritical, Obsidian.Crimson) { on ->
+            controller.updateSettings { it.copy(audio = it.audio.copy(visualScreenFlashOnCritical = on)) }
+        }
+        ObsidianToggleRow("Haptic Vibration on Critical", "Short vibration pulse on phones/tablets", au.vibrateOnCritical, Obsidian.Amber) { on ->
+            controller.updateSettings { it.copy(audio = it.audio.copy(vibrateOnCritical = on)) }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+                onClick = { controller.testAudioAlert(critical = true) },
+                colors = ButtonDefaults.buttonColors(containerColor = Obsidian.Crimson, contentColor = Color.White),
+                modifier = Modifier.weight(1f),
+            ) { Text("Test Critical", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+            OutlinedButton(
+                onClick = { controller.testAudioAlert(critical = false) },
+                modifier = Modifier.weight(1f),
+            ) { Text("Test Advisory", color = Obsidian.TextPrimary, fontSize = 12.sp) }
+        }
+    }
+}
+
+@Composable
+private fun ProfilesAndAutomationPane(
+    context: Context,
+    controller: RadarEngineController,
+    settings: com.openradar.core.engine.settings.OpenRadarSettings,
+    floatingHudRunning: Boolean,
+    alertLog: List<com.openradar.core.engine.settings.AlertHistoryEntry>,
+    onToggleFloatingHud: () -> Unit,
+    onLaunchWaze: () -> Unit,
+    onEnterPip: () -> Unit,
+) {
+    var newProfName by remember { mutableStateOf("") }
+    var newProfBt by remember { mutableStateOf("") }
+    var btTarget by remember(settings.automation.autoStartBluetoothDeviceName) {
+        mutableStateOf(settings.automation.autoStartBluetoothDeviceName)
+    }
+    var importJsonText by remember { mutableStateOf("") }
+    val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
+
+    ObsidianHeroStrip(
+        title = "Settings Packs, Automation & Logs",
+        subtitle = "${settings.profiles.size} packs · ${alertLog.size} logged alerts",
+        accent = Obsidian.Rose,
+    )
+
+    // Settings Packs (HR Profiles parity)
+    ObsidianCollapsibleCard("Settings Packs (Profiles)", "Switch entire driving configurations in 1 tap or auto-trigger via Bluetooth", Obsidian.Rose) {
+        settings.profiles.forEach { prof ->
+            val active = prof.id == settings.activeProfileId
+            Surface(
+                color = if (active) Obsidian.Rose.copy(alpha = 0.14f) else Obsidian.Tile,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, if (active) Obsidian.Rose else Obsidian.Border),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(prof.name, color = Obsidian.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                        Text(
+                            "Act ${prof.alerts.activationSpeedMph} mph · QR ${prof.detector.quietRideSpeedMph} mph" +
+                                (prof.triggerBluetoothName?.let { " · BT: $it" } ?: ""),
+                            color = Obsidian.TextSecondary,
+                            fontSize = 10.sp,
+                        )
+                    }
+                    OutlinedButton(onClick = { controller.applyProfile(prof.id) }) {
+                        Text(if (active) "Active" else "Apply", color = if (active) Obsidian.Rose else Obsidian.Cyan, fontSize = 11.sp)
+                    }
+                    IconButton(onClick = { controller.deleteProfile(prof.id) }, modifier = Modifier.size(28.dp)) {
+                        Icon(Icons.Default.Delete, "Delete pack", tint = Obsidian.Crimson, modifier = Modifier.size(15.dp))
+                    }
+                }
+            }
+        }
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(value = newProfName, onValueChange = { newProfName = it }, label = { Text("New Pack Name", fontSize = 11.sp) }, singleLine = true, modifier = Modifier.weight(1f))
+            OutlinedTextField(value = newProfBt, onValueChange = { newProfBt = it }, label = { Text("BT Trigger (opt)", fontSize = 11.sp) }, singleLine = true, modifier = Modifier.weight(1f))
+        }
+        Button(
+            onClick = {
+                if (newProfName.isNotBlank()) {
+                    controller.saveCurrentAsProfile(newProfName, newProfBt)
+                    newProfName = ""
+                    newProfBt = ""
+                }
+            },
+            colors = ButtonDefaults.buttonColors(containerColor = Obsidian.Rose, contentColor = Color.Black),
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text("Save Current Settings as Pack", fontWeight = FontWeight.Bold) }
+    }
+
+    // Quick Actions & Bluetooth Auto-Start
+    ObsidianSectionCard(accentBarColor = Obsidian.Cyan) {
+        ObsidianToggleRow(
+            title = "Bluetooth Auto-Start",
+            subtitle = "Start OpenRadar engine when vehicle Bluetooth connects",
+            checked = settings.automation.autoStartOnBluetooth,
+            accent = Obsidian.Cyan,
+        ) { on -> controller.updateSettings { it.copy(automation = it.automation.copy(autoStartOnBluetooth = on)) } }
+
+        OutlinedTextField(
+            value = btTarget,
+            onValueChange = {
+                btTarget = it
+                controller.updateSettings { s -> s.copy(automation = s.automation.copy(autoStartBluetoothDeviceName = it)) }
+            },
+            label = { Text("Auto-Start BT Name Filter (blank = any)", fontSize = 11.sp) },
+            placeholder = { Text("Kia Stinger / CarPlay / Uniden", fontSize = 11.sp) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+
+        ObsidianToggleRow(
+            title = "Floating HUD Overlay (Maps / Waze)",
+            subtitle = if (floatingHudRunning) "Overlay active — tap × on pill to close" else "Draggable speed/RD pill over navigation apps",
+            checked = floatingHudRunning,
+            accent = Obsidian.Amber,
+        ) { onToggleFloatingHud() }
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+                onClick = onLaunchWaze,
+                colors = ButtonDefaults.buttonColors(containerColor = Obsidian.Cyan, contentColor = Color.Black),
+                modifier = Modifier.weight(1f),
+            ) { Text("Launch Waze", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+            OutlinedButton(onClick = onEnterPip, modifier = Modifier.weight(1f)) {
+                Text("Enter PiP Mode", color = Obsidian.TextPrimary, fontSize = 12.sp)
+            }
+        }
+    }
+
+    // Backup / Restore Settings JSON
+    ObsidianCollapsibleCard("Backup & Restore Settings JSON", "Copy or import full OpenRadar settings configuration", Obsidian.Blue, initiallyExpanded = false) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+                onClick = {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("OpenRadar Settings", controller.exportSettingsJson()))
+                    Toast.makeText(context, "Settings JSON copied to clipboard", Toast.LENGTH_SHORT).show()
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = Obsidian.Blue, contentColor = Color.White),
+                modifier = Modifier.weight(1f),
+            ) { Text("Copy JSON", fontSize = 12.sp) }
+            OutlinedButton(onClick = { controller.resetAllSettings() }, modifier = Modifier.weight(1f)) {
+                Text("Reset Defaults", color = Obsidian.Crimson, fontSize = 12.sp)
+            }
+        }
+        OutlinedTextField(
+            value = importJsonText,
+            onValueChange = { importJsonText = it },
+            label = { Text("Paste Settings JSON to Import", fontSize = 11.sp) },
+            maxLines = 4,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Button(
+            onClick = {
+                controller.importSettingsJson(importJsonText)
+                    .onSuccess { Toast.makeText(context, "Imported settings", Toast.LENGTH_SHORT).show() }
+                    .onFailure { Toast.makeText(context, "Invalid JSON: ${it.message}", Toast.LENGTH_SHORT).show() }
+            },
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text("Import Settings JSON") }
+    }
+
+    // Session Alert Log Viewer
+    ObsidianCollapsibleCard("Alert Session Log (${alertLog.size})", "Recent high/critical radar, police & patrol aircraft events", Obsidian.Amber, initiallyExpanded = false) {
+        if (alertLog.isEmpty()) {
+            Text("No alerts logged in this session yet.", color = Obsidian.TextSecondary, fontSize = 11.5.sp)
+        } else {
+            OutlinedButton(onClick = controller::clearAlertLog, modifier = Modifier.fillMaxWidth()) {
+                Text("Clear Alert Log", color = Obsidian.Crimson, fontSize = 11.5.sp)
+            }
+            alertLog.asReversed().take(25).forEach { entry ->
+                Surface(color = Obsidian.Tile, shape = RoundedCornerShape(8.dp), border = BorderStroke(1.dp, Obsidian.Border)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 9.dp, vertical = 5.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(entry.title, color = Obsidian.TextPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                            Text("${entry.subtitle} · ${entry.speedMph} mph", color = Obsidian.TextSecondary, fontSize = 10.sp)
+                        }
+                        Text(timeFmt.format(Date(entry.timestampMs)), color = Obsidian.TextMuted, fontFamily = FontFamily.Monospace, fontSize = 10.sp)
+                    }
+                }
+            }
+        }
+    }
+}

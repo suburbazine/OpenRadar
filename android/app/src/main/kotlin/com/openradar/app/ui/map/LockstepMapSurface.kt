@@ -64,6 +64,8 @@ fun LockstepMapSurface(
     weatherMaxZoom: Int,
     heatmapUrl: String?,
     heatmapOpacity: Float,
+    mapTiltDeg: Float = 38f,
+    zoomBias: Float = 0f,
     manualZoomDelta: Float,
     recenterNonce: Int,
     onFreePanChanged: (Boolean) -> Unit,
@@ -81,6 +83,8 @@ fun LockstepMapSurface(
     val latestWeatherMaxZoom by rememberUpdatedState(weatherMaxZoom)
     val latestHeatmapUrl by rememberUpdatedState(heatmapUrl)
     val latestHeatmapOpacity by rememberUpdatedState(heatmapOpacity)
+    val latestMapTilt by rememberUpdatedState(mapTiltDeg)
+    val latestZoomBias by rememberUpdatedState(zoomBias)
 
     var mapLibreMap by remember { mutableStateOf<MapLibreMap?>(null) }
     var freePanMode by remember { mutableStateOf(false) }
@@ -127,6 +131,7 @@ fun LockstepMapSurface(
         engineState.weatherOverlayEnabled,
         weatherTileUrl,
         weatherMaxZoom,
+        engineState.heatmapOverlayEnabled,
         heatmapUrl,
     ) {
         val map = mapLibreMap ?: return@LaunchedEffect
@@ -137,6 +142,7 @@ fun LockstepMapSurface(
             engineState.weatherOverlayEnabled,
             weatherTileUrl,
             weatherMaxZoom,
+            engineState.heatmapOverlayEnabled,
             heatmapUrl,
         ).joinToString("|")
         if (loadedStyleUri == targetKey) return@LaunchedEffect
@@ -151,7 +157,7 @@ fun LockstepMapSurface(
                 weatherEnabled = latestState.weatherOverlayEnabled,
                 weatherUrl = latestWeatherUrl,
                 weatherMaxZoom = latestWeatherMaxZoom,
-                heatmapUrl = latestHeatmapUrl,
+                heatmapUrl = if (latestState.heatmapOverlayEnabled) latestHeatmapUrl else null,
                 heatmapOpacity = latestHeatmapOpacity,
             )
             lastThreatsSig = ""
@@ -186,14 +192,16 @@ fun LockstepMapSurface(
                         ?.setGeoJson(HudGeoJsonBuilder.buildDriverPuckFeature(pose))
 
                     // 2. Update GPU Concentric Range Rings in-place
-                    style.getSourceAs<GeoJsonSource>(SRC_RANGE_RINGS)
-                        ?.setGeoJson(
-                            HudGeoJsonBuilder.buildRangeRingsGeoJson(
-                                center = pose.position,
-                                radiiMeters = state.rangeRingDistancesMeters,
-                                segments = 64,
-                            ),
+                    val ringsGeoJson = if (state.showRangeRings) {
+                        HudGeoJsonBuilder.buildRangeRingsGeoJson(
+                            center = pose.position,
+                            radiiMeters = state.rangeRingDistancesMeters,
+                            segments = 64,
                         )
+                    } else {
+                        """{"type":"FeatureCollection","features":[]}"""
+                    }
+                    style.getSourceAs<GeoJsonSource>(SRC_RANGE_RINGS)?.setGeoJson(ringsGeoJson)
 
                     // 3. Update GPU Threats layer only when threat list changes
                     val sig = state.activeThreats.joinToString("|") {
@@ -213,6 +221,7 @@ fun LockstepMapSurface(
                             right = layout.rightInsetDp * density,
                             bottom = layout.bottomInsetDp * density,
                         )
+                        val effectiveZoomDelta = latestZoomDelta + latestZoomBias
                         val solved = ViewportCenteringSolver.solveCamera(
                             viewportWidthPx = mapView.width.toDouble(),
                             viewportHeightPx = mapView.height.toDouble(),
@@ -220,8 +229,9 @@ fun LockstepMapSurface(
                             safeInsetsPx = insetsPx,
                             pose = pose,
                             config = ViewportCameraConfig(
-                                manualZoomOverride = if (kotlin.math.abs(latestZoomDelta) > 0.05f) {
-                                    (13.8 + latestZoomDelta).coerceIn(10.5, 17.8)
+                                tiltDeg = latestMapTilt.toDouble(),
+                                manualZoomOverride = if (kotlin.math.abs(effectiveZoomDelta) > 0.05f) {
+                                    (13.8 + effectiveZoomDelta).coerceIn(10.5, 17.8)
                                 } else null,
                             ),
                         )
@@ -299,8 +309,6 @@ private fun installHudLayers(
             style.addSource(RasterDemSource(SRC_TERRAIN_DEM, demTileSet, 256))
             val hillshade = HillshadeLayer(LAYER_HILLSHADE, SRC_TERRAIN_DEM).withProperties(
                 PropertyFactory.hillshadeExaggeration(if (darkTheme) 0.35f else 0.45f),
-                PropertyFactory.hillshadeShadowColor(Expression.color(Color.parseColor(if (darkTheme) "#000000" else "#334155"))),
-                PropertyFactory.hillshadeHighlightColor(Expression.color(Color.parseColor(if (darkTheme) "#93C5FD" else "#FFFFFF"))),
                 PropertyFactory.hillshadeAccentColor(if (darkTheme) "#1E293B" else "#64748B"),
             )
             if (style.getLayer("road-minor") != null) {

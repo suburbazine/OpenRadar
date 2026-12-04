@@ -97,5 +97,12 @@ class RadarEngineService : Service() {
                 context.startService(intent)
             }
         }
+
+        fun stop(context: Context) {
+            runCatching {
+                val intent = Intent(context, RadarEngineService::class.java).setAction(ACTION_STOP)
+                context.startService(intent)
+            }
+        }
     }
 }

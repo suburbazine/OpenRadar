@@ -32,6 +32,7 @@ data class RadarBogey(
     val muteReason: MuteReason = MuteReason.NOT_MUTED,
     val laserGunName: String? = null,
     val lockedOut: Boolean = false,
+    val prioritized: Boolean = false,
 ) {
     val muted: Boolean get() = muteReason != MuteReason.NOT_MUTED || lockedOut
 
@@ -76,6 +77,7 @@ interface RadarDetectorDriver {
     fun requestMute(mute: Boolean = true)
     fun requestMuteMemory(add: Boolean = true) {}
     fun requestUserMark(add: Boolean = true) {}
+    fun setDarkMode(dark: Boolean) {}
 }
 
 class StandaloneDetectorDriver : RadarDetectorDriver {

@@ -34,11 +34,21 @@ data class LockoutEntry(
  */
 class GpsLockoutStore(
     private val storageFile: File? = null,
-    private val defaultRadiusMeters: Double = 250.0,
+    defaultRadiusMeters: Double = 250.0,
     private val frequencyToleranceMhz: Double = 18.0,
-    private val autoLockThreshold: Int = 3,
+    autoLockThreshold: Int = 3,
     private val minPassSeparationMs: Long = 60_000L,
 ) {
+    @Volatile var defaultRadiusMeters: Double = defaultRadiusMeters
+    @Volatile var autoLockThreshold: Int = autoLockThreshold
+    @Volatile var autoLockEnabled: Boolean = true
+
+    @Synchronized
+    fun updateConfig(radiusMeters: Double, passes: Int, enabled: Boolean) {
+        defaultRadiusMeters = radiusMeters.coerceIn(50.0, 1_000.0)
+        autoLockThreshold = passes.coerceIn(1, 10)
+        autoLockEnabled = enabled
+    }
     private val json = Json {
         ignoreUnknownKeys = true
         prettyPrint = true
@@ -67,6 +77,7 @@ class GpsLockoutStore(
         nowEpochMs: Long = System.currentTimeMillis(),
     ): RadarBogey {
         if (!driverPos.isValid()) return bogey
+        if (!autoLockEnabled) return bogey
         if (!isAutoLockableBand(bogey.band)) return bogey
         val freq = bogey.frequencyMhz ?: return bogey
 
