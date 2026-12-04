@@ -1,0 +1,437 @@
+package com.openradar.app.ui.map
+
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
+import android.view.Choreographer
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.openradar.app.engine.RadarEngineController
+import com.openradar.core.engine.geojson.HudGeoJsonBuilder
+import com.openradar.core.engine.model.EngineState
+import com.openradar.core.engine.viewport.HudLayoutSpec
+import com.openradar.core.engine.viewport.SafeInsetsPx
+import com.openradar.core.engine.viewport.ViewportCameraConfig
+import com.openradar.core.engine.viewport.ViewportCenteringSolver
+import org.maplibre.android.camera.CameraPosition
+import org.maplibre.android.geometry.LatLng
+import org.maplibre.android.maps.MapLibreMap
+import org.maplibre.android.maps.MapView
+import org.maplibre.android.maps.Style
+import org.maplibre.android.style.expressions.Expression
+import org.maplibre.android.style.layers.CircleLayer
+import org.maplibre.android.style.layers.HillshadeLayer
+import org.maplibre.android.style.layers.LineLayer
+import org.maplibre.android.style.layers.Property
+import org.maplibre.android.style.layers.PropertyFactory
+import org.maplibre.android.style.layers.RasterLayer
+import org.maplibre.android.style.layers.SymbolLayer
+import org.maplibre.android.style.sources.GeoJsonSource
+import org.maplibre.android.style.sources.RasterDemSource
+import org.maplibre.android.style.sources.RasterSource
+import org.maplibre.android.style.sources.TileSet
+
+/**
+ * 60 FPS Lockstep MapLibre OpenGL ES map surface.
+ *
+ * Driven by a single Choreographer vsync callback so camera movement, car puck icon,
+ * concentric GPU range rings, and threat markers update in exact lockstep on every frame
+ * with zero 200ms drop throttling and zero Binder-IPC circle recreation flicker.
+ */
+@Composable
+fun LockstepMapSurface(
+    controller: RadarEngineController,
+    engineState: EngineState,
+    layoutSpec: HudLayoutSpec,
+    styleUri: String,
+    terrainUrl: String?,
+    weatherTileUrl: String?,
+    heatmapUrl: String?,
+    heatmapOpacity: Float,
+    manualZoomDelta: Float,
+    recenterNonce: Int,
+    onFreePanChanged: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val density = LocalDensity.current.density.toDouble()
+
+    val latestState by rememberUpdatedState(engineState)
+    val latestLayout by rememberUpdatedState(layoutSpec)
+    val latestZoomDelta by rememberUpdatedState(manualZoomDelta)
+    val latestTerrainUrl by rememberUpdatedState(terrainUrl)
+    val latestWeatherUrl by rememberUpdatedState(weatherTileUrl)
+    val latestHeatmapUrl by rememberUpdatedState(heatmapUrl)
+    val latestHeatmapOpacity by rememberUpdatedState(heatmapOpacity)
+
+    var mapLibreMap by remember { mutableStateOf<MapLibreMap?>(null) }
+    var freePanMode by remember { mutableStateOf(false) }
+    var lastUserGestureMs by remember { mutableStateOf(0L) }
+    var loadedStyleUri by remember { mutableStateOf<String?>(null) }
+    var lastThreatsSig by remember { mutableStateOf("") }
+
+    val mapView = remember {
+        MapView(context).apply {
+            onCreate(null)
+        }
+    }
+
+    LaunchedEffect(recenterNonce) {
+        if (recenterNonce > 0) {
+            freePanMode = false
+            onFreePanChanged(false)
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, mapView) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> mapView.onStart()
+                Lifecycle.Event.ON_RESUME -> mapView.onResume()
+                Lifecycle.Event.ON_PAUSE -> mapView.onPause()
+                Lifecycle.Event.ON_STOP -> mapView.onStop()
+                Lifecycle.Event.ON_DESTROY -> mapView.onDestroy()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    // Reload style whenever Day/Night, basemap URL, or raster overlay configuration changes
+    LaunchedEffect(
+        mapLibreMap,
+        styleUri,
+        engineState.terrainOverlayEnabled,
+        terrainUrl,
+        engineState.weatherOverlayEnabled,
+        weatherTileUrl,
+        heatmapUrl,
+    ) {
+        val map = mapLibreMap ?: return@LaunchedEffect
+        val targetKey = listOf(
+            styleUri,
+            engineState.terrainOverlayEnabled,
+            terrainUrl,
+            engineState.weatherOverlayEnabled,
+            weatherTileUrl,
+            heatmapUrl,
+        ).joinToString("|")
+        if (loadedStyleUri == targetKey) return@LaunchedEffect
+        loadedStyleUri = targetKey
+
+        map.setStyle(Style.Builder().fromUri(styleUri)) { style ->
+            installHudLayers(
+                style = style,
+                darkTheme = latestState.darkTheme,
+                terrainEnabled = latestState.terrainOverlayEnabled,
+                terrainUrl = latestTerrainUrl,
+                weatherEnabled = latestState.weatherOverlayEnabled,
+                weatherUrl = latestWeatherUrl,
+                heatmapUrl = latestHeatmapUrl,
+                heatmapOpacity = latestHeatmapOpacity,
+            )
+            lastThreatsSig = ""
+        }
+    }
+
+    // Single-clock 60 FPS Choreographer lockstep loop
+    DisposableEffect(mapLibreMap, mapView) {
+        val map = mapLibreMap
+        if (map == null) {
+            onDispose { }
+        } else {
+            val choreographer = Choreographer.getInstance()
+            val frameCallback = object : Choreographer.FrameCallback {
+                override fun doFrame(frameTimeNanos: Long) {
+                    choreographer.postFrameCallback(this)
+
+                    val style = map.style
+                    if (style == null || !style.isFullyLoaded) return
+
+                    val pose = controller.samplePoseAt(frameTimeNanos) ?: return
+                    val state = latestState
+                    val layout = latestLayout
+
+                    if (freePanMode && (System.currentTimeMillis() - lastUserGestureMs) > 10_000L) {
+                        freePanMode = false
+                        onFreePanChanged(false)
+                    }
+
+                    // 1. Update GPU Driver Car Puck
+                    style.getSourceAs<GeoJsonSource>(SRC_DRIVER_PUCK)
+                        ?.setGeoJson(HudGeoJsonBuilder.buildDriverPuckFeature(pose))
+
+                    // 2. Update GPU Concentric Range Rings in-place
+                    style.getSourceAs<GeoJsonSource>(SRC_RANGE_RINGS)
+                        ?.setGeoJson(
+                            HudGeoJsonBuilder.buildRangeRingsGeoJson(
+                                center = pose.position,
+                                radiiMeters = state.rangeRingDistancesMeters,
+                                segments = 64,
+                            ),
+                        )
+
+                    // 3. Update GPU Threats layer only when threat list changes
+                    val sig = state.activeThreats.joinToString("|") {
+                        "${it.id}:${it.position.lat}:${it.position.lon}:${it.severity}:${it.muted}"
+                    }
+                    if (sig != lastThreatsSig) {
+                        lastThreatsSig = sig
+                        style.getSourceAs<GeoJsonSource>(SRC_THREATS)
+                            ?.setGeoJson(HudGeoJsonBuilder.buildThreatsGeoJson(state.activeThreats))
+                    }
+
+                    // 4. Solve True Visible-Viewport Camera & apply in a SINGLE GPU call
+                    if (!freePanMode && mapView.width > 0 && mapView.height > 0) {
+                        val insetsPx = SafeInsetsPx(
+                            left = layout.leftInsetDp * density,
+                            top = layout.topInsetDp * density,
+                            right = layout.rightInsetDp * density,
+                            bottom = layout.bottomInsetDp * density,
+                        )
+                        val solved = ViewportCenteringSolver.solveCamera(
+                            viewportWidthPx = mapView.width.toDouble(),
+                            viewportHeightPx = mapView.height.toDouble(),
+                            density = density,
+                            safeInsetsPx = insetsPx,
+                            pose = pose,
+                            config = ViewportCameraConfig(
+                                manualZoomOverride = if (kotlin.math.abs(latestZoomDelta) > 0.05f) {
+                                    (13.8 + latestZoomDelta).coerceIn(10.5, 17.8)
+                                } else null,
+                            ),
+                        )
+
+                        map.cameraPosition = CameraPosition.Builder()
+                            .target(LatLng(solved.target.lat, solved.target.lon))
+                            .zoom(solved.zoom)
+                            .bearing(solved.bearingDeg)
+                            .tilt(solved.tiltDeg)
+                            .padding(
+                                solved.paddingLeftPx,
+                                solved.paddingTopPx,
+                                solved.paddingRightPx,
+                                solved.paddingBottomPx,
+                            )
+                            .build()
+                    }
+                }
+            }
+            choreographer.postFrameCallback(frameCallback)
+            onDispose {
+                choreographer.removeFrameCallback(frameCallback)
+            }
+        }
+    }
+
+    AndroidView(
+        factory = {
+            mapView.getMapAsync { map ->
+                map.uiSettings.apply {
+                    isCompassEnabled = false
+                    isLogoEnabled = false
+                    isAttributionEnabled = false
+                    isRotateGesturesEnabled = true
+                    isTiltGesturesEnabled = true
+                }
+                map.addOnCameraMoveStartedListener { reason ->
+                    if (reason == MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE) {
+                        freePanMode = true
+                        lastUserGestureMs = System.currentTimeMillis()
+                        onFreePanChanged(true)
+                    }
+                }
+                map.cameraPosition = CameraPosition.Builder()
+                    .target(LatLng(39.8283, -98.5795))
+                    .zoom(4.2)
+                    .build()
+                mapLibreMap = map
+            }
+            mapView
+        },
+        modifier = modifier,
+    )
+}
+
+private fun installHudLayers(
+    style: Style,
+    darkTheme: Boolean,
+    terrainEnabled: Boolean,
+    terrainUrl: String?,
+    weatherEnabled: Boolean,
+    weatherUrl: String?,
+    heatmapUrl: String?,
+    heatmapOpacity: Float,
+) {
+    // 1. Optional 3D Terrain Hillshade (AWS Terrarium DEM) placed beneath roads
+    if (terrainEnabled && !terrainUrl.isNullOrBlank()) {
+        runCatching {
+            val demTileSet = TileSet("2.1.0", terrainUrl).apply {
+                encoding = "terrarium"
+                minZoom = 3f
+                maxZoom = 14f
+            }
+            style.addSource(RasterDemSource(SRC_TERRAIN_DEM, demTileSet, 256))
+            val hillshade = HillshadeLayer(LAYER_HILLSHADE, SRC_TERRAIN_DEM).withProperties(
+                PropertyFactory.hillshadeExaggeration(if (darkTheme) 0.35f else 0.45f),
+                PropertyFactory.hillshadeShadowColor(Expression.color(Color.parseColor(if (darkTheme) "#000000" else "#334155"))),
+                PropertyFactory.hillshadeHighlightColor(Expression.color(Color.parseColor(if (darkTheme) "#93C5FD" else "#FFFFFF"))),
+                PropertyFactory.hillshadeAccentColor(if (darkTheme) "#1E293B" else "#64748B"),
+            )
+            if (style.getLayer("road-minor") != null) {
+                style.addLayerBelow(hillshade, "road-minor")
+            } else {
+                style.addLayer(hillshade)
+            }
+        }
+    }
+
+    // 2. Optional Weather Radar Raster Overlay (RainViewer / custom XYZ)
+    if (weatherEnabled && !weatherUrl.isNullOrBlank()) {
+        runCatching {
+            val wxTileSet = TileSet("2.1.0", weatherUrl).apply {
+                minZoom = 1f
+                maxZoom = 12f
+            }
+            style.addSource(RasterSource(SRC_WEATHER, wxTileSet, 256))
+            val wxLayer = RasterLayer(LAYER_WEATHER, SRC_WEATHER).withProperties(
+                PropertyFactory.rasterOpacity(0.55f),
+                PropertyFactory.rasterFadeDuration(0f),
+            )
+            if (style.getLayer("road-minor") != null) {
+                style.addLayerBelow(wxLayer, "road-minor")
+            } else {
+                style.addLayer(wxLayer)
+            }
+        }
+    }
+
+    // 3. Optional User-Supplied Enforcement Heatmap XYZ Overlay (from OpenRadarManifest)
+    if (!heatmapUrl.isNullOrBlank()) {
+        runCatching {
+            val hmTileSet = TileSet("2.1.0", heatmapUrl).apply {
+                minZoom = 4f
+                maxZoom = 15f
+            }
+            style.addSource(RasterSource(SRC_HEATMAP, hmTileSet, 256))
+            style.addLayer(
+                RasterLayer(LAYER_HEATMAP, SRC_HEATMAP).withProperties(
+                    PropertyFactory.rasterOpacity(heatmapOpacity.coerceIn(0.1f, 0.9f)),
+                    PropertyFactory.rasterFadeDuration(0f),
+                ),
+            )
+        }
+    }
+
+    // 4. Concentric Range Rings (GPU LineLayer)
+    style.addSource(GeoJsonSource(SRC_RANGE_RINGS))
+    style.addLayer(
+        LineLayer(LAYER_RANGE_RINGS, SRC_RANGE_RINGS).withProperties(
+            PropertyFactory.lineColor(if (darkTheme) "#38BDF8" else "#0284C7"),
+            PropertyFactory.lineOpacity(if (darkTheme) 0.38f else 0.45f),
+            PropertyFactory.lineWidth(1.6f),
+            PropertyFactory.lineDasharray(arrayOf(4f, 3f)),
+        ),
+    )
+
+    // 5. Threats / Alerts GPU Layer (color-coded by severity)
+    style.addSource(GeoJsonSource(SRC_THREATS))
+    style.addLayer(
+        CircleLayer(LAYER_THREATS_CIRCLE, SRC_THREATS).withProperties(
+            PropertyFactory.circleRadius(10f),
+            PropertyFactory.circleColor(
+                Expression.match(
+                    Expression.get("severity"),
+                    Expression.literal("CRITICAL"), Expression.color(Color.parseColor("#EF4444")),
+                    Expression.literal("HIGH"), Expression.color(Color.parseColor("#F97316")),
+                    Expression.literal("MEDIUM"), Expression.color(Color.parseColor("#FACC15")),
+                    Expression.color(Color.parseColor("#38BDF8")),
+                ),
+            ),
+            PropertyFactory.circleStrokeWidth(2.2f),
+            PropertyFactory.circleStrokeColor("#FFFFFF"),
+        ),
+    )
+
+    // 6. Driver Car Puck Icon (crisp generated vector arrow)
+    style.addImage(IMG_DRIVER_ARROW, createDriverArrowBitmap())
+    style.addSource(GeoJsonSource(SRC_DRIVER_PUCK))
+    style.addLayer(
+        SymbolLayer(LAYER_DRIVER_PUCK, SRC_DRIVER_PUCK).withProperties(
+            PropertyFactory.iconImage(IMG_DRIVER_ARROW),
+            PropertyFactory.iconSize(1.0f),
+            PropertyFactory.iconAllowOverlap(true),
+            PropertyFactory.iconIgnorePlacement(true),
+            PropertyFactory.iconRotationAlignment(Property.ICON_ROTATION_ALIGNMENT_MAP),
+            PropertyFactory.iconRotate(Expression.get("bearing")),
+        ),
+    )
+}
+
+private fun createDriverArrowBitmap(): Bitmap {
+    val size = 96
+    val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+    val c = Canvas(bmp)
+    val cx = size / 2f
+    val cy = size / 2f
+
+    val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(65, 0, 212, 255)
+        style = Paint.Style.FILL
+    }
+    c.drawCircle(cx, cy, 42f, haloPaint)
+
+    val path = Path().apply {
+        moveTo(cx, 12f)
+        lineTo(size - 18f, size - 16f)
+        lineTo(cx, size - 30f)
+        lineTo(18f, size - 16f)
+        close()
+    }
+    val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.STROKE
+        strokeWidth = 6f
+        strokeJoin = Paint.Join.ROUND
+    }
+    val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#00D4FF")
+        style = Paint.Style.FILL
+    }
+    c.drawPath(path, strokePaint)
+    c.drawPath(path, fillPaint)
+    return bmp
+}
+
+private const val SRC_TERRAIN_DEM = "openradar-terrain-dem"
+private const val LAYER_HILLSHADE = "openradar-hillshade"
+private const val SRC_WEATHER = "openradar-weather-src"
+private const val LAYER_WEATHER = "openradar-weather-layer"
+private const val SRC_HEATMAP = "openradar-heatmap-src"
+private const val LAYER_HEATMAP = "openradar-heatmap-layer"
+private const val SRC_RANGE_RINGS = "openradar-range-rings-src"
+private const val LAYER_RANGE_RINGS = "openradar-range-rings-layer"
+private const val SRC_THREATS = "openradar-threats-src"
+private const val LAYER_THREATS_CIRCLE = "openradar-threats-circle"
+private const val SRC_DRIVER_PUCK = "openradar-driver-puck-src"
+private const val LAYER_DRIVER_PUCK = "openradar-driver-puck-layer"
+private const val IMG_DRIVER_ARROW = "openradar-driver-arrow"

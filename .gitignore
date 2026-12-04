@@ -1,0 +1,13 @@
+.gradle/
+**/build/
+local.properties
+*.iml
+.idea/
+*.keystore
+*.jks
+*.apk
+*.aab
+*.pmtiles
+*.osm.pbf
+.DS_Store
+Thumbs.db

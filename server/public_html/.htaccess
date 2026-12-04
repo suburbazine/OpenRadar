@@ -1,0 +1,37 @@
+# OpenRadar WHM/cPanel Static PMTiles & Manifest Configuration
+# Enables clean HTTP Range requests & CORS for Apache / LiteSpeed.
+
+<IfModule mod_mime.c>
+    AddType application/vnd.pmtiles .pmtiles
+    AddType application/json .json
+</IfModule>
+
+# CRITICAL: Never gzip-recompress .pmtiles on the fly or Range byte offsets break!
+<IfModule mod_setenvif.c>
+    SetEnvIfNoCase Request_URI "\.pmtiles$" no-gzip dont-vary
+</IfModule>
+
+<IfModule mod_headers.c>
+    Header always set Access-Control-Allow-Origin "*"
+    Header always set Access-Control-Allow-Methods "GET, HEAD, OPTIONS"
+    Header always set Access-Control-Allow-Headers "Range, If-Modified-Since, If-None-Match"
+    Header always set Access-Control-Expose-Headers "Accept-Ranges, Content-Length, Content-Range, ETag"
+
+    <FilesMatch "\.pmtiles$">
+        Header set Accept-Ranges "bytes"
+        Header set Cache-Control "public, max-age=604800, immutable"
+    </FilesMatch>
+
+    <FilesMatch "^manifest\.json$">
+        Header set Cache-Control "public, max-age=300"
+    </FilesMatch>
+</IfModule>
+
+# Handle CORS preflight cleanly
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+    RewriteCond %{REQUEST_METHOD} OPTIONS
+    RewriteRule ^(.*)$ $1 [R=204,L]
+</IfModule>
+
+Options -Indexes

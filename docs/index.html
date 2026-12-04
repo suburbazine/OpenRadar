@@ -1,0 +1,1348 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OpenRadar — Drop-In Config &amp; WHM Hosting Builder</title>
+  <style>
+    :root {
+      --bg: #070b12;
+      --panel: #0d1422;
+      --panel-2: #111b2e;
+      --border: #1e2d45;
+      --cyan: #00d4ff;
+      --cyan-dim: rgba(0, 212, 255, 0.14);
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: radial-gradient(circle at 18% 0%, #0f1d36 0%, var(--bg) 52%);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    a { color: var(--cyan); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    header {
+      border-bottom: 1px solid var(--border);
+      background: rgba(7, 11, 18, 0.88);
+      backdrop-filter: blur(10px);
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+    .header-inner {
+      max-width: 1440px;
+      margin: 0 auto;
+      padding: 14px 20px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .logo {
+      width: 36px;
+      height: 36px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, #00d4ff, #0284c7);
+      display: grid;
+      place-items: center;
+      box-shadow: 0 0 20px rgba(0, 212, 255, 0.35);
+      flex-shrink: 0;
+    }
+    .brand h1 {
+      font-size: 18px;
+      margin: 0;
+      letter-spacing: 0.02em;
+    }
+    .brand p {
+      margin: 0;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .presets {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    .btn {
+      font-family: var(--sans);
+      font-size: 12.5px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text);
+      padding: 7px 12px;
+      border-radius: 8px;
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s, transform 0.08s;
+    }
+    .btn:hover { border-color: var(--cyan); background: #16233b; }
+    .btn:active { transform: translateY(1px); }
+    .btn-primary {
+      background: var(--cyan);
+      color: #03131d;
+      border-color: var(--cyan);
+    }
+    .btn-primary:hover { background: #38e0ff; border-color: #38e0ff; }
+    .btn-ghost { background: transparent; }
+    .btn-sm { padding: 5px 10px; font-size: 12px; }
+
+    main {
+      max-width: 1440px;
+      margin: 0 auto;
+      padding: 18px 20px 42px;
+      display: grid;
+      grid-template-columns: minmax(360px, 1.08fr) minmax(360px, 0.92fr);
+      gap: 18px;
+      align-items: start;
+    }
+    @media (max-width: 980px) {
+      main { grid-template-columns: 1fr; }
+    }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px;
+      margin-bottom: 14px;
+    }
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid rgba(30, 45, 69, 0.7);
+    }
+    .card-title {
+      font-size: 14px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--cyan);
+      margin: 0;
+    }
+    .badge {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 3px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      font-family: var(--mono);
+    }
+    .badge-ok { color: var(--green); border-color: rgba(34, 197, 94, 0.45); background: rgba(34, 197, 94, 0.1); }
+    .badge-warn { color: var(--amber); border-color: rgba(245, 158, 11, 0.45); background: rgba(245, 158, 11, 0.1); }
+    .badge-err { color: var(--red); border-color: rgba(239, 68, 68, 0.45); background: rgba(239, 68, 68, 0.1); }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+    @media (max-width: 620px) {
+      .grid-2 { grid-template-columns: 1fr; }
+    }
+    .field { margin-bottom: 10px; }
+    .field:last-child { margin-bottom: 0; }
+    label {
+      display: block;
+      font-size: 12px;
+      font-weight: 600;
+      color: #cbd5e1;
+      margin-bottom: 4px;
+    }
+    .hint {
+      font-size: 11px;
+      color: var(--muted);
+      margin-top: 3px;
+    }
+    input[type="text"], input[type="url"], input[type="number"], select, textarea {
+      width: 100%;
+      background: #080e1a;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 13px;
+      font-family: var(--mono);
+      outline: none;
+    }
+    input:focus, select:focus, textarea:focus {
+      border-color: var(--cyan);
+      box-shadow: 0 0 0 2px var(--cyan-dim);
+    }
+    select { font-family: var(--sans); }
+    .toggle-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 6px 0;
+    }
+    .toggle-row span { font-size: 12.5px; color: #cbd5e1; }
+    .toggle-row small { display: block; font-size: 11px; color: var(--muted); }
+    input[type="checkbox"] {
+      width: 18px;
+      height: 18px;
+      accent-color: var(--cyan);
+      cursor: pointer;
+    }
+    input[type="range"] {
+      width: 100%;
+      accent-color: var(--cyan);
+    }
+
+    /* Sticky Right Output Pane */
+    .output-pane {
+      position: sticky;
+      top: 76px;
+    }
+    .tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 10px;
+    }
+    .tab {
+      background: #09101d;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 700;
+      padding: 6px 11px;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+    .tab.active {
+      background: var(--cyan-dim);
+      border-color: var(--cyan);
+      color: var(--cyan);
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+    }
+    .toolbar-group {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+    }
+    pre.code-out {
+      margin: 0;
+      background: #060a11;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+      font-family: var(--mono);
+      font-size: 12px;
+      line-height: 1.5;
+      color: #e2e8f0;
+      overflow: auto;
+      max-height: 58vh;
+      white-space: pre;
+    }
+    .issues {
+      margin-top: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .issue {
+      font-size: 12px;
+      padding: 7px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+    }
+    .issue.warn { border-color: rgba(245, 158, 11, 0.45); background: rgba(245, 158, 11, 0.08); color: #fde68a; }
+    .issue.err { border-color: rgba(239, 68, 68, 0.45); background: rgba(239, 68, 68, 0.1); color: #fecaca; }
+    .issue.ok { border-color: rgba(34, 197, 94, 0.45); background: rgba(34, 197, 94, 0.08); color: #bbf7d0; }
+
+    .toast {
+      position: fixed;
+      bottom: 20px;
+      right: 20px;
+      background: #0f172a;
+      border: 1px solid var(--cyan);
+      color: var(--text);
+      padding: 10px 14px;
+      border-radius: 10px;
+      font-size: 13px;
+      font-weight: 600;
+      box-shadow: 0 10px 30px rgba(0,0,0,0.5);
+      opacity: 0;
+      pointer-events: none;
+      transform: translateY(8px);
+      transition: opacity 0.2s, transform 0.2s;
+      z-index: 50;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(2, 6, 14, 0.78);
+      display: none;
+      place-items: center;
+      z-index: 60;
+      padding: 20px;
+    }
+    .modal-backdrop.open { display: grid; }
+    .modal {
+      width: min(640px, 100%);
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px;
+    }
+    .hidden { display: none !important; }
+    footer {
+      max-width: 1440px;
+      margin: 0 auto;
+      padding: 0 20px 28px;
+      font-size: 12px;
+      color: var(--muted);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 10px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="header-inner">
+      <div class="brand">
+        <div class="logo" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+            <path d="M12 2L20 20L12 16L4 20L12 2Z" fill="#03131d" stroke="#ffffff" stroke-width="1.5" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <div>
+          <h1>OpenRadar Config Builder</h1>
+          <p>Drop-In Manifest v1 &amp; WHM/cPanel Static Hosting Generator</p>
+        </div>
+      </div>
+      <div class="presets">
+        <button class="btn" id="presetOpen">Open Defaults</button>
+        <button class="btn" id="presetWhm">WHM / cPanel Pack</button>
+        <button class="btn" id="presetOffline">Offline Local Packs</button>
+        <button class="btn btn-ghost" id="btnImport">Import JSON</button>
+        <button class="btn btn-primary" id="btnShareLink">Copy Share URL</button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- LEFT: Interactive Config Form -->
+    <section>
+      <!-- Quick WHM Domain & Region Card -->
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">1. Pack Identity &amp; Hosting Quick-Fill</h2>
+          <span class="badge">schemaVersion: 1</span>
+        </div>
+        <div class="grid-2">
+          <div class="field">
+            <label for="packName">Manifest Name</label>
+            <input type="text" id="packName" value="OpenRadar Open Defaults" />
+          </div>
+          <div class="field">
+            <label for="baseDomain">Your WHM / Server Base URL</label>
+            <input type="url" id="baseDomain" value="https://data.yourdomain.com" placeholder="https://data.yourdomain.com" />
+            <div class="hint">Used by WHM preset, cron command, and Go ADS-B relay snippets.</div>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="field">
+            <label for="osmRegion">Geofabrik OSM Region (for Cron Builder)</label>
+            <select id="osmRegion">
+              <option value="north-america/us/ohio">US — Ohio (~220 MB PBF)</option>
+              <option value="north-america/us-midwest">US — Midwest Region</option>
+              <option value="north-america/us-northeast">US — Northeast Region</option>
+              <option value="north-america/us-south">US — South Region</option>
+              <option value="north-america/us-west">US — West Region</option>
+              <option value="north-america/us">United States — Full (~10 GB PBF)</option>
+              <option value="north-america/canada">Canada</option>
+              <option value="europe">Europe</option>
+              <option value="custom">Custom Geofabrik Path...</option>
+            </select>
+          </div>
+          <div class="field" id="customRegionWrap" style="display:none;">
+            <label for="customRegion">Custom Geofabrik Path</label>
+            <input type="text" id="customRegion" value="north-america/us/michigan" />
+          </div>
+          <div class="field">
+            <label for="outDir">WHM Document Root (`OUT_DIR`)</label>
+            <input type="text" id="outDir" value="/home/YOURUSER/public_html" />
+          </div>
+        </div>
+      </div>
+
+      <!-- Basemap -->
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">2. Tactical Vector Basemap</h2>
+          <span class="badge">MapLibre GL Style</span>
+        </div>
+        <div class="field">
+          <label for="basemapPreset">Basemap Preset</label>
+          <select id="basemapPreset">
+            <option value="builtin">Built-In WME Tactical Day &amp; Night (OpenFreeMap)</option>
+            <option value="custom">Custom MapLibre Style JSON URLs</option>
+          </select>
+        </div>
+        <div class="grid-2" id="basemapCustomFields">
+          <div class="field">
+            <label for="styleDayUrl">Day Style URL</label>
+            <input type="text" id="styleDayUrl" value="asset://styles/openradar_tactical_day.json" />
+          </div>
+          <div class="field">
+            <label for="styleNightUrl">Night Style URL</label>
+            <input type="text" id="styleNightUrl" value="asset://styles/openradar_tactical_night.json" />
+          </div>
+        </div>
+      </div>
+
+      <!-- Roads / PSL & Fixed Cameras -->
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">3. Roads / Posted Speed Limits &amp; Fixed Cameras</h2>
+          <span class="badge">PMTiles v3 Range</span>
+        </div>
+        <div class="grid-2">
+          <div class="field">
+            <label for="roadsMode">Roads &amp; PSL Source</label>
+            <select id="roadsMode">
+              <option value="overpass_fallback">Overpass API Fallback Only (Zero Server)</option>
+              <option value="pmtiles_http">Remote PMTiles (HTTP Range / WHM)</option>
+              <option value="pmtiles_local">Offline Local PMTiles (On Device)</option>
+              <option value="disabled">Disabled</option>
+            </select>
+          </div>
+          <div class="field" id="roadsUrlWrap">
+            <label for="roadsUrl" id="roadsUrlLabel">Roads PMTiles URL / Path</label>
+            <input type="text" id="roadsUrl" placeholder="https://data.yourdomain.com/tiles/roads-psl.pmtiles" />
+          </div>
+        </div>
+        <div class="toggle-row" id="roadsFallbackRow">
+          <div>
+            <span>Enable Overpass API Fallback</span>
+            <small>Rate-limited OSM road &amp; maxspeed lookup when outside PMTiles coverage.</small>
+          </div>
+          <input type="checkbox" id="roadsFallback" checked />
+        </div>
+
+        <hr style="border:none;border-top:1px solid rgba(30,45,69,0.6);margin:10px 0;" />
+
+        <div class="grid-2">
+          <div class="field">
+            <label for="camerasMode">Fixed Speed &amp; Red-Light Cameras</label>
+            <select id="camerasMode">
+              <option value="disabled">Disabled</option>
+              <option value="pmtiles_http">Remote PMTiles (HTTP Range / WHM)</option>
+              <option value="pmtiles_local">Offline Local PMTiles (On Device)</option>
+            </select>
+          </div>
+          <div class="field" id="camerasUrlWrap">
+            <label for="camerasUrl" id="camerasUrlLabel">Cameras PMTiles URL / Path</label>
+            <input type="text" id="camerasUrl" placeholder="https://data.yourdomain.com/tiles/cameras.pmtiles" />
+          </div>
+        </div>
+      </div>
+
+      <!-- Patrol Aircraft ADS-B -->
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">4. Patrol Aircraft (ADS-B v2)</h2>
+          <span class="badge">Orbit + Callsign Detection</span>
+        </div>
+        <div class="grid-2">
+          <div class="field">
+            <label for="adsbPreset">ADS-B Provider</label>
+            <select id="adsbPreset">
+              <option value="adsblol">adsb.lol Public v2 (Free, Open)</option>
+              <option value="airplaneslive">airplanes.live Public v2</option>
+              <option value="selfhosted">Self-Hosted OpenRadar Go Relay (HTTP + WSS)</option>
+              <option value="custom">Custom ADS-B Endpoint</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="adsbPoll">Poll Interval: <strong id="adsbPollVal">5s</strong></label>
+            <input type="range" id="adsbPoll" min="2" max="60" value="5" />
+            <div class="hint">Recommended 5s for public feeds or 3–5s for your Go relay.</div>
+          </div>
+        </div>
+        <div class="field">
+          <label for="adsbUrl">HTTP v2 URL Template</label>
+          <input type="text" id="adsbUrl" value="https://api.adsb.lol/v2/lat/{lat}/lon/{lon}/dist/{distNm}" />
+          <div class="hint">Placeholders: <code>{lat}</code>, <code>{lon}</code>, <code>{distNm}</code></div>
+        </div>
+        <div class="field">
+          <label for="adsbWsUrl">Optional WebSocket Relay URL (`wsRelayUrl`)</label>
+          <input type="text" id="adsbWsUrl" placeholder="wss://data.yourdomain.com/adsb/ws (leave blank for HTTP polling)" />
+        </div>
+      </div>
+
+      <!-- Crowdsourced Police & Hazards -->
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">5. Crowdsourced Police &amp; Road Hazards</h2>
+          <span class="badge">Pluggable / Sabre-Compatible</span>
+        </div>
+        <div class="field">
+          <label for="crowdUrl">Optional HTTP Alerts Endpoint (`endpointUrl`)</label>
+          <input type="text" id="crowdUrl" placeholder="https://your-feed.example.com/alerts?minLat={minLat}&maxLat={maxLat}&minLon={minLon}&maxLon={maxLon}" />
+          <div class="hint">Accepts GeoJSON FeatureCollections or <code>alerts[]</code> JSON. Leave blank for plugin-only mode.</div>
+        </div>
+        <div class="toggle-row">
+          <div>
+            <span>Allow External Plugin Broadcasts</span>
+            <small>Receives <code>com.openradar.action.CROWDSOURCED_ALERTS</code> intents from third-party plugins.</small>
+          </div>
+          <input type="checkbox" id="allowPlugins" checked />
+        </div>
+      </div>
+
+      <!-- Weather, Terrain, Heatmap, Risk Map -->
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">6. Weather Radar, 3D Terrain &amp; Custom Overlays</h2>
+          <span class="badge">GPU Layers</span>
+        </div>
+        <div class="grid-2">
+          <div class="field">
+            <label for="weatherMode">Weather Radar Layer</label>
+            <select id="weatherMode">
+              <option value="rainviewer">RainViewer Public Radar (Live)</option>
+              <option value="custom">Custom XYZ Weather Raster</option>
+              <option value="disabled">Disabled</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="terrainMode">3D Terrain Hillshade</label>
+            <select id="terrainMode">
+              <option value="terrarium">AWS Terrarium Open DEM</option>
+              <option value="custom">Custom Terrarium DEM URL</option>
+              <option value="disabled">Disabled</option>
+            </select>
+          </div>
+        </div>
+        <div id="weatherCustomWrap">
+          <div class="field">
+            <label for="weatherUrl">Weather XYZ Template</label>
+            <input type="text" id="weatherUrl" value="https://tilecache.rainviewer.com/v2/radar/{ts}/256/{z}/{x}/{y}/2/1_1.png" />
+          </div>
+          <div class="field">
+            <label for="weatherMetaUrl">Weather Metadata JSON URL (optional `{ts}` resolver)</label>
+            <input type="text" id="weatherMetaUrl" value="https://api.rainviewer.com/public/weather-maps.json" />
+          </div>
+        </div>
+        <div class="field" id="terrainCustomWrap">
+          <label for="terrainUrl">Terrain DEM URL Template</label>
+          <input type="text" id="terrainUrl" value="https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png" />
+        </div>
+
+        <hr style="border:none;border-top:1px solid rgba(30,45,69,0.6);margin:10px 0;" />
+
+        <div class="toggle-row">
+          <div>
+            <span>Optional Enforcement Heatmap XYZ Overlay</span>
+            <small>Render a user-supplied raster heatmap over roads.</small>
+          </div>
+          <input type="checkbox" id="heatmapEnabled" />
+        </div>
+        <div id="heatmapFields" class="hidden">
+          <div class="grid-2">
+            <div class="field">
+              <label for="heatmapUrl">Heatmap XYZ Tile URL</label>
+              <input type="text" id="heatmapUrl" placeholder="https://data.yourdomain.com/heatmap/{z}/{x}/{y}.png" />
+            </div>
+            <div class="field">
+              <label for="heatmapOpacity">Opacity: <strong id="heatmapOpacityVal">0.55</strong></label>
+              <input type="range" id="heatmapOpacity" min="0.10" max="0.90" step="0.05" value="0.55" />
+            </div>
+          </div>
+        </div>
+
+        <div class="toggle-row">
+          <div>
+            <span>Optional Risk Map PMTiles Pack</span>
+            <small>Attach a custom regional enforcement risk vector archive.</small>
+          </div>
+          <input type="checkbox" id="riskMapEnabled" />
+        </div>
+        <div id="riskMapFields" class="hidden">
+          <div class="field">
+            <label for="riskMapUrl">Risk Map PMTiles URL</label>
+            <input type="text" id="riskMapUrl" placeholder="https://data.yourdomain.com/tiles/risk-map.pmtiles" />
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- RIGHT: Live Generated Outputs -->
+    <aside class="output-pane">
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">Generated Output</h2>
+          <span id="validationBadge" class="badge badge-ok">✓ Valid Manifest v1</span>
+        </div>
+
+        <div class="tabs" role="tablist">
+          <button class="tab active" data-tab="manifest">manifest.json</button>
+          <button class="tab" data-tab="htaccess">.htaccess (WHM)</button>
+          <button class="tab" data-tab="cron">OSM Cron Builder</button>
+          <button class="tab" data-tab="relay">Go ADS-B Relay</button>
+        </div>
+
+        <div class="toolbar">
+          <div class="toolbar-group">
+            <button class="btn btn-primary btn-sm" id="btnCopy">Copy Output</button>
+            <button class="btn btn-sm" id="btnDownload">Download File</button>
+          </div>
+          <span class="badge" id="outFileLabel">manifest.json</span>
+        </div>
+
+        <pre class="code-out" id="codeOut"></pre>
+
+        <div class="issues" id="issuesList"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">How to Load in OpenRadar</h2>
+        </div>
+        <ol style="margin:0;padding-left:18px;font-size:12.5px;color:#cbd5e1;display:grid;gap:6px;">
+          <li>Download <code>manifest.json</code> (and <code>.htaccess</code> if hosting PMTiles on WHM/cPanel) and upload to your server's <code>public_html/</code> directory.</li>
+          <li>In the OpenRadar Android app, tap the <strong>Settings</strong> gear icon.</li>
+          <li>Paste <code id="liveManifestUrlHint">https://data.yourdomain.com/manifest.json</code> into <strong>Drop-In Manifest URL</strong> and tap <strong>Load Manifest</strong>.</li>
+          <li>For 100% offline use, copy <code>manifest.json</code> and your <code>.pmtiles</code> files onto Android storage and load <code>file:///sdcard/OpenRadar/manifest.json</code>.</li>
+        </ol>
+      </div>
+    </aside>
+  </main>
+
+  <footer>
+    <span>OpenRadar · Apache-2.0 Open-Source Driving Awareness Platform · Zero Hardcoded Proprietary Backends</span>
+    <span>Runs 100% client-side in your browser — no config data is uploaded anywhere.</span>
+  </footer>
+
+  <!-- Import Modal -->
+  <div class="modal-backdrop" id="importModal">
+    <div class="modal">
+      <div class="card-header">
+        <h2 class="card-title">Import Existing manifest.json</h2>
+        <button class="btn btn-sm" id="btnCloseImport">Close</button>
+      </div>
+      <div class="field">
+        <label for="importText">Paste JSON or choose a local `.json` file</label>
+        <input type="file" id="importFile" accept=".json,application/json" style="margin-bottom:8px;color:var(--muted);" />
+        <textarea id="importText" rows="10" placeholder='{"schemaVersion": 1, "name": "..."}'></textarea>
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px;">
+        <button class="btn" id="btnCancelImport">Cancel</button>
+        <button class="btn btn-primary" id="btnApplyImport">Load Into Builder</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    let activeTab = 'manifest';
+
+    const DEFAULTS = {
+      dayStyle: 'asset://styles/openradar_tactical_day.json',
+      nightStyle: 'asset://styles/openradar_tactical_night.json',
+      adsbLol: 'https://api.adsb.lol/v2/lat/{lat}/lon/{lon}/dist/{distNm}',
+      airplanesLive: 'https://api.airplanes.live/v2/point/{lat}/{lon}/{distNm}',
+      rainViewerUrl: 'https://tilecache.rainviewer.com/v2/radar/{ts}/256/{z}/{x}/{y}/2/1_1.png',
+      rainViewerMeta: 'https://api.rainviewer.com/public/weather-maps.json',
+      terrariumUrl: 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png',
+    };
+
+    function showToast(msg) {
+      const t = $('toast');
+      t.textContent = msg;
+      t.classList.add('show');
+      clearTimeout(t._timer);
+      t._timer = setTimeout(() => t.classList.remove('show'), 2200);
+    }
+
+    function normalizedBase() {
+      return ($('baseDomain').value.trim() || 'https://data.yourdomain.com').replace(/\/+$/, '');
+    }
+
+    function selectedRegion() {
+      return $('osmRegion').value === 'custom'
+        ? ($('customRegion').value.trim() || 'north-america/us/ohio')
+        : $('osmRegion').value;
+    }
+
+    function syncConditionalVisibility() {
+      $('customRegionWrap').style.display = $('osmRegion').value === 'custom' ? 'block' : 'none';
+      $('basemapCustomFields').style.display = $('basemapPreset').value === 'custom' ? 'grid' : 'none';
+
+      const rm = $('roadsMode').value;
+      $('roadsUrlWrap').style.display = (rm === 'pmtiles_http' || rm === 'pmtiles_local') ? 'block' : 'none';
+      $('roadsUrlLabel').textContent = rm === 'pmtiles_local' ? 'Local Android File Path' : 'Roads PMTiles URL';
+      $('roadsFallbackRow').style.display = rm === 'disabled' ? 'none' : 'flex';
+
+      const cm = $('camerasMode').value;
+      $('camerasUrlWrap').style.display = cm === 'disabled' ? 'none' : 'block';
+      $('camerasUrlLabel').textContent = cm === 'pmtiles_local' ? 'Local Android File Path' : 'Cameras PMTiles URL';
+
+      const wm = $('weatherMode').value;
+      $('weatherCustomWrap').style.display = wm === 'disabled' ? 'none' : 'block';
+
+      const tm = $('terrainMode').value;
+      $('terrainCustomWrap').style.display = tm === 'disabled' ? 'none' : 'block';
+
+      $('heatmapFields').classList.toggle('hidden', !$('heatmapEnabled').checked);
+      $('riskMapFields').classList.toggle('hidden', !$('riskMapEnabled').checked);
+
+      $('adsbPollVal').textContent = `${$('adsbPoll').value}s`;
+      $('heatmapOpacityVal').textContent = Number($('heatmapOpacity').value).toFixed(2);
+      $('liveManifestUrlHint').textContent = `${normalizedBase()}/manifest.json`;
+    }
+
+    function buildManifestObject() {
+      const nowIso = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+      const dayUrl = $('basemapPreset').value === 'builtin'
+        ? DEFAULTS.dayStyle
+        : ($('styleDayUrl').value.trim() || DEFAULTS.dayStyle);
+      const nightUrl = $('basemapPreset').value === 'builtin'
+        ? DEFAULTS.nightStyle
+        : ($('styleNightUrl').value.trim() || DEFAULTS.nightStyle);
+
+      const rm = $('roadsMode').value;
+      let roadsPsl = null;
+      if (rm === 'overpass_fallback') {
+        roadsPsl = {
+          type: 'overpass_fallback',
+          url: null,
+          localPath: null,
+          fallbackOverpass: $('roadsFallback').checked,
+        };
+      } else if (rm === 'pmtiles_http') {
+        roadsPsl = {
+          type: 'pmtiles',
+          url: $('roadsUrl').value.trim() || null,
+          localPath: null,
+          fallbackOverpass: $('roadsFallback').checked,
+        };
+      } else if (rm === 'pmtiles_local') {
+        roadsPsl = {
+          type: 'pmtiles',
+          url: null,
+          localPath: $('roadsUrl').value.trim() || null,
+          fallbackOverpass: $('roadsFallback').checked,
+        };
+      }
+
+      const cm = $('camerasMode').value;
+      let cameras = null;
+      if (cm === 'pmtiles_http') {
+        cameras = {
+          type: 'pmtiles',
+          url: $('camerasUrl').value.trim() || null,
+          localPath: null,
+          fallbackOverpass: false,
+        };
+      } else if (cm === 'pmtiles_local') {
+        cameras = {
+          type: 'pmtiles',
+          url: null,
+          localPath: $('camerasUrl').value.trim() || null,
+          fallbackOverpass: false,
+        };
+      }
+
+      const wsUrl = $('adsbWsUrl').value.trim() || null;
+      const aircraft = {
+        type: wsUrl ? 'adsb_v2_ws' : 'adsb_v2_http',
+        urlTemplate: $('adsbUrl').value.trim() || null,
+        wsRelayUrl: wsUrl,
+        pollIntervalSec: parseInt($('adsbPoll').value, 10) || 5,
+      };
+
+      const crowdsourced = {
+        type: 'plugin_or_json',
+        endpointUrl: $('crowdUrl').value.trim() || null,
+        allowExternalPlugins: $('allowPlugins').checked,
+      };
+
+      let weather = null;
+      if ($('weatherMode').value !== 'disabled') {
+        weather = {
+          type: 'xyz_raster',
+          urlTemplate: $('weatherUrl').value.trim(),
+          metadataUrl: $('weatherMetaUrl').value.trim() || null,
+        };
+      }
+
+      let terrainHillshade = null;
+      if ($('terrainMode').value !== 'disabled') {
+        terrainHillshade = {
+          type: 'raster_dem_terrarium',
+          urlTemplate: $('terrainUrl').value.trim(),
+        };
+      }
+
+      let heatmap = null;
+      if ($('heatmapEnabled').checked && $('heatmapUrl').value.trim()) {
+        heatmap = {
+          type: 'xyz_raster',
+          urlTemplate: $('heatmapUrl').value.trim(),
+          opacity: parseFloat($('heatmapOpacity').value) || 0.55,
+        };
+      }
+
+      let riskMap = null;
+      if ($('riskMapEnabled').checked && $('riskMapUrl').value.trim()) {
+        riskMap = {
+          type: 'pmtiles',
+          url: $('riskMapUrl').value.trim(),
+          localPath: null,
+          fallbackOverpass: false,
+        };
+      }
+
+      return {
+        schemaVersion: 1,
+        name: $('packName').value.trim() || 'OpenRadar Custom Pack',
+        updatedAt: nowIso,
+        basemap: { styleDayUrl: dayUrl, styleNightUrl: nightUrl },
+        roadsPsl,
+        cameras,
+        aircraft,
+        crowdsourced,
+        weather,
+        terrainHillshade,
+        heatmap,
+        riskMap,
+      };
+    }
+
+    function validateManifest(m) {
+      const errs = [];
+      const warns = [];
+
+      if (m.schemaVersion !== 1) errs.push('schemaVersion must equal 1.');
+      if (!m.name || !m.name.trim()) errs.push('Manifest name cannot be blank.');
+
+      if (m.roadsPsl && m.roadsPsl.type === 'pmtiles' && !m.roadsPsl.url && !m.roadsPsl.localPath) {
+        errs.push('Roads PMTiles mode is selected, but neither URL nor localPath is filled in.');
+      }
+      if (m.cameras && m.cameras.type === 'pmtiles' && !m.cameras.url && !m.cameras.localPath) {
+        errs.push('Cameras PMTiles mode is selected, but neither URL nor localPath is filled in.');
+      }
+      if (m.aircraft.urlTemplate) {
+        if (!m.aircraft.urlTemplate.includes('{lat}') || !m.aircraft.urlTemplate.includes('{lon}')) {
+          warns.push('ADS-B URL template should contain {lat} and {lon} placeholders.');
+        }
+        if (m.aircraft.urlTemplate.startsWith('http://')) {
+          warns.push('ADS-B URL uses cleartext HTTP; Android requires HTTPS unless explicitly permitted.');
+        }
+      }
+      if (m.roadsPsl?.url && m.roadsPsl.url.includes('yourdomain.com')) {
+        warns.push('Replace placeholder domain "data.yourdomain.com" with your real WHM/cPanel hostname.');
+      }
+      if (m.aircraft.wsRelayUrl && !m.aircraft.wsRelayUrl.startsWith('ws://') && !m.aircraft.wsRelayUrl.startsWith('wss://')) {
+        errs.push('wsRelayUrl must begin with wss:// or ws://.');
+      }
+      if (m.weather && !m.weather.urlTemplate.includes('{z}')) {
+        warns.push('Weather raster template is missing {z}/{x}/{y} XYZ placeholders.');
+      }
+      if (m.heatmap && !m.heatmap.urlTemplate.includes('{z}')) {
+        warns.push('Heatmap template is missing {z}/{x}/{y} XYZ placeholders.');
+      }
+      return { errs, warns };
+    }
+
+    function buildHtaccess() {
+      return `# OpenRadar WHM/cPanel Static PMTiles & Manifest Configuration
+# Upload to: ${$('outDir').value.trim() || '/home/YOURUSER/public_html'}/.htaccess
+# Enables HTTP Byte-Range requests + CORS for Apache / LiteSpeed.
+
+<IfModule mod_mime.c>
+    AddType application/vnd.pmtiles .pmtiles
+    AddType application/json .json
+</IfModule>
+
+# CRITICAL: Never gzip-recompress .pmtiles on the fly or Range byte offsets break!
+<IfModule mod_setenvif.c>
+    SetEnvIfNoCase Request_URI "\\.pmtiles$" no-gzip dont-vary
+</IfModule>
+
+<IfModule mod_headers.c>
+    Header always set Access-Control-Allow-Origin "*"
+    Header always set Access-Control-Allow-Methods "GET, HEAD, OPTIONS"
+    Header always set Access-Control-Allow-Headers "Range, If-Modified-Since, If-None-Match"
+    Header always set Access-Control-Expose-Headers "Accept-Ranges, Content-Length, Content-Range, ETag"
+
+    <FilesMatch "\\.pmtiles$">
+        Header set Accept-Ranges "bytes"
+        Header set Cache-Control "public, max-age=604800, immutable"
+    </FilesMatch>
+
+    <FilesMatch "^manifest\\.json$">
+        Header set Cache-Control "public, max-age=300"
+    </FilesMatch>
+</IfModule>
+
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+    RewriteCond %{REQUEST_METHOD} OPTIONS
+    RewriteRule ^(.*)$ $1 [R=204,L]
+</IfModule>
+
+Options -Indexes
+`;
+    }
+
+    function buildCronSnippet() {
+      const region = selectedRegion();
+      const base = normalizedBase();
+      const outDir = $('outDir').value.trim() || '/home/YOURUSER/public_html';
+      return `# 1. Install build tools once on your WHM/cPanel server (Rocky/AlmaLinux or Ubuntu):
+#    Ubuntu/Debian: sudo apt-get install -y osmium-tool tippecanoe curl jq
+#
+# 2. Test-run the OSM -> PMTiles pack generator manually:
+REGION="${region}" \\
+BASE_URL="${base}" \\
+OUT_DIR="${outDir}" \\
+/usr/local/bin/build_osm_packs.sh
+
+# 3. Add monthly cPanel Cron Job (1st of every month at 03:15 UTC):
+15 3 1 * * REGION="${region}" BASE_URL="${base}" OUT_DIR="${outDir}" /usr/local/bin/build_osm_packs.sh >> /var/log/openradar-osm.log 2>&1
+
+# 4. Verify HTTP Range requests are working on Apache / LiteSpeed:
+curl -I -H "Range: bytes=0-126" "${base}/tiles/roads-psl.pmtiles"
+# Expect: HTTP/2 206 Partial Content  +  Content-Range: bytes 0-126/...
+`;
+    }
+
+    function buildRelaySnippet() {
+      const base = normalizedBase();
+      const poll = parseInt($('adsbPoll').value, 10) || 5;
+      const upstream = $('adsbPreset').value === 'airplaneslive'
+        ? 'https://api.airplanes.live/v2/point/{lat}/{lon}/{dist}'
+        : 'https://api.adsb.lol/v2/lat/{lat}/lon/{lon}/dist/{dist}';
+      const host = base.replace(/^https?:\/\//, '').split('/')[0];
+      return `# === Step 1: Cross-compile the zero-dependency Go ADS-B relay (< 15 MB RAM) ===
+# In server/adsb-relay/:
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o openradar-adsb-relay .
+scp openradar-adsb-relay root@${host}:/usr/local/bin/openradar-adsb-relay
+
+# === Step 2: /etc/systemd/system/openradar-adsb.service ===
+[Unit]
+Description=OpenRadar ADS-B Fan-Out Relay
+After=network-online.target
+
+[Service]
+Type=simple
+User=nobody
+Group=nobody
+Environment=LISTEN_ADDR=127.0.0.1:8092
+Environment=UPSTREAM_URL_TEMPLATE=${upstream}
+Environment=POLL_INTERVAL_SEC=${poll}
+ExecStart=/usr/local/bin/openradar-adsb-relay
+Restart=always
+RestartSec=3
+MemoryMax=64M
+
+[Install]
+WantedBy=multi-user.target
+
+# === Step 3: WHM Apache vhost include (openradar-adsb.conf) ===
+# Place in /etc/apache2/conf.d/userdata/ssl/2_4/<cpanel_user>/${host}/openradar-adsb.conf
+# Then run: /scripts/rebuildhttpdconf && /scripts/restartsrv_httpd
+ProxyPreserveHost On
+ProxyPass        /adsb/ws  ws://127.0.0.1:8092/ws
+ProxyPassReverse /adsb/ws  ws://127.0.0.1:8092/ws
+ProxyPass        /adsb/    http://127.0.0.1:8092/
+ProxyPassReverse /adsb/    http://127.0.0.1:8092/
+
+# === Step 4: Verify relay health ===
+curl -s "${base}/adsb/health"
+`;
+    }
+
+    function getActiveOutput() {
+      const manifest = buildManifestObject();
+      if (activeTab === 'manifest') {
+        return { filename: 'manifest.json', mime: 'application/json', text: JSON.stringify(manifest, null, 2) };
+      }
+      if (activeTab === 'htaccess') {
+        return { filename: '.htaccess', mime: 'text/plain', text: buildHtaccess() };
+      }
+      if (activeTab === 'cron') {
+        return { filename: 'openradar-cron.sh', mime: 'text/x-shellscript', text: buildCronSnippet() };
+      }
+      return { filename: 'openradar-adsb-relay-setup.txt', mime: 'text/plain', text: buildRelaySnippet() };
+    }
+
+    function render() {
+      syncConditionalVisibility();
+      const manifest = buildManifestObject();
+      const { errs, warns } = validateManifest(manifest);
+      const out = getActiveOutput();
+
+      $('codeOut').textContent = out.text;
+      $('outFileLabel').textContent = out.filename;
+
+      const badge = $('validationBadge');
+      if (errs.length > 0) {
+        badge.className = 'badge badge-err';
+        badge.textContent = `✕ ${errs.length} Error${errs.length > 1 ? 's' : ''}`;
+      } else if (warns.length > 0) {
+        badge.className = 'badge badge-warn';
+        badge.textContent = `⚠ Valid (${warns.length} note${warns.length > 1 ? 's' : ''})`;
+      } else {
+        badge.className = 'badge badge-ok';
+        badge.textContent = '✓ Valid Manifest v1';
+      }
+
+      const list = $('issuesList');
+      list.innerHTML = '';
+      if (errs.length === 0 && warns.length === 0) {
+        const div = document.createElement('div');
+        div.className = 'issue ok';
+        div.textContent = 'Schema valid — ready to load directly into OpenRadar Settings → Drop-In Manifest URL.';
+        list.appendChild(div);
+      } else {
+        errs.forEach((e) => {
+          const div = document.createElement('div');
+          div.className = 'issue err';
+          div.textContent = `Error: ${e}`;
+          list.appendChild(div);
+        });
+        warns.forEach((w) => {
+          const div = document.createElement('div');
+          div.className = 'issue warn';
+          div.textContent = `Note: ${w}`;
+          list.appendChild(div);
+        });
+      }
+    }
+
+    function applyPreset(kind) {
+      const base = normalizedBase();
+      const wsBase = base.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:');
+      if (kind === 'open') {
+        $('packName').value = 'OpenRadar Open Defaults';
+        $('basemapPreset').value = 'builtin';
+        $('styleDayUrl').value = DEFAULTS.dayStyle;
+        $('styleNightUrl').value = DEFAULTS.nightStyle;
+        $('roadsMode').value = 'overpass_fallback';
+        $('roadsUrl').value = '';
+        $('roadsFallback').checked = true;
+        $('camerasMode').value = 'disabled';
+        $('camerasUrl').value = '';
+        $('adsbPreset').value = 'adsblol';
+        $('adsbUrl').value = DEFAULTS.adsbLol;
+        $('adsbWsUrl').value = '';
+        $('adsbPoll').value = '5';
+        $('crowdUrl').value = '';
+        $('allowPlugins').checked = true;
+        $('weatherMode').value = 'rainviewer';
+        $('weatherUrl').value = DEFAULTS.rainViewerUrl;
+        $('weatherMetaUrl').value = DEFAULTS.rainViewerMeta;
+        $('terrainMode').value = 'terrarium';
+        $('terrainUrl').value = DEFAULTS.terrariumUrl;
+        $('heatmapEnabled').checked = false;
+        $('riskMapEnabled').checked = false;
+        showToast('Loaded Open Defaults preset');
+      } else if (kind === 'whm') {
+        $('packName').value = 'Self-Hosted WHM OpenRadar Pack';
+        $('basemapPreset').value = 'builtin';
+        $('roadsMode').value = 'pmtiles_http';
+        $('roadsUrl').value = `${base}/tiles/roads-psl.pmtiles`;
+        $('roadsFallback').checked = true;
+        $('camerasMode').value = 'pmtiles_http';
+        $('camerasUrl').value = `${base}/tiles/cameras.pmtiles`;
+        $('adsbPreset').value = 'selfhosted';
+        $('adsbUrl').value = `${base}/adsb/v2/lat/{lat}/lon/{lon}/dist/{distNm}`;
+        $('adsbWsUrl').value = `${wsBase}/adsb/ws`;
+        $('adsbPoll').value = '5';
+        $('allowPlugins').checked = true;
+        $('weatherMode').value = 'rainviewer';
+        $('weatherUrl').value = DEFAULTS.rainViewerUrl;
+        $('weatherMetaUrl').value = DEFAULTS.rainViewerMeta;
+        $('terrainMode').value = 'terrarium';
+        $('terrainUrl').value = DEFAULTS.terrariumUrl;
+        showToast('Loaded WHM / cPanel Self-Hosted preset');
+      } else if (kind === 'offline') {
+        $('packName').value = 'OpenRadar Offline Pack';
+        $('basemapPreset').value = 'builtin';
+        $('roadsMode').value = 'pmtiles_local';
+        $('roadsUrl').value = '/sdcard/OpenRadar/roads-psl.pmtiles';
+        $('roadsFallback').checked = false;
+        $('camerasMode').value = 'pmtiles_local';
+        $('camerasUrl').value = '/sdcard/OpenRadar/cameras.pmtiles';
+        $('adsbPreset').value = 'adsblol';
+        $('adsbUrl').value = DEFAULTS.adsbLol;
+        $('adsbWsUrl').value = '';
+        $('weatherMode').value = 'disabled';
+        $('terrainMode').value = 'disabled';
+        $('heatmapEnabled').checked = false;
+        $('riskMapEnabled').checked = false;
+        showToast('Loaded Offline Local Pack preset');
+      }
+      render();
+    }
+
+    function loadManifestObjectIntoForm(m) {
+      if (!m || typeof m !== 'object') throw new Error('Expected JSON object');
+      if (m.schemaVersion && m.schemaVersion !== 1) {
+        throw new Error(`Unsupported schemaVersion=${m.schemaVersion}`);
+      }
+      $('packName').value = m.name || 'Imported OpenRadar Pack';
+
+      const day = m.basemap?.styleDayUrl || DEFAULTS.dayStyle;
+      const night = m.basemap?.styleNightUrl || DEFAULTS.nightStyle;
+      const isBuiltin = day === DEFAULTS.dayStyle && night === DEFAULTS.nightStyle;
+      $('basemapPreset').value = isBuiltin ? 'builtin' : 'custom';
+      $('styleDayUrl').value = day;
+      $('styleNightUrl').value = night;
+
+      if (!m.roadsPsl) {
+        $('roadsMode').value = 'disabled';
+      } else if (m.roadsPsl.localPath) {
+        $('roadsMode').value = 'pmtiles_local';
+        $('roadsUrl').value = m.roadsPsl.localPath;
+      } else if (m.roadsPsl.url) {
+        $('roadsMode').value = 'pmtiles_http';
+        $('roadsUrl').value = m.roadsPsl.url;
+      } else {
+        $('roadsMode').value = 'overpass_fallback';
+      }
+      $('roadsFallback').checked = m.roadsPsl ? m.roadsPsl.fallbackOverpass !== false : true;
+
+      if (!m.cameras) {
+        $('camerasMode').value = 'disabled';
+        $('camerasUrl').value = '';
+      } else if (m.cameras.localPath) {
+        $('camerasMode').value = 'pmtiles_local';
+        $('camerasUrl').value = m.cameras.localPath;
+      } else {
+        $('camerasMode').value = 'pmtiles_http';
+        $('camerasUrl').value = m.cameras.url || '';
+      }
+
+      $('adsbUrl').value = m.aircraft?.urlTemplate || '';
+      $('adsbWsUrl').value = m.aircraft?.wsRelayUrl || '';
+      $('adsbPoll').value = String(Math.min(60, Math.max(2, m.aircraft?.pollIntervalSec || 5)));
+      if ($('adsbWsUrl').value) $('adsbPreset').value = 'selfhosted';
+      else if ($('adsbUrl').value === DEFAULTS.adsbLol) $('adsbPreset').value = 'adsblol';
+      else if ($('adsbUrl').value === DEFAULTS.airplanesLive) $('adsbPreset').value = 'airplaneslive';
+      else $('adsbPreset').value = 'custom';
+
+      $('crowdUrl').value = m.crowdsourced?.endpointUrl || '';
+      $('allowPlugins').checked = m.crowdsourced?.allowExternalPlugins !== false;
+
+      if (!m.weather) {
+        $('weatherMode').value = 'disabled';
+      } else {
+        $('weatherMode').value = m.weather.urlTemplate === DEFAULTS.rainViewerUrl ? 'rainviewer' : 'custom';
+        $('weatherUrl').value = m.weather.urlTemplate || '';
+        $('weatherMetaUrl').value = m.weather.metadataUrl || '';
+      }
+
+      if (!m.terrainHillshade) {
+        $('terrainMode').value = 'disabled';
+      } else {
+        $('terrainMode').value = m.terrainHillshade.urlTemplate === DEFAULTS.terrariumUrl ? 'terrarium' : 'custom';
+        $('terrainUrl').value = m.terrainHillshade.urlTemplate || '';
+      }
+
+      $('heatmapEnabled').checked = Boolean(m.heatmap?.urlTemplate);
+      $('heatmapUrl').value = m.heatmap?.urlTemplate || '';
+      $('heatmapOpacity').value = String(m.heatmap?.opacity ?? 0.55);
+
+      $('riskMapEnabled').checked = Boolean(m.riskMap?.url);
+      $('riskMapUrl').value = m.riskMap?.url || '';
+
+      render();
+    }
+
+    // Dynamic preset selectors
+    $('adsbPreset').addEventListener('change', () => {
+      const v = $('adsbPreset').value;
+      const base = normalizedBase();
+      const wsBase = base.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:');
+      if (v === 'adsblol') {
+        $('adsbUrl').value = DEFAULTS.adsbLol;
+        $('adsbWsUrl').value = '';
+      } else if (v === 'airplaneslive') {
+        $('adsbUrl').value = DEFAULTS.airplanesLive;
+        $('adsbWsUrl').value = '';
+      } else if (v === 'selfhosted') {
+        $('adsbUrl').value = `${base}/adsb/v2/lat/{lat}/lon/{lon}/dist/{distNm}`;
+        $('adsbWsUrl').value = `${wsBase}/adsb/ws`;
+      }
+      render();
+    });
+
+    $('weatherMode').addEventListener('change', () => {
+      if ($('weatherMode').value === 'rainviewer') {
+        $('weatherUrl').value = DEFAULTS.rainViewerUrl;
+        $('weatherMetaUrl').value = DEFAULTS.rainViewerMeta;
+      }
+      render();
+    });
+
+    $('terrainMode').addEventListener('change', () => {
+      if ($('terrainMode').value === 'terrarium') {
+        $('terrainUrl').value = DEFAULTS.terrariumUrl;
+      }
+      render();
+    });
+
+    $('baseDomain').addEventListener('input', () => {
+      const base = normalizedBase();
+      const wsBase = base.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:');
+      if ($('roadsMode').value === 'pmtiles_http' && $('roadsUrl').value.endsWith('/tiles/roads-psl.pmtiles')) {
+        $('roadsUrl').value = `${base}/tiles/roads-psl.pmtiles`;
+      }
+      if ($('camerasMode').value === 'pmtiles_http' && $('camerasUrl').value.endsWith('/tiles/cameras.pmtiles')) {
+        $('camerasUrl').value = `${base}/tiles/cameras.pmtiles`;
+      }
+      if ($('adsbPreset').value === 'selfhosted') {
+        $('adsbUrl').value = `${base}/adsb/v2/lat/{lat}/lon/{lon}/dist/{distNm}`;
+        $('adsbWsUrl').value = `${wsBase}/adsb/ws`;
+      }
+      render();
+    });
+
+    // Bind all inputs to live render
+    document.querySelectorAll('input, select').forEach((el) => {
+      if (el.id === 'importFile' || el.id === 'importText') return;
+      el.addEventListener('input', render);
+      el.addEventListener('change', render);
+    });
+
+    // Output tabs
+    document.querySelectorAll('.tab').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.tab').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        activeTab = btn.dataset.tab;
+        render();
+      });
+    });
+
+    // Presets
+    $('presetOpen').addEventListener('click', () => applyPreset('open'));
+    $('presetWhm').addEventListener('click', () => applyPreset('whm'));
+    $('presetOffline').addEventListener('click', () => applyPreset('offline'));
+
+    // Copy & Download
+    $('btnCopy').addEventListener('click', async () => {
+      const out = getActiveOutput();
+      try {
+        await navigator.clipboard.writeText(out.text);
+        showToast(`Copied ${out.filename} to clipboard`);
+      } catch {
+        showToast('Clipboard blocked — select text manually');
+      }
+    });
+
+    $('btnDownload').addEventListener('click', () => {
+      const out = getActiveOutput();
+      const blob = new Blob([out.text], { type: out.mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = out.filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showToast(`Downloaded ${out.filename}`);
+    });
+
+    // Shareable config hash
+    $('btnShareLink').addEventListener('click', async () => {
+      const manifest = buildManifestObject();
+      const encoded = btoa(unescape(encodeURIComponent(JSON.stringify(manifest))))
+        .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      const shareUrl = `${location.origin}${location.pathname}#manifest=${encoded}`;
+      try {
+        await navigator.clipboard.writeText(shareUrl);
+        showToast('Copied shareable Config Builder URL');
+      } catch {
+        location.hash = `manifest=${encoded}`;
+        showToast('Updated page URL hash with current config');
+      }
+    });
+
+    // Import modal
+    const closeImport = () => $('importModal').classList.remove('open');
+    $('btnImport').addEventListener('click', () => {
+      $('importText').value = JSON.stringify(buildManifestObject(), null, 2);
+      $('importModal').classList.add('open');
+    });
+    $('btnCloseImport').addEventListener('click', closeImport);
+    $('btnCancelImport').addEventListener('click', closeImport);
+    $('importFile').addEventListener('change', (ev) => {
+      const f = ev.target.files?.[0];
+      if (!f) return;
+      const reader = new FileReader();
+      reader.onload = () => { $('importText').value = String(reader.result || ''); };
+      reader.readAsText(f);
+    });
+    $('btnApplyImport').addEventListener('click', () => {
+      try {
+        const parsed = JSON.parse($('importText').value);
+        loadManifestObjectIntoForm(parsed);
+        closeImport();
+        showToast('Imported manifest into builder');
+      } catch (err) {
+        showToast(`Import failed: ${err.message}`);
+      }
+    });
+
+    // Restore from shareable URL hash if present
+    (function bootFromHash() {
+      if (location.hash.startsWith('#manifest=')) {
+        try {
+          const b64 = location.hash.slice('#manifest='.length).replace(/-/g, '+').replace(/_/g, '/');
+          const jsonStr = decodeURIComponent(escape(atob(b64)));
+          loadManifestObjectIntoForm(JSON.parse(jsonStr));
+          showToast('Loaded shared manifest from URL');
+          return;
+        } catch {
+          // ignore malformed hash
+        }
+      }
+      render();
+    })();
+  </script>
+</body>
+</html>

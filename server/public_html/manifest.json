@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "name": "Self-Hosted OpenRadar Pack",
+  "updatedAt": "2026-12-04T00:00:00Z",
+  "basemap": {
+    "styleDayUrl": "asset://styles/openradar_tactical_day.json",
+    "styleNightUrl": "asset://styles/openradar_tactical_night.json"
+  },
+  "roadsPsl": {
+    "type": "pmtiles",
+    "url": "https://data.yourdomain.com/tiles/roads-psl.pmtiles",
+    "fallbackOverpass": true
+  },
+  "cameras": {
+    "type": "pmtiles",
+    "url": "https://data.yourdomain.com/tiles/cameras.pmtiles"
+  },
+  "aircraft": {
+    "type": "adsb_v2_http",
+    "urlTemplate": "https://api.adsb.lol/v2/lat/{lat}/lon/{lon}/dist/{distNm}",
+    "wsRelayUrl": null,
+    "pollIntervalSec": 5
+  },
+  "crowdsourced": {
+    "type": "plugin_or_json",
+    "endpointUrl": null,
+    "allowExternalPlugins": true
+  },
+  "weather": {
+    "type": "xyz_raster",
+    "urlTemplate": "https://tilecache.rainviewer.com/v2/radar/{ts}/256/{z}/{x}/{y}/2/1_1.png",
+    "metadataUrl": "https://api.rainviewer.com/public/weather-maps.json"
+  },
+  "terrainHillshade": {
+    "type": "raster_dem_terrarium",
+    "urlTemplate": "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"
+  },
+  "heatmap": null,
+  "riskMap": null
+}

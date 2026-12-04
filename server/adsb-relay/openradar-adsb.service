@@ -1,0 +1,19 @@
+[Unit]
+Description=OpenRadar ADS-B Fan-Out Relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nobody
+Group=nobody
+Environment=LISTEN_ADDR=127.0.0.1:8092
+Environment=UPSTREAM_URL_TEMPLATE=https://api.adsb.lol/v2/lat/{lat}/lon/{lon}/dist/{dist}
+Environment=POLL_INTERVAL_SEC=5
+ExecStart=/usr/local/bin/openradar-adsb-relay
+Restart=always
+RestartSec=3
+MemoryMax=64M
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,196 @@
+package com.openradar.core.engine.model
+
+import kotlin.math.PI
+import kotlin.math.asin
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.ln
+import kotlin.math.sin
+import kotlin.math.sqrt
+
+const val EARTH_RADIUS_M = 6_371_008.8
+const val MPS_TO_MPH = 2.2369362920544
+const val MPS_TO_KPH = 3.6
+const val MILE_TO_METERS = 1_609.344
+
+data class GeoPoint(
+    val lat: Double,
+    val lon: Double,
+) {
+    fun isValid(): Boolean =
+        lat.isFinite() && lon.isFinite() &&
+            lat in -90.0..90.0 && lon in -180.0..180.0 &&
+            !(kotlin.math.abs(lat) < 1e-6 && kotlin.math.abs(lon) < 1e-6)
+
+    fun distanceMetersTo(other: GeoPoint): Double {
+        val lat1 = Math.toRadians(lat)
+        val lat2 = Math.toRadians(other.lat)
+        val dLat = lat2 - lat1
+        val dLon = Math.toRadians(other.lon - lon)
+        val sinLat = sin(dLat * 0.5)
+        val sinLon = sin(dLon * 0.5)
+        val a = sinLat * sinLat + cos(lat1) * cos(lat2) * sinLon * sinLon
+        val c = 2.0 * atan2(sqrt(a.coerceIn(0.0, 1.0)), sqrt((1.0 - a).coerceIn(0.0, 1.0)))
+        return EARTH_RADIUS_M * c
+    }
+
+    fun bearingDegreesTo(other: GeoPoint): Double {
+        val lat1 = Math.toRadians(lat)
+        val lat2 = Math.toRadians(other.lat)
+        val dLon = Math.toRadians(other.lon - lon)
+        val y = sin(dLon) * cos(lat2)
+        val x = cos(lat1) * sin(lat2) - sin(lat1) * cos(lat2) * cos(dLon)
+        return normalizeBearingDeg(Math.toDegrees(atan2(y, x)))
+    }
+
+    fun offsetBy(distanceMeters: Double, bearingDeg: Double): GeoPoint {
+        if (kotlin.math.abs(distanceMeters) < 1e-6) return this
+        val angDist = distanceMeters / EARTH_RADIUS_M
+        val brng = Math.toRadians(bearingDeg)
+        val lat1 = Math.toRadians(lat)
+        val lon1 = Math.toRadians(lon)
+
+        val sinLat1 = sin(lat1)
+        val cosLat1 = cos(lat1)
+        val sinAng = sin(angDist)
+        val cosAng = cos(angDist)
+
+        val sinLat2 = (sinLat1 * cosAng + cosLat1 * sinAng * cos(brng)).coerceIn(-1.0, 1.0)
+        val lat2 = asin(sinLat2)
+        val y = sin(brng) * sinAng * cosLat1
+        val x = cosAng - sinLat1 * sinLat2
+        val lon2 = lon1 + atan2(y, x)
+
+        val normLon = ((Math.toDegrees(lon2) + 540.0) % 360.0) - 180.0
+        return GeoPoint(
+            lat = Math.toDegrees(lat2).coerceIn(-85.0511, 85.0511),
+            lon = normLon,
+        )
+    }
+
+    companion object {
+        private const val WORLD_CIRCUMFERENCE_M = 40_075_016.686
+
+        /** MapLibre 512px tile meters-per-dp-pixel at latitude & zoom. */
+        fun metersPerDpPixel(lat: Double, zoom: Double): Double {
+            val cosLat = cos(Math.toRadians(lat.coerceIn(-85.0, 85.0))).coerceAtLeast(0.05)
+            return (WORLD_CIRCUMFERENCE_M * cosLat) / (512.0 * Math.pow(2.0, zoom))
+        }
+
+        /** Solve MapLibre zoom level so [meters] spans [dpPixels]. */
+        fun zoomForMeters(lat: Double, meters: Double, dpPixels: Double): Double {
+            val safeMeters = meters.coerceAtLeast(10.0)
+            val safeDp = dpPixels.coerceAtLeast(16.0)
+            val cosLat = cos(Math.toRadians(lat.coerceIn(-85.0, 85.0))).coerceAtLeast(0.05)
+            val mPerDp = safeMeters / safeDp
+            val ratio = (WORLD_CIRCUMFERENCE_M * cosLat) / (512.0 * mPerDp)
+            return (ln(ratio.coerceAtLeast(1.0)) / ln(2.0))
+        }
+    }
+}
+
+fun normalizeBearingDeg(deg: Double): Double {
+    if (!deg.isFinite()) return 0.0
+    val m = deg % 360.0
+    return if (m < 0.0) m + 360.0 else m
+}
+
+/** Shortest signed delta from [fromDeg] to [toDeg] in [-180.0, +180.0]. */
+fun normalizeSignedDeltaDeg(fromDeg: Double, toDeg: Double): Double {
+    var d = (toDeg - fromDeg) % 360.0
+    if (d > 180.0) d -= 360.0
+    if (d < -180.0) d += 360.0
+    return d
+}
+
+enum class GpsHealthState {
+    RACEBOX_LOCK,
+    SYSTEM_LOCK,
+    ACQUIRING,
+    NO_FIX,
+}
+
+enum class GpsSourceKind {
+    RACEBOX_BLE,
+    SYSTEM_HIGH_RATE,
+    SYSTEM_GPS,
+    NONE,
+}
+
+data class LocationSample(
+    val position: GeoPoint,
+    val speedMps: Double,
+    val bearingDeg: Double,
+    val hasBearing: Boolean,
+    val accuracyM: Double,
+    val altitudeM: Double = 0.0,
+    val elapsedRealtimeNanos: Long,
+    val source: GpsSourceKind,
+    val updateRateHz: Double = 1.0,
+)
+
+data class KinematicPose(
+    val position: GeoPoint,
+    val bearingDeg: Double,
+    val speedMps: Double,
+    val accuracyM: Double,
+    val frameNanos: Long,
+    val source: GpsSourceKind,
+    val health: GpsHealthState,
+    val updateRateHz: Double,
+) {
+    val speedMph: Double get() = speedMps * MPS_TO_MPH
+    val speedKph: Double get() = speedMps * MPS_TO_KPH
+}
+
+enum class ThreatKind {
+    RADAR,
+    LASER,
+    POLICE,
+    CAMERA,
+    AIRCRAFT,
+    HAZARD,
+}
+
+enum class ThreatSeverity {
+    CRITICAL,
+    HIGH,
+    MEDIUM,
+    ADVISORY,
+}
+
+data class MapThreat(
+    val id: String,
+    val kind: ThreatKind,
+    val severity: ThreatSeverity,
+    val position: GeoPoint,
+    val title: String,
+    val subtitle: String = "",
+    val distanceMeters: Double = 0.0,
+    val relativeBearingDeg: Double = 0.0,
+    val active: Boolean = true,
+    val muted: Boolean = false,
+)
+
+data class EngineState(
+    val pose: KinematicPose? = null,
+    val health: GpsHealthState = GpsHealthState.NO_FIX,
+    val activeSource: GpsSourceKind = GpsSourceKind.NONE,
+    val gpsRateHz: Double = 0.0,
+    val activeThreats: List<MapThreat> = emptyList(),
+    val postedSpeedLimitMps: Double? = null,
+    val currentStreetName: String? = null,
+    val detectorConnected: Boolean = false,
+    val detectorLabel: String = "Standalone",
+    val manifestName: String = "Open Defaults",
+    val manifestUrl: String? = null,
+    val darkTheme: Boolean = true,
+    val audioMuted: Boolean = false,
+    val weatherOverlayEnabled: Boolean = false,
+    val terrainOverlayEnabled: Boolean = true,
+    val rangeRingDistancesMeters: List<Double> = listOf(
+        0.5 * MILE_TO_METERS,
+        1.0 * MILE_TO_METERS,
+        2.0 * MILE_TO_METERS,
+    ),
+)
