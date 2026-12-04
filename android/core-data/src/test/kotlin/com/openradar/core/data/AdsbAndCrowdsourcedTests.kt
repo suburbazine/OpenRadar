@@ -94,17 +94,23 @@ class AdsbAndCrowdsourcedTests {
               "host": "https://tilecache.rainviewer.com",
               "radar": {
                 "past": [
-                  { "time": 1700000100, "path": "/v2/radar/1700000100" },
-                  { "time": 1700000700, "path": "/v2/radar/1700000700" }
+                  { "time": 1700000100, "path": "/v2/radar/oldhash" },
+                  { "time": 1700000700, "path": "/v2/radar/a1ce315ad3e2" }
                 ]
               }
             }
         """.trimIndent()
-        val resolved = WeatherTileResolver.parseRainViewerLatestTileUrl(
+        val resolvedNew = WeatherTileResolver.parseRainViewerLatestTileUrl(
+            rvJson,
+            "{host}{path}/256/{z}/{x}/{y}/2/1_1.png",
+        )
+        assertEquals("https://tilecache.rainviewer.com/v2/radar/a1ce315ad3e2/256/{z}/{x}/{y}/2/1_1.png", resolvedNew)
+
+        val resolvedLegacy = WeatherTileResolver.parseRainViewerLatestTileUrl(
             rvJson,
             "https://tilecache.rainviewer.com/v2/radar/{ts}/256/{z}/{x}/{y}/2/1_1.png",
         )
-        assertEquals("https://tilecache.rainviewer.com/v2/radar/1700000700/256/{z}/{x}/{y}/2/1_1.png", resolved)
+        assertEquals("https://tilecache.rainviewer.com/v2/radar/a1ce315ad3e2/256/{z}/{x}/{y}/2/1_1.png", resolvedLegacy)
 
         val overpassJson = """
             {

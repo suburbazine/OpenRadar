@@ -51,8 +51,9 @@ data class OpenRadarManifest(
             ),
             weather = WeatherSource(
                 type = "xyz_raster",
-                urlTemplate = "https://tilecache.rainviewer.com/v2/radar/{ts}/256/{z}/{x}/{y}/2/1_1.png",
+                urlTemplate = "{host}{path}/256/{z}/{x}/{y}/2/1_1.png",
                 metadataUrl = "https://api.rainviewer.com/public/weather-maps.json",
+                maxZoom = 7,
             ),
             terrainHillshade = TerrainSource(
                 type = "raster_dem_terrarium",
@@ -98,6 +99,7 @@ data class WeatherSource(
     val type: String = "xyz_raster",
     val urlTemplate: String,
     val metadataUrl: String? = null,
+    val maxZoom: Int = 7,
 )
 
 @Serializable

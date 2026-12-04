@@ -143,6 +143,7 @@ fun TacticalHudScreen(
             styleUri = activeStyleUri,
             terrainUrl = manifestState.manifest.terrainHillshade?.urlTemplate,
             weatherTileUrl = resolvedWeatherUrl,
+            weatherMaxZoom = manifestState.manifest.weather?.maxZoom ?: 7,
             heatmapUrl = manifestState.manifest.heatmap?.urlTemplate,
             heatmapOpacity = manifestState.manifest.heatmap?.opacity ?: 0.55f,
             manualZoomDelta = manualZoomDelta,

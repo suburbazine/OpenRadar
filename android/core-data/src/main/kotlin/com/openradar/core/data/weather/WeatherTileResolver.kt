@@ -74,6 +74,9 @@ class WeatherTileResolver(
             return when {
                 urlTemplate.contains("{path}") && !path.isNullOrBlank() ->
                     urlTemplate.replace("{host}", host).replace("{path}", path)
+                urlTemplate.contains("/v2/radar/{ts}") && !path.isNullOrBlank() ->
+                    // Auto-upgrade legacy RainViewer {ts} templates to the current hashed {path} format
+                    urlTemplate.replace("{host}", host).replace("/v2/radar/{ts}", path)
                 urlTemplate.contains("{ts}") ->
                     urlTemplate.replace("{host}", host).replace("{ts}", ts)
                 else -> urlTemplate

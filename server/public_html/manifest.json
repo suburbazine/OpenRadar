@@ -28,8 +28,9 @@
   },
   "weather": {
     "type": "xyz_raster",
-    "urlTemplate": "https://tilecache.rainviewer.com/v2/radar/{ts}/256/{z}/{x}/{y}/2/1_1.png",
-    "metadataUrl": "https://api.rainviewer.com/public/weather-maps.json"
+    "urlTemplate": "{host}{path}/256/{z}/{x}/{y}/2/1_1.png",
+    "metadataUrl": "https://api.rainviewer.com/public/weather-maps.json",
+    "maxZoom": 7
   },
   "terrainHillshade": {
     "type": "raster_dem_terrarium",

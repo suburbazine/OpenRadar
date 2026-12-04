@@ -61,6 +61,7 @@ fun LockstepMapSurface(
     styleUri: String,
     terrainUrl: String?,
     weatherTileUrl: String?,
+    weatherMaxZoom: Int,
     heatmapUrl: String?,
     heatmapOpacity: Float,
     manualZoomDelta: Float,
@@ -77,6 +78,7 @@ fun LockstepMapSurface(
     val latestZoomDelta by rememberUpdatedState(manualZoomDelta)
     val latestTerrainUrl by rememberUpdatedState(terrainUrl)
     val latestWeatherUrl by rememberUpdatedState(weatherTileUrl)
+    val latestWeatherMaxZoom by rememberUpdatedState(weatherMaxZoom)
     val latestHeatmapUrl by rememberUpdatedState(heatmapUrl)
     val latestHeatmapOpacity by rememberUpdatedState(heatmapOpacity)
 
@@ -124,6 +126,7 @@ fun LockstepMapSurface(
         terrainUrl,
         engineState.weatherOverlayEnabled,
         weatherTileUrl,
+        weatherMaxZoom,
         heatmapUrl,
     ) {
         val map = mapLibreMap ?: return@LaunchedEffect
@@ -133,6 +136,7 @@ fun LockstepMapSurface(
             terrainUrl,
             engineState.weatherOverlayEnabled,
             weatherTileUrl,
+            weatherMaxZoom,
             heatmapUrl,
         ).joinToString("|")
         if (loadedStyleUri == targetKey) return@LaunchedEffect
@@ -146,6 +150,7 @@ fun LockstepMapSurface(
                 terrainUrl = latestTerrainUrl,
                 weatherEnabled = latestState.weatherOverlayEnabled,
                 weatherUrl = latestWeatherUrl,
+                weatherMaxZoom = latestWeatherMaxZoom,
                 heatmapUrl = latestHeatmapUrl,
                 heatmapOpacity = latestHeatmapOpacity,
             )
@@ -279,6 +284,7 @@ private fun installHudLayers(
     terrainUrl: String?,
     weatherEnabled: Boolean,
     weatherUrl: String?,
+    weatherMaxZoom: Int,
     heatmapUrl: String?,
     heatmapOpacity: Float,
 ) {
@@ -305,12 +311,19 @@ private fun installHudLayers(
         }
     }
 
-    // 2. Optional Weather Radar Raster Overlay (RainViewer / custom XYZ)
+    // 2. Optional Weather Radar Raster Overlay (RainViewer / IEM NEXRAD / custom XYZ)
     if (weatherEnabled && !weatherUrl.isNullOrBlank()) {
         runCatching {
+            // RainViewer free tiles cap native zoom at z=7 (z>=8 returns "Zoom level not supported").
+            // Clamping TileSet.maxZoom lets MapLibre smoothly GPU-overzoom z=7 tiles at highway zooms.
+            val safeMaxZoom = if (weatherUrl.contains("rainviewer.com", ignoreCase = true)) {
+                weatherMaxZoom.coerceIn(1, 7)
+            } else {
+                weatherMaxZoom.coerceIn(1, 14)
+            }
             val wxTileSet = TileSet("2.1.0", weatherUrl).apply {
                 minZoom = 1f
-                maxZoom = 12f
+                maxZoom = safeMaxZoom.toFloat()
             }
             style.addSource(RasterSource(SRC_WEATHER, wxTileSet, 256))
             val wxLayer = RasterLayer(LAYER_WEATHER, SRC_WEATHER).withProperties(

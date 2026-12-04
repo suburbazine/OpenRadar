@@ -536,7 +536,8 @@
           <div class="field">
             <label for="weatherMode">Weather Radar Layer</label>
             <select id="weatherMode">
-              <option value="rainviewer">RainViewer Public Radar (Live)</option>
+              <option value="rainviewer">RainViewer Global Radar (z7 GPU-Overzoom)</option>
+              <option value="iem_nexrad">IEM NEXRAD US Doppler (High-Zoom z12)</option>
               <option value="custom">Custom XYZ Weather Raster</option>
               <option value="disabled">Disabled</option>
             </select>
@@ -553,11 +554,17 @@
         <div id="weatherCustomWrap">
           <div class="field">
             <label for="weatherUrl">Weather XYZ Template</label>
-            <input type="text" id="weatherUrl" value="https://tilecache.rainviewer.com/v2/radar/{ts}/256/{z}/{x}/{y}/2/1_1.png" />
+            <input type="text" id="weatherUrl" value="{host}{path}/256/{z}/{x}/{y}/2/1_1.png" />
           </div>
-          <div class="field">
-            <label for="weatherMetaUrl">Weather Metadata JSON URL (optional `{ts}` resolver)</label>
-            <input type="text" id="weatherMetaUrl" value="https://api.rainviewer.com/public/weather-maps.json" />
+          <div class="grid-2">
+            <div class="field">
+              <label for="weatherMetaUrl">Weather Metadata JSON URL (optional)</label>
+              <input type="text" id="weatherMetaUrl" value="https://api.rainviewer.com/public/weather-maps.json" />
+            </div>
+            <div class="field">
+              <label for="weatherMaxZoom">Native Max Zoom (GPU overzooms beyond)</label>
+              <input type="number" id="weatherMaxZoom" min="1" max="14" value="7" />
+            </div>
           </div>
         </div>
         <div class="field" id="terrainCustomWrap">
@@ -680,8 +687,9 @@
       nightStyle: 'asset://styles/openradar_tactical_night.json',
       adsbLol: 'https://api.adsb.lol/v2/lat/{lat}/lon/{lon}/dist/{distNm}',
       airplanesLive: 'https://api.airplanes.live/v2/point/{lat}/{lon}/{distNm}',
-      rainViewerUrl: 'https://tilecache.rainviewer.com/v2/radar/{ts}/256/{z}/{x}/{y}/2/1_1.png',
+      rainViewerUrl: '{host}{path}/256/{z}/{x}/{y}/2/1_1.png',
       rainViewerMeta: 'https://api.rainviewer.com/public/weather-maps.json',
+      iemNexradUrl: 'https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/nexrad-n0q-900913/{z}/{x}/{y}.png',
       terrariumUrl: 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png',
     };
 
@@ -802,6 +810,7 @@
           type: 'xyz_raster',
           urlTemplate: $('weatherUrl').value.trim(),
           metadataUrl: $('weatherMetaUrl').value.trim() || null,
+          maxZoom: parseInt($('weatherMaxZoom').value, 10) || 7,
         };
       }
 
@@ -1073,6 +1082,7 @@ curl -s "${base}/adsb/health"
         $('weatherMode').value = 'rainviewer';
         $('weatherUrl').value = DEFAULTS.rainViewerUrl;
         $('weatherMetaUrl').value = DEFAULTS.rainViewerMeta;
+        $('weatherMaxZoom').value = '7';
         $('terrainMode').value = 'terrarium';
         $('terrainUrl').value = DEFAULTS.terrariumUrl;
         $('heatmapEnabled').checked = false;
@@ -1094,6 +1104,7 @@ curl -s "${base}/adsb/health"
         $('weatherMode').value = 'rainviewer';
         $('weatherUrl').value = DEFAULTS.rainViewerUrl;
         $('weatherMetaUrl').value = DEFAULTS.rainViewerMeta;
+        $('weatherMaxZoom').value = '7';
         $('terrainMode').value = 'terrarium';
         $('terrainUrl').value = DEFAULTS.terrariumUrl;
         showToast('Loaded WHM / cPanel Self-Hosted preset');
@@ -1169,9 +1180,12 @@ curl -s "${base}/adsb/health"
       if (!m.weather) {
         $('weatherMode').value = 'disabled';
       } else {
-        $('weatherMode').value = m.weather.urlTemplate === DEFAULTS.rainViewerUrl ? 'rainviewer' : 'custom';
+        $('weatherMode').value = m.weather.urlTemplate === DEFAULTS.rainViewerUrl
+          ? 'rainviewer'
+          : (m.weather.urlTemplate === DEFAULTS.iemNexradUrl ? 'iem_nexrad' : 'custom');
         $('weatherUrl').value = m.weather.urlTemplate || '';
         $('weatherMetaUrl').value = m.weather.metadataUrl || '';
+        $('weatherMaxZoom').value = String(m.weather.maxZoom || 7);
       }
 
       if (!m.terrainHillshade) {
@@ -1213,6 +1227,11 @@ curl -s "${base}/adsb/health"
       if ($('weatherMode').value === 'rainviewer') {
         $('weatherUrl').value = DEFAULTS.rainViewerUrl;
         $('weatherMetaUrl').value = DEFAULTS.rainViewerMeta;
+        $('weatherMaxZoom').value = '7';
+      } else if ($('weatherMode').value === 'iem_nexrad') {
+        $('weatherUrl').value = DEFAULTS.iemNexradUrl;
+        $('weatherMetaUrl').value = '';
+        $('weatherMaxZoom').value = '12';
       }
       render();
     });
