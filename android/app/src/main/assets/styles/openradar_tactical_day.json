@@ -8,6 +8,12 @@
     }
   },
   "glyphs": "https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf",
+  "light": {
+    "anchor": "viewport",
+    "color": "#FFFFFF",
+    "intensity": 0.4,
+    "position": [1.15, 210, 40]
+  },
   "layers": [
     {
       "id": "background",
@@ -120,6 +126,34 @@
       "paint": {
         "line-color": "#A855F7",
         "line-width": ["interpolate", ["exponential", 1.5], ["zoom"], 5, 1.6, 16, 11.0]
+      }
+    },
+    {
+      "id": "building-3d",
+      "type": "fill-extrusion",
+      "source": "openmaptiles",
+      "source-layer": "building",
+      "minzoom": 13,
+      "filter": ["!=", ["get", "hide_3d"], true],
+      "paint": {
+        "fill-extrusion-color": [
+          "interpolate", ["linear"], ["coalesce", ["get", "render_height"], 10],
+          0, "#CBD5E1",
+          25, "#DAE3EE",
+          80, "#EEF2F7"
+        ],
+        "fill-extrusion-height": [
+          "interpolate", ["linear"], ["zoom"],
+          13.2, 0,
+          14.2, ["coalesce", ["get", "render_height"], 10]
+        ],
+        "fill-extrusion-base": [
+          "interpolate", ["linear"], ["zoom"],
+          13.2, 0,
+          14.2, ["coalesce", ["get", "render_min_height"], 0]
+        ],
+        "fill-extrusion-opacity": 0.86,
+        "fill-extrusion-vertical-gradient": true
       }
     },
     {

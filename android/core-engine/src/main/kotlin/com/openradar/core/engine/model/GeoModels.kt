@@ -201,6 +201,7 @@ data class EngineState(
     val audioMuted: Boolean = false,
     val weatherOverlayEnabled: Boolean = false,
     val terrainOverlayEnabled: Boolean = true,
+    val buildings3dEnabled: Boolean = true,
     val heatmapOverlayEnabled: Boolean = true,
     val showRangeRings: Boolean = true,
     val showRiskScoreGauge: Boolean = true,

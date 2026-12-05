@@ -379,6 +379,12 @@ class RadarEngineController(private val appContext: Context) {
         }
     }
 
+    fun toggleBuildings3d() {
+        updateSettings {
+            it.copy(display = it.display.copy(buildings3dEnabled = !it.display.buildings3dEnabled))
+        }
+    }
+
     fun toggleWeatherOverlay() {
         val next = !settings.value.display.weatherOverlayEnabled
         updateSettings {
@@ -571,6 +577,7 @@ class RadarEngineController(private val appContext: Context) {
                 darkTheme = dark,
                 audioMuted = cfg.audio.masterMuted,
                 terrainOverlayEnabled = cfg.display.terrainOverlayEnabled,
+                buildings3dEnabled = cfg.display.buildings3dEnabled,
                 weatherOverlayEnabled = cfg.display.weatherOverlayEnabled,
                 heatmapOverlayEnabled = cfg.display.heatmapOverlayEnabled,
                 showRangeRings = cfg.display.showRangeRings,

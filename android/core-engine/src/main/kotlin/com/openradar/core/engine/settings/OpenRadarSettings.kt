@@ -71,7 +71,7 @@ data class MapDisplaySettings(
     val keepScreenOn: Boolean = true,
     val showRangeRings: Boolean = true,
     val rangeRingMiles: List<Double> = listOf(0.5, 1.0, 2.0),
-    val mapTiltDeg: Float = 38f,
+    val mapTiltDeg: Float = 60f,
     val zoomBias: Float = 0f,
     val speedingAlertOffsetMph: Int = 10,
     val showRiskScoreGauge: Boolean = true,
@@ -79,6 +79,7 @@ data class MapDisplaySettings(
     val topLeftOverlayClearanceDp: Int = 52, // Clears StingerLauncher 800x480 clock pill
     val backButtonAction: BackButtonAction = BackButtonAction.ASK,
     val terrainOverlayEnabled: Boolean = true,
+    val buildings3dEnabled: Boolean = true,
     val weatherOverlayEnabled: Boolean = false,
     val heatmapOverlayEnabled: Boolean = true,
 )

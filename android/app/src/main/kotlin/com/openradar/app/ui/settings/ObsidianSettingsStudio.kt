@@ -403,9 +403,29 @@ private fun DisplayAndThemePane(
             title = "3D Perspective Tilt",
             valueLabel = "${d.mapTiltDeg.roundToInt()}°",
             value = d.mapTiltDeg,
-            range = 0f..60f,
+            range = 0f..75f,
             accent = Obsidian.Cyan,
         ) { v -> controller.updateSettings { it.copy(display = it.display.copy(mapTiltDeg = v)) } }
+
+        ObsidianChipSelector(
+            label = "Quick Tilt Presets",
+            options = listOf(
+                0f to "2D (0°)",
+                45f to "Standard (45°)",
+                60f to "Cockpit (60°)",
+                72f to "Deep 3D (72°)",
+            ),
+            selected = when {
+                d.mapTiltDeg < 5f -> 0f
+                d.mapTiltDeg in 42f..48f -> 45f
+                d.mapTiltDeg in 57f..63f -> 60f
+                d.mapTiltDeg >= 69f -> 72f
+                else -> -1f
+            },
+            accent = Obsidian.Cyan,
+        ) { preset ->
+            controller.updateSettings { it.copy(display = it.display.copy(mapTiltDeg = preset)) }
+        }
 
         ObsidianSliderRow(
             title = "Default Zoom Bias",
@@ -487,6 +507,9 @@ private fun OverlaysAndRiskPane(
     }
 
     ObsidianSectionCard(accentBarColor = Obsidian.Teal) {
+        ObsidianToggleRow("3D Extruded Buildings", "OpenFreeMap architectural fill-extrusion with directional lighting", d.buildings3dEnabled, Obsidian.Cyan) {
+            controller.toggleBuildings3d()
+        }
         ObsidianToggleRow("3D Terrain Relief", "AWS Terrarium DEM hillshade layer", d.terrainOverlayEnabled, Obsidian.Emerald) {
             controller.toggleTerrainOverlay()
         }

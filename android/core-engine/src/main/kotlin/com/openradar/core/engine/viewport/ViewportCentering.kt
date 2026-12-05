@@ -40,7 +40,7 @@ data class ViewportCameraConfig(
     val backRangeMeters: Double = 0.5 * MILE_TO_METERS,
     val sideRangeMeters: Double = 1.0 * MILE_TO_METERS,
     val autoZoom: Boolean = true,
-    val tiltDeg: Double = 38.0,
+    val tiltDeg: Double = 60.0,
     val manualZoomOverride: Double? = null,
     val minZoom: Double = 10.5,
     val maxZoom: Double = 17.8,
@@ -167,9 +167,9 @@ object ViewportCenteringSolver {
 
         // Reduce tilt gracefully on very short split-screen heights so the horizon doesn't swallow the map
         val effectiveTiltDeg = if (safeHDp < 220.0) {
-            (config.tiltDeg * (safeHDp / 220.0)).coerceIn(0.0, config.tiltDeg)
+            (config.tiltDeg * (safeHDp / 220.0)).coerceIn(0.0, config.tiltDeg.coerceIn(0.0, 75.0))
         } else {
-            config.tiltDeg.coerceIn(0.0, 60.0)
+            config.tiltDeg.coerceIn(0.0, 75.0)
         }
 
         // Compute zoom that fits BOTH longitudinal (front+back) into safeH AND lateral (2*side) into safeW.
@@ -177,7 +177,7 @@ object ViewportCenteringSolver {
         val zoom = if (config.manualZoomOverride != null) {
             config.manualZoomOverride.coerceIn(config.minZoom, config.maxZoom)
         } else {
-            val tiltFactor = cos(Math.toRadians(effectiveTiltDeg * 0.5)).coerceAtLeast(0.72)
+            val tiltFactor = cos(Math.toRadians(effectiveTiltDeg * 0.65)).coerceAtLeast(0.55)
             val zoomVert = GeoPoint.zoomForMeters(pose.position.lat, totalLongitudinalM * tiltFactor, safeHDp)
             val zoomHoriz = GeoPoint.zoomForMeters(pose.position.lat, totalLateralM, safeWDp)
             min(zoomVert, zoomHoriz).coerceIn(config.minZoom, config.maxZoom)

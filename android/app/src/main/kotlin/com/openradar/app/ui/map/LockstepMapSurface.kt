@@ -64,7 +64,7 @@ fun LockstepMapSurface(
     weatherMaxZoom: Int,
     heatmapUrl: String?,
     heatmapOpacity: Float,
-    mapTiltDeg: Float = 38f,
+    mapTiltDeg: Float = 60f,
     zoomBias: Float = 0f,
     manualZoomDelta: Float,
     recenterNonce: Int,
@@ -149,6 +149,9 @@ fun LockstepMapSurface(
         loadedStyleUri = targetKey
 
         map.setStyle(Style.Builder().fromUri(styleUri)) { style ->
+            style.getLayer(LAYER_BUILDINGS_3D)?.setProperties(
+                PropertyFactory.visibility(if (latestState.buildings3dEnabled) Property.VISIBLE else Property.NONE),
+            )
             installHudLayers(
                 style = style,
                 darkTheme = latestState.darkTheme,
@@ -162,6 +165,13 @@ fun LockstepMapSurface(
             )
             lastThreatsSig = ""
         }
+    }
+
+    // Toggle 3D buildings visibility live without reloading the entire GL style
+    LaunchedEffect(mapLibreMap, engineState.buildings3dEnabled) {
+        mapLibreMap?.style?.getLayer(LAYER_BUILDINGS_3D)?.setProperties(
+            PropertyFactory.visibility(if (engineState.buildings3dEnabled) Property.VISIBLE else Property.NONE),
+        )
     }
 
     // Single-clock 60 FPS Choreographer lockstep loop
@@ -261,6 +271,8 @@ fun LockstepMapSurface(
     AndroidView(
         factory = {
             mapView.getMapAsync { map ->
+                // Unlock steeper 3D cockpit perspective pitch up to 75 deg (MapLibre defaults to 60 deg)
+                map.setMaxPitchPreference(75.0)
                 map.uiSettings.apply {
                     isCompassEnabled = false
                     isLogoEnabled = false
@@ -443,6 +455,7 @@ private fun createDriverArrowBitmap(): Bitmap {
     return bmp
 }
 
+private const val LAYER_BUILDINGS_3D = "building-3d"
 private const val SRC_TERRAIN_DEM = "openradar-terrain-dem"
 private const val LAYER_HILLSHADE = "openradar-hillshade"
 private const val SRC_WEATHER = "openradar-weather-src"
