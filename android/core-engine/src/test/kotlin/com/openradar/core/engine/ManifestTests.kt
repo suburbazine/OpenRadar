@@ -2,8 +2,8 @@ package com.openradar.core.engine
 
 import com.openradar.core.engine.manifest.ManifestCodec
 import com.openradar.core.engine.manifest.OpenRadarManifest
+import com.openradar.core.engine.settings.MesonetNexradLayer
 import com.openradar.core.engine.settings.OpenRadarSettings
-import com.openradar.core.engine.settings.RainbowWeatherLayer
 import com.openradar.core.engine.settings.SettingsCodec
 import com.openradar.core.engine.settings.WeatherProviderMode
 import com.openradar.core.engine.settings.WeatherSettings
@@ -55,49 +55,47 @@ class ManifestTests {
     }
 
     @Test
-    fun rainbowAiManifestAndWeatherSettings_roundTripAndRemainBackwardCompatible() {
-        val rainbowManifestJson = """
+    fun mesonetNexradDefaultsAndLegacyRainbowSettings_migrateCleanly() {
+        val def = OpenRadarManifest.defaultOpen()
+        assertTrue(def.weather!!.urlTemplate.contains("mesonet.agron.iastate.edu"))
+        assertEquals(12, def.weather!!.maxZoom)
+
+        // Old settings JSON without a "weather" block defaults to IEM Mesonet NEXRAD MRMS L2 HSR
+        val bareSettings = SettingsCodec.parse("""{"schemaVersion":1,"activeProfileId":"default"}""").getOrThrow()
+        assertEquals(WeatherProviderMode.IEM_NEXRAD, bareSettings.weather.provider)
+        assertEquals(MesonetNexradLayer.MRMS_L2_HSR, bareSettings.weather.nexradLayer)
+
+        // Legacy settings JSON from v1.3.1 with removed "RAINBOW_AI" provider auto-migrates to IEM_NEXRAD
+        val legacyRainbowJson = """
             {
               "schemaVersion": 1,
-              "name": "Rainbow Weather Pack",
+              "activeProfileId": "default",
               "weather": {
-                "type": "rainbow_ai",
-                "layer": "precip",
-                "colorScheme": 4,
-                "forecastOffsetSec": 1200,
-                "maxZoom": 12
+                "provider": "RAINBOW_AI",
+                "rainbowApiKey": "old-key-123",
+                "rainbowLayer": "PRECIP",
+                "overlayOpacity": 0.72
               }
             }
         """.trimIndent()
-        val parsed = ManifestCodec.parse(rainbowManifestJson).getOrThrow()
-        assertEquals("rainbow_ai", parsed.weather?.type)
-        assertEquals("precip", parsed.weather?.layer)
-        assertEquals(4, parsed.weather?.colorScheme)
-        assertEquals(1200, parsed.weather?.forecastOffsetSec)
-        assertEquals(12, parsed.weather?.maxZoom)
+        val migrated = SettingsCodec.parse(legacyRainbowJson).getOrThrow()
+        assertEquals(WeatherProviderMode.IEM_NEXRAD, migrated.weather.provider)
+        assertEquals(MesonetNexradLayer.MRMS_L2_HSR, migrated.weather.nexradLayer)
+        assertEquals(0.72f, migrated.weather.overlayOpacity, 0.001f)
 
-        // Old settings JSON without a "weather" block still parses cleanly with defaults
-        val legacySettings = SettingsCodec.parse("""{"schemaVersion":1,"activeProfileId":"default"}""").getOrThrow()
-        assertEquals(WeatherProviderMode.MANIFEST, legacySettings.weather.provider)
-        assertEquals("", legacySettings.weather.rainbowApiKey)
-
-        // Full Rainbow weather settings round-trip cleanly
+        // Mesonet NEXRAD weather settings round-trip cleanly
         val custom = OpenRadarSettings(
             weather = WeatherSettings(
-                provider = WeatherProviderMode.RAINBOW_AI,
-                rainbowApiKey = "rb-secret-token-123",
-                rainbowLayer = RainbowWeatherLayer.RADARS,
-                rainbowColorScheme = 1,
-                rainbowForecastMinutes = 30,
+                provider = WeatherProviderMode.IEM_NEXRAD,
+                nexradLayer = MesonetNexradLayer.NEXRAD_N0Q,
+                nexradSiteCode = "ILN",
                 overlayOpacity = 0.75f,
             ),
         )
         val roundTripped = SettingsCodec.parse(SettingsCodec.encode(custom)).getOrThrow()
-        assertEquals(WeatherProviderMode.RAINBOW_AI, roundTripped.weather.provider)
-        assertEquals("rb-secret-token-123", roundTripped.weather.rainbowApiKey)
-        assertEquals(RainbowWeatherLayer.RADARS, roundTripped.weather.rainbowLayer)
-        assertEquals(1, roundTripped.weather.rainbowColorScheme)
-        assertEquals(30, roundTripped.weather.rainbowForecastMinutes)
+        assertEquals(WeatherProviderMode.IEM_NEXRAD, roundTripped.weather.provider)
+        assertEquals(MesonetNexradLayer.NEXRAD_N0Q, roundTripped.weather.nexradLayer)
+        assertEquals("ILN", roundTripped.weather.nexradSiteCode)
         assertEquals(0.75f, roundTripped.weather.overlayOpacity, 0.001f)
     }
 }

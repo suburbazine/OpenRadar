@@ -1866,9 +1866,9 @@ class RadarEngineController(private val appContext: Context) {
     }
 
     /**
-     * Independent weather snapshot poller running every 2 minutes whenever the weather
+     * Independent weather radar poller running every 2 minutes whenever the weather
      * overlay is enabled (decoupled from GPS lock, Demo Mode, and Overpass/ADS-B latency).
-     * Rainbow.ai `/tiles/v1/snapshot` checks do not consume monthly tile quota.
+     * Advances the IEM Mesonet NEXRAD cache-buster cleanly on every 2–5 minute NOAA scan.
      */
     private fun startWeatherRefreshLoop() {
         weatherLoopJob?.cancel()
@@ -1893,7 +1893,7 @@ class RadarEngineController(private val appContext: Context) {
     }
 
     private fun weatherResolveKey(w: WeatherSettings): String =
-        "${w.provider}|${w.rainbowApiKey.trim()}|${w.rainbowLayer}|${w.rainbowColorScheme}|${w.rainbowForecastMinutes}|${w.rainbowMaxZoom}"
+        "${w.provider}|${w.nexradLayer}|${w.nexradSiteCode.trim().uppercase()}"
 
     private fun refreshWeatherUrlAsync(forceRefresh: Boolean = false, verifyTile: Boolean = false) {
         weatherRefreshJob?.cancel()

@@ -46,8 +46,6 @@ import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Tune
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DrawerValue
@@ -83,8 +81,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -123,7 +119,7 @@ import com.openradar.core.engine.settings.DetectorDriverMode
 import com.openradar.core.engine.settings.DrivingMode
 import com.openradar.core.engine.settings.FrequencyRule
 import com.openradar.core.engine.settings.FrequencyRuleAction
-import com.openradar.core.engine.settings.RainbowWeatherLayer
+import com.openradar.core.engine.settings.MesonetNexradLayer
 import com.openradar.core.engine.settings.SpeedLimitPosition
 import com.openradar.core.engine.settings.ThemeMode
 import com.openradar.core.engine.settings.ToneProfile
@@ -379,8 +375,6 @@ fun ObsidianSettingsStudio(
                         historicalCount = sightings.size,
                         weatherResolution = weatherResolution,
                         weatherRefreshing = weatherRefreshing,
-                        manifestWeatherIsRainbow = manifestState.manifest.weather?.type.equals(WeatherTileResolver.TYPE_RAINBOW_AI, ignoreCase = true) ||
-                            manifestState.manifest.weather?.urlTemplate?.contains("api.rainbow.ai", ignoreCase = true) == true,
                     )
                     SettingsCategory.NAV_RALLY -> NavigationAndRallyPane(
                         controller = controller,
@@ -625,7 +619,6 @@ private fun OverlaysAndRiskPane(
     historicalCount: Int,
     weatherResolution: ResolvedWeatherTiles,
     weatherRefreshing: Boolean,
-    manifestWeatherIsRainbow: Boolean,
 ) {
     val d = settings.display
     val w = settings.weather
@@ -669,11 +662,8 @@ private fun OverlaysAndRiskPane(
         }
     }
 
-    // Weather Provider & Rainbow.ai API Studio Card
-    var rainbowKeyDraft by remember(w.rainbowApiKey) { mutableStateOf(w.rainbowApiKey) }
-    var showRainbowKey by remember { mutableStateOf(false) }
-    val showRainbowControls = w.provider == WeatherProviderMode.RAINBOW_AI ||
-        (w.provider == WeatherProviderMode.MANIFEST && manifestWeatherIsRainbow)
+    // Weather Radar Studio Card — IEM Mesonet NEXRAD Level II / MRMS
+    var siteCodeDraft by remember(w.nexradSiteCode) { mutableStateOf(w.nexradSiteCode) }
 
     val wxStatusLabel: String
     val wxStatusColor: Color
@@ -684,7 +674,7 @@ private fun OverlaysAndRiskPane(
             wxStatusColor = Obsidian.Amber
         }
         weatherResolution.errorMessage != null -> {
-            wxStatusLabel = "ACTION NEEDED"
+            wxStatusLabel = "OFFLINE"
             wxStatusColor = Obsidian.Crimson
         }
         snapEpochSec != null -> {
@@ -713,7 +703,7 @@ private fun OverlaysAndRiskPane(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text("Weather Radar Source & Rainbow.ai API", color = Obsidian.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
+                Text("Weather Radar — IEM Mesonet NEXRAD (L2)", color = Obsidian.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
                 Text(
                     weatherResolution.errorMessage ?: "${weatherResolution.providerLabel} · Native max zoom z${weatherResolution.maxZoom}",
                     color = if (weatherResolution.errorMessage != null) Obsidian.Amber else Obsidian.TextSecondary,
@@ -726,15 +716,60 @@ private fun OverlaysAndRiskPane(
         ObsidianChipSelector(
             label = "Weather Provider",
             options = listOf(
-                WeatherProviderMode.MANIFEST to "Manifest Default",
-                WeatherProviderMode.RAINBOW_AI to "Rainbow.ai API",
-                WeatherProviderMode.IEM_NEXRAD to "IEM NEXRAD (US)",
-                WeatherProviderMode.RAINVIEWER to "RainViewer (z7)",
+                WeatherProviderMode.IEM_NEXRAD to "IEM Mesonet NEXRAD",
+                WeatherProviderMode.RAINVIEWER to "RainViewer (Global z7)",
+                WeatherProviderMode.MANIFEST to "Manifest Custom",
             ),
             selected = w.provider,
             accent = Obsidian.Cyan,
         ) { provider ->
             controller.updateSettings { it.copy(weather = it.weather.copy(provider = provider)) }
+        }
+
+        if (w.provider == WeatherProviderMode.IEM_NEXRAD) {
+            ObsidianChipSelector(
+                label = "Mesonet NEXRAD Level II / MRMS Layer",
+                options = MesonetNexradLayer.entries.map { it to it.displayName },
+                selected = w.nexradLayer,
+                accent = Obsidian.Teal,
+            ) { layer ->
+                controller.updateSettings {
+                    it.copy(
+                        display = it.display.copy(weatherOverlayEnabled = true),
+                        weather = it.weather.copy(nexradLayer = layer, nexradSiteCode = ""),
+                    )
+                }
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = siteCodeDraft,
+                    onValueChange = { siteCodeDraft = it.uppercase(Locale.US).take(4) },
+                    label = { Text("Optional Single-Site WSR-88D N0B (e.g. ILN)", fontSize = 11.sp) },
+                    placeholder = { Text("Blank = Seamless CONUS Mosaic", fontSize = 11.sp) },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+                Button(
+                    onClick = {
+                        val normalized = WeatherTileResolver.normalizeNexradSiteCode(siteCodeDraft).orEmpty()
+                        siteCodeDraft = normalized
+                        controller.updateSettings {
+                            it.copy(
+                                display = it.display.copy(weatherOverlayEnabled = true),
+                                weather = it.weather.copy(
+                                    provider = WeatherProviderMode.IEM_NEXRAD,
+                                    nexradSiteCode = normalized,
+                                ),
+                            )
+                        }
+                        controller.refreshWeatherNow()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Obsidian.Cyan, contentColor = Color(0xFF03131D)),
+                ) {
+                    Text(if (siteCodeDraft.isBlank()) "CONUS" else "Set", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                }
+            }
         }
 
         ObsidianSliderRow(
@@ -747,128 +782,21 @@ private fun OverlaysAndRiskPane(
             controller.updateSettings { it.copy(weather = it.weather.copy(overlayOpacity = opacity)) }
         }
 
-        if (showRainbowControls) {
-            HorizontalDivider(color = Obsidian.Border)
-
-            OutlinedTextField(
-                value = rainbowKeyDraft,
-                onValueChange = { rainbowKeyDraft = it },
-                label = { Text("Rainbow.ai API Key / Token", fontSize = 11.5.sp) },
-                placeholder = { Text("Paste Primary Key from developer.rainbow.ai", fontSize = 11.5.sp) },
-                singleLine = true,
-                visualTransformation = if (showRainbowKey) VisualTransformation.None else PasswordVisualTransformation(),
-                trailingIcon = {
-                    IconButton(onClick = { showRainbowKey = !showRainbowKey }) {
-                        Icon(
-                            imageVector = if (showRainbowKey) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                            contentDescription = if (showRainbowKey) "Hide key" else "Show key",
-                            tint = Obsidian.TextSecondary,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
-                },
-                modifier = Modifier.fillMaxWidth(),
-            )
-
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                Button(
-                    onClick = {
-                        val trimmed = rainbowKeyDraft.trim()
-                        controller.updateSettings {
-                            it.copy(
-                                display = it.display.copy(weatherOverlayEnabled = true),
-                                weather = it.weather.copy(
-                                    provider = WeatherProviderMode.RAINBOW_AI,
-                                    rainbowApiKey = trimmed,
-                                ),
-                            )
-                        }
-                        controller.refreshWeatherNow()
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = Obsidian.Cyan, contentColor = Color(0xFF03131D)),
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Text("Save Key & Enable", fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                }
-                OutlinedButton(
-                    onClick = { controller.refreshWeatherNow() },
-                    enabled = !weatherRefreshing,
-                ) {
-                    Icon(Icons.Default.Refresh, null, tint = Obsidian.Cyan, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Refresh", color = Obsidian.TextPrimary, fontSize = 12.sp)
-                }
-            }
-
-            ObsidianChipSelector(
-                label = "Rainbow.ai Layer",
-                options = RainbowWeatherLayer.entries.map { it to it.displayName },
-                selected = w.rainbowLayer,
-                accent = Obsidian.Cyan,
-            ) { layer ->
-                controller.updateSettings { it.copy(weather = it.weather.copy(rainbowLayer = layer)) }
-            }
-
-            if (w.rainbowLayer == RainbowWeatherLayer.PRECIP || w.rainbowLayer == RainbowWeatherLayer.PRECIP_GLOBAL) {
-                ObsidianChipSelector(
-                    label = "Tile Zoom / Quota Mode (MapLibre GPU-overzooms smoothly)",
-                    options = listOf(
-                        7 to "z7 Economy",
-                        9 to "z9 Balanced",
-                        12 to "z12 Ultra",
-                    ),
-                    selected = w.rainbowMaxZoom.let { if (it <= 7) 7 else if (it <= 10) 9 else 12 },
-                    accent = Obsidian.Cyan,
-                ) { z ->
-                    controller.updateSettings { it.copy(weather = it.weather.copy(rainbowMaxZoom = z)) }
-                }
-            }
-
-            if (w.rainbowLayer.supportsColor) {
-                ObsidianChipSelector(
-                    label = "Rainbow.ai Color Palette",
-                    options = WeatherTileResolver.RAINBOW_COLOR_PALETTES,
-                    selected = w.rainbowColorScheme,
-                    accent = Obsidian.Teal,
-                ) { scheme ->
-                    controller.updateSettings { it.copy(weather = it.weather.copy(rainbowColorScheme = scheme)) }
-                }
-            }
-
-            if (w.rainbowLayer.supportsForecast) {
-                ObsidianChipSelector(
-                    label = "Nowcast / Forecast Offset",
-                    options = listOf(
-                        0 to "Live (0m)",
-                        10 to "+10m",
-                        20 to "+20m",
-                        30 to "+30m",
-                        60 to "+1h",
-                        120 to "+2h",
-                    ),
-                    selected = w.rainbowForecastMinutes,
-                    accent = Obsidian.Cyan,
-                ) { mins ->
-                    controller.updateSettings { it.copy(weather = it.weather.copy(rainbowForecastMinutes = mins)) }
-                }
-            }
-
-            Text(
-                "Auto-polls /tiles/v1/snapshot every 2 min (0 quota cost) and hot-swaps new 10-min frames live. Tap Refresh to verify live tile HTTP status (catches 429 quota limits). z9 Balanced uses ~64× fewer tiles than z12.",
-                color = Obsidian.TextSecondary,
-                fontSize = 10.5.sp,
-            )
-        } else {
-            OutlinedButton(
-                onClick = { controller.refreshWeatherNow() },
-                enabled = !weatherRefreshing,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Icon(Icons.Default.Refresh, null, tint = Obsidian.Cyan, modifier = Modifier.size(15.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("Refresh Weather Metadata", color = Obsidian.TextPrimary, fontSize = 12.sp)
-            }
+        OutlinedButton(
+            onClick = { controller.refreshWeatherNow() },
+            enabled = !weatherRefreshing,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Icon(Icons.Default.Refresh, null, tint = Obsidian.Cyan, modifier = Modifier.size(15.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("Refresh Radar Now", color = Obsidian.TextPrimary, fontSize = 12.sp)
         }
+
+        Text(
+            "Free NOAA WSR-88D Level II / MRMS radar tiles via Iowa Environmental Mesonet (zero API key, zero quota limits, native z12). Leave site blank for seamless US-wide coverage, or enter a 3-letter radar ID (e.g. ILN, CLE, DTX) for 0.25 km single-site Super-Res N0B.",
+            color = Obsidian.TextSecondary,
+            fontSize = 10.5.sp,
+        )
     }
 }
 

@@ -198,41 +198,30 @@ data class AudioSettings(
 
 @Serializable
 enum class WeatherProviderMode {
-    MANIFEST,
-    RAINBOW_AI,
     IEM_NEXRAD,
     RAINVIEWER,
+    MANIFEST,
 }
 
 @Serializable
-enum class RainbowWeatherLayer(
-    val apiName: String,
+enum class MesonetNexradLayer(
+    val layerId: String,
     val displayName: String,
-    val defaultMaxZoom: Int,
-    val supportsForecast: Boolean,
-    val supportsColor: Boolean,
+    val shortLabel: String,
+    val refreshSeconds: Int,
 ) {
-    PRECIP("precip", "Precip (z12 max)", 12, true, true),
-    PRECIP_GLOBAL("precip-global", "Global Precip (z12 max)", 12, true, true),
-    RADARS("radars", "Radar Only (z7 max)", 7, false, true),
-    CLOUDS("clouds", "Clouds (z7 max)", 7, false, false),
-    ;
-
-    companion object {
-        fun fromApiName(raw: String?): RainbowWeatherLayer =
-            entries.firstOrNull { it.apiName.equals(raw?.trim(), ignoreCase = true) } ?: PRECIP
-    }
+    MRMS_L2_HSR("q2-hsr-900913", "MRMS L2 Seamless HSR (2m)", "MRMS L2 HSR", 120),
+    NEXRAD_N0Q("nexrad-n0q-900913", "NEXRAD N0Q Base Refl (5m)", "NEXRAD N0Q", 300),
+    NEXRAD_EET("nexrad-eet-900913", "NEXRAD Echo Tops (5m)", "Echo Tops", 300),
+    MRMS_PRECIP_1H("q2-n1p-900913", "MRMS L2 1-Hr Precip (5m)", "MRMS 1-Hr QPE", 300),
 }
 
 @Serializable
 data class WeatherSettings(
-    val provider: WeatherProviderMode = WeatherProviderMode.MANIFEST,
-    val rainbowApiKey: String = "",
-    val rainbowLayer: RainbowWeatherLayer = RainbowWeatherLayer.PRECIP,
-    val rainbowColorScheme: Int = 2, // 0=Rainbow, 1=TWC, 2=Dark Sky, 3=Meteored, 4=NEXRAD, 5=RainViewer, 6=Selex, 7=Titan, 8=Univ Blue, 9=RV TWC
-    val rainbowForecastMinutes: Int = 0, // 0..240 in 10-minute increments (0 = live)
-    val rainbowMaxZoom: Int = 9, // 7=Economy, 9=Balanced (64x fewer tiles than z12), 12=Ultra
-    val overlayOpacity: Float = 0.60f,
+    val provider: WeatherProviderMode = WeatherProviderMode.IEM_NEXRAD,
+    val nexradLayer: MesonetNexradLayer = MesonetNexradLayer.MRMS_L2_HSR,
+    val nexradSiteCode: String = "", // Optional 3-letter WSR-88D site (e.g. ILN, CLE) for 0.25 km single-site N0B; blank = CONUS mosaic
+    val overlayOpacity: Float = 0.65f,
 )
 
 @Serializable
@@ -415,6 +404,7 @@ data class OpenRadarSettings(
 object SettingsCodec {
     private val json = Json {
         ignoreUnknownKeys = true
+        coerceInputValues = true
         isLenient = true
         prettyPrint = true
         encodeDefaults = true

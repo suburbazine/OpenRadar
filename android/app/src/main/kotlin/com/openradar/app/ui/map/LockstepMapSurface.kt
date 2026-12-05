@@ -587,10 +587,7 @@ private fun syncWeatherLayer(
         val lowerUrl = weatherUrl.lowercase()
         val safeMaxZoom = when {
             lowerUrl.contains("rainviewer.com") -> weatherMaxZoom.coerceIn(1, 7)
-            lowerUrl.contains("api.rainbow.ai/tiles/v1/radars/") ||
-                lowerUrl.contains("api.rainbow.ai/tiles/v1/clouds/") -> weatherMaxZoom.coerceIn(1, 7)
-            lowerUrl.contains("api.rainbow.ai/tiles/v1/precip/") ||
-                lowerUrl.contains("api.rainbow.ai/tiles/v1/precip-global/") -> weatherMaxZoom.coerceIn(1, 12)
+            lowerUrl.contains("mesonet.agron.iastate.edu") -> weatherMaxZoom.coerceIn(1, 12)
             else -> weatherMaxZoom.coerceIn(1, 14)
         }
         val wxTileSet = TileSet("2.1.0", weatherUrl).apply {

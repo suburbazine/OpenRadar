@@ -1,7 +1,7 @@
 package com.openradar.core.data.weather
 
 import com.openradar.core.engine.manifest.WeatherSource
-import com.openradar.core.engine.settings.RainbowWeatherLayer
+import com.openradar.core.engine.settings.MesonetNexradLayer
 import com.openradar.core.engine.settings.WeatherProviderMode
 import com.openradar.core.engine.settings.WeatherSettings
 import kotlinx.serialization.json.Json
@@ -10,16 +10,15 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.longOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import java.net.URLEncoder
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 data class ResolvedWeatherTiles(
     val tileUrl: String? = null,
-    val maxZoom: Int = 7,
-    val providerLabel: String = "Weather",
+    val maxZoom: Int = 12,
+    val providerLabel: String = "IEM Mesonet NEXRAD",
     val snapshotEpochSec: Long? = null,
     val lastCheckedMs: Long = 0L,
     val errorMessage: String? = null,
@@ -29,9 +28,13 @@ data class ResolvedWeatherTiles(
 
 /**
  * Resolves live weather radar raster XYZ tile templates for:
- * - Rainbow.ai Weather Tiles API (`/tiles/v1/snapshot` + `precip`, `precip-global`, `radars`, `clouds`)
- * - RainViewer public radar frames (`weather-maps.json` -> `{host}{path}`)
- * - IEM NEXRAD US Doppler (`z12`)
+ * - **IEM Mesonet NEXRAD Level II / MRMS** (`mesonet.agron.iastate.edu`, native z12, free, zero key):
+ *   - `q2-hsr-900913` (NOAA MRMS Level II Seamless Hybrid Scan Reflectivity, 2-min updates)
+ *   - `nexrad-n0q-900913` (WSR-88D Super-Res Base Reflectivity CONUS Mosaic, 5-min updates)
+ *   - `nexrad-eet-900913` (NEXRAD Enhanced Echo Tops, 5-min updates)
+ *   - `q2-n1p-900913` (MRMS Level II 1-Hour QPE Precipitation, 5-min updates)
+ *   - `ridge::{SITE}-N0B-0` (Optional single-site 0.25 km WSR-88D Super-Res Base Reflectivity)
+ * - **RainViewer** public global radar fallback (`z7`)
  * - Any custom XYZ raster template from `OpenRadarManifest`
  */
 class WeatherTileResolver(
@@ -39,23 +42,13 @@ class WeatherTileResolver(
         .connectTimeout(6, TimeUnit.SECONDS)
         .readTimeout(8, TimeUnit.SECONDS)
         .build(),
-    private val rainbowBaseUrl: String = DEFAULT_RAINBOW_BASE_URL,
 ) {
-    private data class CachedSnapshot(
-        val key: String,
-        val snapshotSec: Long,
-        val fetchedAtMs: Long,
-    )
-
     @Volatile
     private var cachedRvMetaUrl: String? = null
     @Volatile
     private var cachedRvResolvedUrl: String? = null
     @Volatile
     private var cachedRvAtMs: Long = 0L
-
-    @Volatile
-    private var cachedRainbowSnapshot: CachedSnapshot? = null
 
     fun resolveTileUrl(source: WeatherSource?, nowMs: Long = System.currentTimeMillis()): String? =
         resolve(manifestSource = source, weatherSettings = null, nowMs = nowMs).tileUrl
@@ -67,31 +60,18 @@ class WeatherTileResolver(
         forceRefresh: Boolean = false,
         verifyTile: Boolean = false,
     ): ResolvedWeatherTiles {
-        val mode = weatherSettings?.provider ?: WeatherProviderMode.MANIFEST
+        val mode = weatherSettings?.provider ?: if (manifestSource != null) {
+            WeatherProviderMode.MANIFEST
+        } else {
+            WeatherProviderMode.IEM_NEXRAD
+        }
         return when (mode) {
-            WeatherProviderMode.RAINBOW_AI -> resolveRainbow(
-                apiKey = weatherSettings?.rainbowApiKey.orEmpty(),
-                layer = weatherSettings?.rainbowLayer ?: RainbowWeatherLayer.PRECIP,
-                colorScheme = weatherSettings?.rainbowColorScheme ?: 2,
-                forecastOffsetSec = (weatherSettings?.rainbowForecastMinutes ?: 0) * 60,
-                customUrlTemplate = null,
-                customMetaUrl = null,
-                explicitMaxZoom = weatherSettings?.rainbowMaxZoom,
+            WeatherProviderMode.IEM_NEXRAD -> resolveMesonetNexrad(
+                layer = weatherSettings?.nexradLayer ?: MesonetNexradLayer.MRMS_L2_HSR,
+                rawSiteCode = weatherSettings?.nexradSiteCode.orEmpty(),
                 nowMs = nowMs,
-                forceRefresh = forceRefresh,
                 verifyTile = verifyTile,
             )
-
-            WeatherProviderMode.IEM_NEXRAD -> {
-                val bucket5m = nowMs / 300_000L
-                ResolvedWeatherTiles(
-                    tileUrl = "$IEM_NEXRAD_URL?t=$bucket5m",
-                    maxZoom = 12,
-                    providerLabel = "IEM NEXRAD (US)",
-                    snapshotEpochSec = bucket5m * 300L,
-                    lastCheckedMs = nowMs,
-                )
-            }
 
             WeatherProviderMode.RAINVIEWER -> resolveStandardSource(
                 source = WeatherSource(
@@ -114,6 +94,59 @@ class WeatherTileResolver(
         }
     }
 
+    private fun resolveMesonetNexrad(
+        layer: MesonetNexradLayer,
+        rawSiteCode: String,
+        nowMs: Long,
+        verifyTile: Boolean,
+    ): ResolvedWeatherTiles {
+        val site = normalizeNexradSiteCode(rawSiteCode)
+        val refreshSec = if (site != null) 120L else layer.refreshSeconds.toLong().coerceAtLeast(60L)
+        val bucket = nowMs / (refreshSec * 1_000L)
+        val tileUrl = buildMesonetTileUrl(layer = layer, siteCode = site, bucket = bucket)
+        val label = if (site != null) {
+            "IEM Mesonet · K$site Super-Res N0B"
+        } else {
+            "IEM Mesonet · ${layer.shortLabel}"
+        }
+
+        val probeErr = if (verifyTile) probeMesonetTile(tileUrl) else null
+        return ResolvedWeatherTiles(
+            tileUrl = if (probeErr == null) tileUrl else null,
+            maxZoom = IEM_MAX_ZOOM,
+            providerLabel = label,
+            snapshotEpochSec = bucket * refreshSec,
+            lastCheckedMs = nowMs,
+            errorMessage = probeErr,
+        )
+    }
+
+    private fun probeMesonetTile(tileUrlTemplate: String): String? {
+        // Probe a central CONUS tile (z5/8/12) to verify live HTTP 200 image/png response
+        val sampleUrl = tileUrlTemplate
+            .replace("{z}", "5")
+            .replace("{x}", "8")
+            .replace("{y}", "12")
+        return try {
+            val req = Request.Builder()
+                .url(sampleUrl)
+                .header("User-Agent", "OpenRadar-Android/1.3")
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    return "IEM Mesonet returned HTTP ${resp.code}"
+                }
+                val contentType = resp.header("Content-Type").orEmpty()
+                if (contentType.isNotBlank() && !contentType.contains("image", ignoreCase = true)) {
+                    return "IEM Mesonet returned unexpected content ($contentType)"
+                }
+                null
+            }
+        } catch (ex: Exception) {
+            "IEM Mesonet unreachable: ${ex.message ?: ex.javaClass.simpleName}"
+        }
+    }
+
     private fun resolveManifestSource(
         source: WeatherSource?,
         weatherSettings: WeatherSettings?,
@@ -122,210 +155,28 @@ class WeatherTileResolver(
         verifyTile: Boolean,
     ): ResolvedWeatherTiles {
         if (source == null) {
-            return ResolvedWeatherTiles(
-                providerLabel = "Disabled",
-                lastCheckedMs = nowMs,
-                errorMessage = "No weather layer configured in manifest",
+            return resolveMesonetNexrad(
+                layer = weatherSettings?.nexradLayer ?: MesonetNexradLayer.MRMS_L2_HSR,
+                rawSiteCode = weatherSettings?.nexradSiteCode.orEmpty(),
+                nowMs = nowMs,
+                verifyTile = verifyTile,
             )
         }
 
-        val isRainbow = source.type.equals(TYPE_RAINBOW_AI, ignoreCase = true) ||
+        // Legacy Rainbow.ai manifests transparently fall back to free IEM Mesonet L2 NEXRAD
+        val isLegacyRainbow = source.type.equals("rainbow_ai", ignoreCase = true) ||
             source.urlTemplate.contains("api.rainbow.ai", ignoreCase = true) ||
             source.metadataUrl?.contains("api.rainbow.ai", ignoreCase = true) == true
-
-        if (isRainbow) {
-            val resolvedKey = source.apiKey?.trim()?.takeIf { it.isNotBlank() }
-                ?: extractQueryToken(source.urlTemplate)
-                ?: extractQueryToken(source.metadataUrl)
-                ?: weatherSettings?.rainbowApiKey?.trim().orEmpty()
-            val layer = RainbowWeatherLayer.fromApiName(
-                source.layer ?: inferRainbowLayer(source.urlTemplate, source.metadataUrl),
-            )
-            val color = source.colorScheme ?: weatherSettings?.rainbowColorScheme ?: 2
-            val forecastSec = source.forecastOffsetSec ?: ((weatherSettings?.rainbowForecastMinutes ?: 0) * 60)
-            val maxZ = source.maxZoom.takeIf { it in 1..14 } ?: weatherSettings?.rainbowMaxZoom
-            return resolveRainbow(
-                apiKey = resolvedKey,
-                layer = layer,
-                colorScheme = color,
-                forecastOffsetSec = forecastSec,
-                customUrlTemplate = source.urlTemplate.takeIf { it.isNotBlank() },
-                customMetaUrl = source.metadataUrl?.takeIf { it.isNotBlank() },
-                explicitMaxZoom = maxZ,
+        if (isLegacyRainbow) {
+            return resolveMesonetNexrad(
+                layer = weatherSettings?.nexradLayer ?: MesonetNexradLayer.MRMS_L2_HSR,
+                rawSiteCode = weatherSettings?.nexradSiteCode.orEmpty(),
                 nowMs = nowMs,
-                forceRefresh = forceRefresh,
                 verifyTile = verifyTile,
             )
         }
 
         return resolveStandardSource(source, nowMs, forceRefresh)
-    }
-
-    private fun resolveRainbow(
-        apiKey: String,
-        layer: RainbowWeatherLayer,
-        colorScheme: Int,
-        forecastOffsetSec: Int,
-        customUrlTemplate: String?,
-        customMetaUrl: String?,
-        explicitMaxZoom: Int?,
-        nowMs: Long,
-        forceRefresh: Boolean,
-        verifyTile: Boolean,
-    ): ResolvedWeatherTiles {
-        val cleanKey = apiKey.trim()
-        val targetMaxZoom = (explicitMaxZoom ?: layer.defaultMaxZoom).coerceIn(1, layer.defaultMaxZoom)
-        val label = "Rainbow.ai · ${layer.apiName} (z$targetMaxZoom)"
-        val hasInlineToken = customUrlTemplate?.contains("token=", ignoreCase = true) == true &&
-            !customUrlTemplate.contains("{token}")
-
-        if (cleanKey.isBlank() && !hasInlineToken) {
-            return ResolvedWeatherTiles(
-                maxZoom = targetMaxZoom,
-                providerLabel = label,
-                lastCheckedMs = nowMs,
-                errorMessage = "Rainbow.ai API key required",
-            )
-        }
-
-        val rawSnapshotBase = customMetaUrl ?: "${rainbowBaseUrl.trimEnd('/')}/tiles/v1/snapshot?layer=${layer.apiName}"
-        val snapshotBase = if (rawSnapshotBase.contains("{token}")) {
-            rawSnapshotBase.replace("{token}", urlEncode(cleanKey))
-        } else {
-            rawSnapshotBase
-        }
-        val snapshotRequestUrl = appendTokenIfNeeded(snapshotBase, cleanKey)
-        val cacheKey = "${layer.apiName}|$snapshotBase|${cleanKey.hashCode()}"
-        val cached = cachedRainbowSnapshot
-
-        if (!forceRefresh && cached != null && cached.key == cacheKey && (nowMs - cached.fetchedAtMs) < RAINBOW_SNAPSHOT_CACHE_TTL_MS) {
-            val url = buildRainbowTileUrl(
-                snapshotSec = cached.snapshotSec,
-                layer = layer,
-                apiKey = cleanKey,
-                colorScheme = colorScheme,
-                forecastOffsetSec = forecastOffsetSec,
-                baseUrl = rainbowBaseUrl,
-                customTemplate = customUrlTemplate,
-            )
-            return ResolvedWeatherTiles(
-                tileUrl = url,
-                maxZoom = targetMaxZoom,
-                providerLabel = label,
-                snapshotEpochSec = cached.snapshotSec,
-                lastCheckedMs = nowMs,
-            )
-        }
-
-        val fetchOutcome = fetchRainbowSnapshot(snapshotRequestUrl)
-        val snapshotSec = fetchOutcome.snapshotSec
-        if (snapshotSec != null) {
-            cachedRainbowSnapshot = CachedSnapshot(cacheKey, snapshotSec, nowMs)
-            val url = buildRainbowTileUrl(
-                snapshotSec = snapshotSec,
-                layer = layer,
-                apiKey = cleanKey,
-                colorScheme = colorScheme,
-                forecastOffsetSec = forecastOffsetSec,
-                baseUrl = rainbowBaseUrl,
-                customTemplate = customUrlTemplate,
-            )
-            // Optional 1-tile health probe on manual Save/Refresh to catch 429 quota exhaustion
-            // (Rainbow /snapshot is free and returns 200 OK even after monthly tile quota is spent!)
-            val tileErr = if (verifyTile) probeRainbowTile(url) else null
-            return ResolvedWeatherTiles(
-                tileUrl = if (tileErr == null) url else null,
-                maxZoom = targetMaxZoom,
-                providerLabel = label,
-                snapshotEpochSec = snapshotSec,
-                lastCheckedMs = nowMs,
-                errorMessage = tileErr,
-            )
-        }
-
-        // Preserve recent valid snapshot during brief tunnel/cell dropouts (unless user hit manual refresh)
-        if (!forceRefresh && cached != null && cached.key == cacheKey && (nowMs - cached.fetchedAtMs) < STALE_FALLBACK_TTL_MS) {
-            val url = buildRainbowTileUrl(
-                snapshotSec = cached.snapshotSec,
-                layer = layer,
-                apiKey = cleanKey,
-                colorScheme = colorScheme,
-                forecastOffsetSec = forecastOffsetSec,
-                baseUrl = rainbowBaseUrl,
-                customTemplate = customUrlTemplate,
-            )
-            return ResolvedWeatherTiles(
-                tileUrl = url,
-                maxZoom = targetMaxZoom,
-                providerLabel = label,
-                snapshotEpochSec = cached.snapshotSec,
-                lastCheckedMs = nowMs,
-            )
-        }
-
-        return ResolvedWeatherTiles(
-            maxZoom = targetMaxZoom,
-            providerLabel = label,
-            lastCheckedMs = nowMs,
-            errorMessage = fetchOutcome.errorMessage ?: "Rainbow.ai snapshot failed",
-        )
-    }
-
-    private fun probeRainbowTile(tileUrlTemplate: String): String? {
-        val sampleUrl = tileUrlTemplate
-            .replace("{z}", "0")
-            .replace("{x}", "0")
-            .replace("{y}", "0")
-        return try {
-            val req = Request.Builder()
-                .url(sampleUrl)
-                .header("User-Agent", "OpenRadar-Android/1.2")
-                .build()
-            client.newCall(req).execute().use { resp ->
-                when (resp.code) {
-                    in 200..299 -> null
-                    401, 403 -> "Rainbow.ai rejected tile fetch (HTTP ${resp.code}) — verify Tiles API key"
-                    429 -> "Rainbow.ai tile quota exceeded (HTTP 429) — monthly free allowance reached"
-                    else -> "Rainbow.ai tile error (HTTP ${resp.code})"
-                }
-            }
-        } catch (ex: Exception) {
-            "Rainbow.ai tile probe failed: ${ex.message ?: ex.javaClass.simpleName}"
-        }
-    }
-
-    private data class SnapshotFetchOutcome(
-        val snapshotSec: Long? = null,
-        val errorMessage: String? = null,
-    )
-
-    private fun fetchRainbowSnapshot(url: String): SnapshotFetchOutcome {
-        return try {
-            val req = Request.Builder()
-                .url(url)
-                .header("User-Agent", "OpenRadar-Android/1.1")
-                .header("Accept", "application/json")
-                .build()
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    val msg = when (resp.code) {
-                        401, 403 -> "Rainbow.ai rejected API key (HTTP ${resp.code})"
-                        429 -> "Rainbow.ai quota/rate limit reached (HTTP 429)"
-                        else -> "Rainbow.ai snapshot error (HTTP ${resp.code})"
-                    }
-                    return SnapshotFetchOutcome(errorMessage = msg)
-                }
-                val body = resp.body?.string().orEmpty()
-                val snap = parseRainbowSnapshot(body)
-                if (snap != null) {
-                    SnapshotFetchOutcome(snapshotSec = snap)
-                } else {
-                    SnapshotFetchOutcome(errorMessage = "Invalid Rainbow.ai snapshot response")
-                }
-            }
-        } catch (ex: Exception) {
-            SnapshotFetchOutcome(errorMessage = "Rainbow.ai unreachable: ${ex.message ?: ex.javaClass.simpleName}")
-        }
     }
 
     private fun resolveStandardSource(
@@ -336,7 +187,7 @@ class WeatherTileResolver(
         val label = when {
             source.urlTemplate.contains("rainviewer.com", ignoreCase = true) ||
                 source.metadataUrl?.contains("rainviewer.com", ignoreCase = true) == true -> "RainViewer (Global)"
-            source.urlTemplate.contains("mesonet.agron.iastate.edu", ignoreCase = true) -> "IEM NEXRAD (US)"
+            source.urlTemplate.contains("mesonet.agron.iastate.edu", ignoreCase = true) -> "IEM Mesonet NEXRAD"
             else -> "Custom Weather XYZ"
         }
         if (source.urlTemplate.isBlank()) {
@@ -353,10 +204,12 @@ class WeatherTileResolver(
 
         val metaUrl = source.metadataUrl?.takeIf { it.isNotBlank() }
         if (metaUrl == null || (!source.urlTemplate.contains("{ts}") && !source.urlTemplate.contains("{path}"))) {
-            val bucket5m = nowMs / 300_000L
+            val isMesonet = source.urlTemplate.contains("mesonet.agron.iastate.edu", ignoreCase = true)
+            val refreshSec = if (source.urlTemplate.contains("q2-hsr", ignoreCase = true)) 120L else 300L
+            val bucket = nowMs / (refreshSec * 1_000L)
             val sep = if (source.urlTemplate.contains("?")) "&" else "?"
-            val freshUrl = if (source.urlTemplate.contains("mesonet.agron.iastate.edu", ignoreCase = true)) {
-                "${source.urlTemplate}${sep}t=$bucket5m"
+            val freshUrl = if (isMesonet) {
+                "${source.urlTemplate}${sep}t=$bucket"
             } else {
                 source.urlTemplate
             }
@@ -364,7 +217,7 @@ class WeatherTileResolver(
                 tileUrl = freshUrl,
                 maxZoom = safeMaxZoom,
                 providerLabel = label,
-                snapshotEpochSec = bucket5m * 300L,
+                snapshotEpochSec = bucket * refreshSec,
                 lastCheckedMs = nowMs,
             )
         }
@@ -381,7 +234,7 @@ class WeatherTileResolver(
         val resolved = runCatching {
             val req = Request.Builder()
                 .url(metaUrl)
-                .header("User-Agent", "OpenRadar-Android/1.1")
+                .header("User-Agent", "OpenRadar-Android/1.3")
                 .build()
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
@@ -420,77 +273,41 @@ class WeatherTileResolver(
     }
 
     companion object {
-        const val TYPE_RAINBOW_AI = "rainbow_ai"
-        const val DEFAULT_RAINBOW_BASE_URL = "https://api.rainbow.ai"
+        const val IEM_TILE_BASE_URL = "https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0"
+        const val IEM_NEXRAD_MRMS_HSR_URL = "$IEM_TILE_BASE_URL/q2-hsr-900913/{z}/{x}/{y}.png"
+        const val IEM_NEXRAD_N0Q_URL = "$IEM_TILE_BASE_URL/nexrad-n0q-900913/{z}/{x}/{y}.png"
+        const val IEM_MAX_ZOOM = 12
+
         const val RAINVIEWER_URL_TEMPLATE = "{host}{path}/256/{z}/{x}/{y}/2/1_1.png"
         const val RAINVIEWER_METADATA_URL = "https://api.rainviewer.com/public/weather-maps.json"
-        const val IEM_NEXRAD_URL = "https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/nexrad-n0q-900913/{z}/{x}/{y}.png"
 
         private const val CACHE_TTL_MS = 5 * 60_000L
-        private const val RAINBOW_SNAPSHOT_CACHE_TTL_MS = 90_000L
-        private const val STALE_FALLBACK_TTL_MS = 20 * 60_000L
-
-        val RAINBOW_COLOR_PALETTES: List<Pair<Int, String>> = listOf(
-            0 to "Rainbow",
-            1 to "TWC",
-            2 to "Dark Sky",
-            3 to "Meteored",
-            4 to "NEXRAD",
-            5 to "RainViewer",
-            6 to "Selex",
-            7 to "Titan",
-            8 to "Univ. Blue",
-            9 to "RV TWC",
-        )
-
         private val json = Json { ignoreUnknownKeys = true; isLenient = true }
 
-        fun clampRainbowForecastOffsetSec(rawSec: Int): Int {
-            val clamped = rawSec.coerceIn(0, 14_400)
-            return (clamped / 600) * 600
+        /**
+         * Normalizes a user-supplied US WSR-88D radar site code (e.g. `"KILN"` or `"iln"` -> `"ILN"`).
+         * Returns `null` when blank or invalid so the resolver uses the seamless CONUS mosaic.
+         */
+        fun normalizeNexradSiteCode(raw: String?): String? {
+            val clean = raw?.trim()?.uppercase(Locale.US).orEmpty()
+            if (clean.isBlank()) return null
+            val stripped = if (clean.length == 4 && clean.startsWith("K")) clean.substring(1) else clean
+            return stripped.takeIf { it.length == 3 && it.all { ch -> ch in 'A'..'Z' || ch in '0'..'9' } }
         }
 
-        fun parseRainbowSnapshot(metadataJson: String): Long? {
-            val root = runCatching { json.parseToJsonElement(metadataJson).jsonObject }.getOrNull() ?: return null
-            val prim = root["snapshot"]?.jsonPrimitive ?: return null
-            val value = prim.longOrNull ?: prim.contentOrNull?.toLongOrNull() ?: return null
-            return value.takeIf { it > 0L }
-        }
-
-        fun buildRainbowTileUrl(
-            snapshotSec: Long,
-            layer: RainbowWeatherLayer,
-            apiKey: String,
-            colorScheme: Int = 2,
-            forecastOffsetSec: Int = 0,
-            baseUrl: String = DEFAULT_RAINBOW_BASE_URL,
-            customTemplate: String? = null,
+        fun buildMesonetTileUrl(
+            layer: MesonetNexradLayer,
+            siteCode: String? = null,
+            bucket: Long? = null,
         ): String {
-            val encodedToken = urlEncode(apiKey.trim())
-            val clampedForecast = clampRainbowForecastOffsetSec(forecastOffsetSec)
-            val clampedColor = colorScheme.coerceIn(0, 9)
-
-            if (!customTemplate.isNullOrBlank() && customTemplate.contains("{snapshot}")) {
-                val substituted = customTemplate
-                    .replace("{snapshot}", snapshotSec.toString())
-                    .replace("{forecast}", clampedForecast.toString())
-                    .replace("{forecast_time}", clampedForecast.toString())
-                    .replace("{color}", clampedColor.toString())
-                    .replace("{token}", encodedToken)
-                return appendTokenIfNeeded(substituted, apiKey.trim())
+            val normalizedSite = normalizeNexradSiteCode(siteCode)
+            val layerPath = if (normalizedSite != null) {
+                "ridge::$normalizedSite-N0B-0"
+            } else {
+                layer.layerId
             }
-
-            val root = baseUrl.trimEnd('/')
-            return when (layer) {
-                RainbowWeatherLayer.PRECIP ->
-                    "$root/tiles/v1/precip/$snapshotSec/$clampedForecast/{z}/{x}/{y}?color=$clampedColor&token=$encodedToken"
-                RainbowWeatherLayer.PRECIP_GLOBAL ->
-                    "$root/tiles/v1/precip-global/$snapshotSec/$clampedForecast/{z}/{x}/{y}?color=$clampedColor&token=$encodedToken"
-                RainbowWeatherLayer.RADARS ->
-                    "$root/tiles/v1/radars/$snapshotSec/{z}/{x}/{y}?color=$clampedColor&token=$encodedToken"
-                RainbowWeatherLayer.CLOUDS ->
-                    "$root/tiles/v1/clouds/$snapshotSec/{z}/{x}/{y}?token=$encodedToken"
-            }
+            val base = "$IEM_TILE_BASE_URL/$layerPath/{z}/{x}/{y}.png"
+            return if (bucket != null) "$base?t=$bucket" else base
         }
 
         fun parseRainViewerLatestTileUrl(metadataJson: String, urlTemplate: String): String? {
@@ -506,40 +323,11 @@ class WeatherTileResolver(
                 urlTemplate.contains("{path}") && !path.isNullOrBlank() ->
                     urlTemplate.replace("{host}", host).replace("{path}", path)
                 urlTemplate.contains("/v2/radar/{ts}") && !path.isNullOrBlank() ->
-                    // Auto-upgrade legacy RainViewer {ts} templates to the current hashed {path} format
                     urlTemplate.replace("{host}", host).replace("/v2/radar/{ts}", path)
                 urlTemplate.contains("{ts}") ->
                     urlTemplate.replace("{host}", host).replace("{ts}", ts)
                 else -> urlTemplate
             }
         }
-
-        private fun appendTokenIfNeeded(url: String, apiKey: String): String {
-            if (apiKey.isBlank() || url.contains("token=", ignoreCase = true)) return url
-            val sep = if (url.contains('?')) '&' else '?'
-            return "$url${sep}token=${urlEncode(apiKey)}"
-        }
-
-        private fun extractQueryToken(url: String?): String? {
-            if (url.isNullOrBlank()) return null
-            val match = Regex("""[?&]token=([^&]+)""", RegexOption.IGNORE_CASE).find(url) ?: return null
-            val candidate = match.groupValues[1].trim()
-            return candidate.takeIf { it.isNotBlank() && !it.startsWith("{") }
-        }
-
-        private fun inferRainbowLayer(urlTemplate: String?, metadataUrl: String?): String? {
-            val combined = listOfNotNull(urlTemplate, metadataUrl).joinToString(" ")
-            return when {
-                combined.contains("precip-global", ignoreCase = true) -> RainbowWeatherLayer.PRECIP_GLOBAL.apiName
-                combined.contains("/radars/", ignoreCase = true) || combined.contains("layer=radars", ignoreCase = true) ->
-                    RainbowWeatherLayer.RADARS.apiName
-                combined.contains("/clouds/", ignoreCase = true) || combined.contains("layer=clouds", ignoreCase = true) ->
-                    RainbowWeatherLayer.CLOUDS.apiName
-                else -> RainbowWeatherLayer.PRECIP.apiName
-            }
-        }
-
-        private fun urlEncode(value: String): String =
-            URLEncoder.encode(value, "UTF-8").replace("+", "%20")
     }
 }

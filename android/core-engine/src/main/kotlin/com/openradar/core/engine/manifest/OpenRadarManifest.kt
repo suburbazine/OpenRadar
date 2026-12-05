@@ -51,9 +51,9 @@ data class OpenRadarManifest(
             ),
             weather = WeatherSource(
                 type = "xyz_raster",
-                urlTemplate = "{host}{path}/256/{z}/{x}/{y}/2/1_1.png",
-                metadataUrl = "https://api.rainviewer.com/public/weather-maps.json",
-                maxZoom = 7,
+                urlTemplate = "https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/q2-hsr-900913/{z}/{x}/{y}.png",
+                metadataUrl = null,
+                maxZoom = 12,
             ),
             terrainHillshade = TerrainSource(
                 type = "raster_dem_terrarium",
@@ -96,14 +96,11 @@ data class CrowdsourcedSource(
 
 @Serializable
 data class WeatherSource(
-    val type: String = "xyz_raster", // "xyz_raster" or "rainbow_ai"
+    val type: String = "xyz_raster", // "xyz_raster"
     val urlTemplate: String = "",
     val metadataUrl: String? = null,
-    val maxZoom: Int = 7,
-    val apiKey: String? = null,
-    val layer: String? = null, // Rainbow.ai: "precip", "precip-global", "radars", "clouds"
-    val colorScheme: Int? = null, // Rainbow.ai: 0..9
-    val forecastOffsetSec: Int? = null, // Rainbow.ai: 0..14400 in 600s steps
+    val maxZoom: Int = 12,
+    val layer: String? = null,
     val opacity: Float? = null,
 )
 
