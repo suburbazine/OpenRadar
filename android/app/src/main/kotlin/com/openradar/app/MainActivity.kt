@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.speech.RecognizerIntent
 import android.util.Rational
+import android.view.KeyEvent
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -46,7 +47,7 @@ class MainActivity : ComponentActivity() {
             controller.refreshVoiceListener()
             if (pendingVoiceTriggerAfterGrant) {
                 pendingVoiceTriggerAfterGrant = false
-                if (!controller.startManualVoiceCommand()) {
+                if (!controller.startManualVoiceCommand(playReadyChime = true)) {
                     launchSystemSpeechDialog()
                 }
             }
@@ -133,6 +134,23 @@ class MainActivity : ComponentActivity() {
         handleIncomingIntent(intent)
     }
 
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val controller = (application as OpenRadarApp).engineController
+        if (controller.settings.value.voice.carAssistButtonEnabled &&
+            event.action == KeyEvent.ACTION_DOWN &&
+            event.repeatCount == 0 &&
+            (
+                event.keyCode == KeyEvent.KEYCODE_VOICE_ASSIST ||
+                    event.keyCode == KeyEvent.KEYCODE_ASSIST ||
+                    event.keyCode == KeyEvent.KEYCODE_SEARCH
+                )
+        ) {
+            triggerVoiceInput(fromCarAssistButton = true)
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
         val controller = (application as OpenRadarApp).engineController
@@ -140,6 +158,17 @@ class MainActivity : ComponentActivity() {
         val dataUri = intent.dataString
 
         if (!dataUri.isNullOrBlank() && controller.executeDeepLinkUri(dataUri)) {
+            return
+        }
+
+        if (action == Intent.ACTION_ASSIST ||
+            action == Intent.ACTION_VOICE_COMMAND ||
+            action == ACTION_VOICE_SEARCH_HANDS_FREE ||
+            action == Intent.ACTION_SEARCH_LONG_PRESS
+        ) {
+            if (controller.settings.value.voice.carAssistButtonEnabled) {
+                triggerVoiceInput(fromCarAssistButton = true)
+            }
             return
         }
 
@@ -156,11 +185,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun triggerVoiceInput() {
+    private fun triggerVoiceInput(fromCarAssistButton: Boolean = false) {
         val controller = (application as OpenRadarApp).engineController
         val hasAudio = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         if (hasAudio) {
-            if (!controller.startManualVoiceCommand()) {
+            if (!controller.startManualVoiceCommand(playReadyChime = fromCarAssistButton)) {
                 launchSystemSpeechDialog()
             }
         } else {
@@ -231,5 +260,9 @@ class MainActivity : ComponentActivity() {
         if (hasLoc) {
             RadarEngineService.start(this)
         }
+    }
+
+    companion object {
+        private const val ACTION_VOICE_SEARCH_HANDS_FREE = "android.speech.action.VOICE_SEARCH_HANDS_FREE"
     }
 }

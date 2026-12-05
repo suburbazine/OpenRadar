@@ -1,8 +1,12 @@
 package com.openradar.app.ui.settings
 
+import android.app.role.RoleManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
@@ -59,13 +63,18 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -1449,13 +1458,39 @@ private fun AudioAndHapticsPane(
     voiceState: VoiceListenerState,
     onRequestAudioPermission: () -> Unit,
 ) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val au = settings.audio
     val vc = settings.voice
     var customWakeInput by remember(vc.wakePhrase) { mutableStateOf(vc.wakePhrase) }
+    var resumeTick by remember { mutableIntStateOf(0) }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) resumeTick++
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    val holdsAssistantRole = remember(resumeTick, voiceState.mode, vc.carAssistButtonEnabled) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching {
+                val rm = context.getSystemService(RoleManager::class.java)
+                rm?.isRoleHeld(RoleManager.ROLE_ASSISTANT) == true
+            }.getOrDefault(false)
+        } else {
+            false
+        }
+    }
+
+    val voiceModeSummary = when {
+        vc.handsFreeWakeWordEnabled -> "Continuous Wake (\"${vc.wakePhrase}\")"
+        vc.carAssistButtonEnabled -> "Car Assistant Button (1-Shot)"
+        else -> "Tap HUD Mic (1-Shot)"
+    }
 
     ObsidianHeroStrip(
         title = "Priority Audio, Voice & Haptics",
-        subtitle = "${au.streamMode.name} stream · ${au.toneProfile.name.replace('_', ' ')} · Wake: ${if (vc.handsFreeWakeWordEnabled) "\"${vc.wakePhrase}\"" else "Tap Mic / Assistant"}",
+        subtitle = "${au.streamMode.name} stream · ${au.toneProfile.name.replace('_', ' ')} · Voice: $voiceModeSummary",
         accent = Obsidian.Violet,
     )
 
@@ -1465,32 +1500,122 @@ private fun AudioAndHapticsPane(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text("Hands-Free Voice & Custom Wake Word", color = Obsidian.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
+            Text("Car Steering-Wheel Voice / Assistant Button", color = Obsidian.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
             ObsidianStatusPill(
-                label = when (voiceState.mode) {
-                    VoiceListenMode.AWAITING_COMMAND -> "LISTENING"
-                    VoiceListenMode.WAKE_STANDBY -> "ARMED"
-                    VoiceListenMode.UNAVAILABLE -> "NO ASR"
-                    VoiceListenMode.OFF -> "TAP MIC"
+                label = when {
+                    voiceState.mode == VoiceListenMode.AWAITING_COMMAND -> "LISTENING"
+                    voiceState.mode == VoiceListenMode.UNAVAILABLE -> "NO ASR"
+                    voiceState.mode == VoiceListenMode.WAKE_STANDBY -> "WAKE ON"
+                    holdsAssistantRole && vc.carAssistButtonEnabled -> "DEFAULT BTN"
+                    vc.carAssistButtonEnabled -> "CAR BTN"
+                    else -> "TAP MIC"
                 },
-                color = when (voiceState.mode) {
-                    VoiceListenMode.AWAITING_COMMAND -> Obsidian.Cyan
-                    VoiceListenMode.WAKE_STANDBY -> Obsidian.Emerald
-                    VoiceListenMode.UNAVAILABLE -> Obsidian.Crimson
-                    VoiceListenMode.OFF -> Obsidian.TextSecondary
+                color = when {
+                    voiceState.mode == VoiceListenMode.AWAITING_COMMAND -> Obsidian.Cyan
+                    voiceState.mode == VoiceListenMode.UNAVAILABLE -> Obsidian.Crimson
+                    voiceState.mode == VoiceListenMode.WAKE_STANDBY -> Obsidian.Amber
+                    vc.carAssistButtonEnabled -> Obsidian.Emerald
+                    else -> Obsidian.TextSecondary
                 },
             )
         }
         Text(
-            "Use a dedicated wake word so OpenRadar responds without waking your other Android devices via \"Hey Google\" (Google Assistant shortcuts & geo: navigation intents also work).",
+            "Recommended for vehicles: press your car's steering-wheel Voice / Assistant button (or tap the HUD Mic pill) to open the mic for one command only. The microphone is immediately released after each command so car stereo & Bluetooth audio stay untouched.",
             color = Obsidian.TextSecondary,
             fontSize = 11.sp,
         )
         ObsidianToggleRow(
-            title = "Hands-Free Wake Word Listening",
-            subtitle = "Say \"${vc.wakePhrase}, report hidden police\" in one breath or pause after wake word",
+            title = "Bind Car Voice / Assistant Button",
+            subtitle = "Handles Android Assist, Voice Command intents & steering-wheel voice keys (zero continuous mic hold)",
+            checked = vc.carAssistButtonEnabled,
+            accent = Obsidian.Emerald,
+        ) { on ->
+            controller.updateSettings { it.copy(voice = it.voice.copy(carAssistButtonEnabled = on)) }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Button(
+                onClick = {
+                    val candidates = listOf(
+                        Intent(Settings.ACTION_VOICE_INPUT_SETTINGS),
+                        Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS),
+                        Intent(Settings.ACTION_SETTINGS),
+                    )
+                    val launched = candidates.any { intent ->
+                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        runCatching { context.startActivity(intent); true }.getOrDefault(false)
+                    }
+                    if (!launched) {
+                        Toast.makeText(context, "Open Android Settings -> Default Apps -> Digital Assistant", Toast.LENGTH_LONG).show()
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (holdsAssistantRole) Obsidian.Emerald else Obsidian.Cyan,
+                    contentColor = Color.Black,
+                ),
+                modifier = Modifier.weight(1f),
+            ) {
+                Text(
+                    text = if (holdsAssistantRole) "Car Assistant: OpenRadar (Change)" else "Set OpenRadar as Car Assistant App",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            OutlinedButton(
+                onClick = {
+                    if (!controller.startManualVoiceCommand(playReadyChime = true)) {
+                        onRequestAudioPermission()
+                    }
+                },
+                border = BorderStroke(1.dp, Obsidian.Cyan.copy(alpha = 0.65f)),
+            ) {
+                Text("Test Mic", color = Obsidian.Cyan, fontWeight = FontWeight.Bold, fontSize = 11.5.sp)
+            }
+        }
+        ObsidianToggleRow(
+            title = "Prefer On-Device Offline Speech Recognition",
+            subtitle = "Lower latency & works in zero-signal mountain/canyon areas when supported",
+            checked = vc.preferOfflineRecognition,
+            accent = Obsidian.Emerald,
+        ) { on ->
+            controller.updateSettings { it.copy(voice = it.voice.copy(preferOfflineRecognition = on)) }
+        }
+        voiceState.statusNote?.let { note ->
+            Text(note, color = Obsidian.Amber, fontSize = 10.5.sp)
+        }
+        voiceState.lastHeardText?.let { heard ->
+            Text("Last heard: \"$heard\"", color = Obsidian.TextSecondary, fontSize = 10.5.sp, fontFamily = FontFamily.Monospace)
+        }
+        Text(
+            "Commands: \"report police / hidden police / opposite side / accident / pothole / debris\", \"still there / confirm\", \"not there / gone\", \"navigate to <place>\", \"cancel navigation\", \"rally on/off\", \"mute\", \"lockout\", \"weather on/off\".",
+            color = Obsidian.TextSecondary,
+            fontSize = 10.5.sp,
+        )
+    }
+
+    ObsidianCollapsibleCard(
+        title = "Optional: Continuous Wake Word",
+        subtitle = "Keeps microphone continuously active (not recommended in cars)",
+        accent = Obsidian.Amber,
+        initiallyExpanded = vc.handsFreeWakeWordEnabled,
+        badge = {
+            ObsidianStatusPill(
+                label = if (vc.handsFreeWakeWordEnabled) "MIC ALWAYS ON" else "OFF",
+                color = if (vc.handsFreeWakeWordEnabled) Obsidian.Amber else Obsidian.TextSecondary,
+            )
+        },
+    ) {
+        Text(
+            "Note: Continuous wake-word listening keeps the microphone bound nonstop, which can hold Bluetooth HFP or lower car stereo audio quality. Keep this OFF to use your car's steering-wheel Assistant button instead.",
+            color = Obsidian.Amber,
+            fontSize = 10.5.sp,
+        )
+        ObsidianToggleRow(
+            title = "Continuous Wake Word Listening",
+            subtitle = "Say \"${vc.wakePhrase}, report hidden police\" without pressing any button",
             checked = vc.handsFreeWakeWordEnabled,
-            accent = Obsidian.Cyan,
+            accent = Obsidian.Amber,
         ) { on ->
             controller.updateSettings { it.copy(voice = it.voice.copy(handsFreeWakeWordEnabled = on)) }
             if (on) onRequestAudioPermission()
@@ -1526,25 +1651,6 @@ private fun AudioAndHapticsPane(
                 colors = ButtonDefaults.buttonColors(containerColor = Obsidian.Cyan, contentColor = Color.Black),
             ) { Text("Set", fontWeight = FontWeight.Bold) }
         }
-        ObsidianToggleRow(
-            title = "Prefer On-Device Offline Speech Recognition",
-            subtitle = "Lower latency & works in zero-signal mountain/canyon areas when supported",
-            checked = vc.preferOfflineRecognition,
-            accent = Obsidian.Emerald,
-        ) { on ->
-            controller.updateSettings { it.copy(voice = it.voice.copy(preferOfflineRecognition = on)) }
-        }
-        voiceState.statusNote?.let { note ->
-            Text(note, color = Obsidian.Amber, fontSize = 10.5.sp)
-        }
-        voiceState.lastHeardText?.let { heard ->
-            Text("Last heard: \"$heard\"", color = Obsidian.TextSecondary, fontSize = 10.5.sp, fontFamily = FontFamily.Monospace)
-        }
-        Text(
-            "Commands: \"report police / hidden police / opposite side / accident / pothole / debris\", \"still there / confirm\", \"not there / gone\", \"navigate to <place>\", \"cancel navigation\", \"rally on/off\", \"mute\", \"lockout\", \"weather on/off\".",
-            color = Obsidian.TextSecondary,
-            fontSize = 10.5.sp,
-        )
     }
 
     ObsidianSectionCard(accentBarColor = Obsidian.Violet) {

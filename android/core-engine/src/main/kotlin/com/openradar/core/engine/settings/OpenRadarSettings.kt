@@ -280,6 +280,7 @@ data class RallyCopilotSettings(
 
 @Serializable
 data class VoiceSettings(
+    val carAssistButtonEnabled: Boolean = true,
     val handsFreeWakeWordEnabled: Boolean = false,
     val wakePhrase: String = "Hey Radar",
     val preferOfflineRecognition: Boolean = true,

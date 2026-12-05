@@ -116,11 +116,12 @@ class HandsFreeVoiceListener(
     }
 
     /**
-     * Immediately opens a 7.5-second active listening window (no wake phrase required)
-     * for 1-tap HUD Mic activation. Returns false if on-device `SpeechRecognizer` cannot start
-     * (caller can then fall back to `RecognizerIntent.ACTION_RECOGNIZE_SPEECH`).
+     * Immediately opens a single-command listening window (no wake phrase required)
+     * for the car's steering-wheel Assistant/Voice button or the 1-tap HUD Mic pill.
+     * Immediately destroys and releases the microphone as soon as the command finishes
+     * when continuous wake-word mode is off.
      */
-    fun startManualListening(): Boolean {
+    fun startManualListening(startDelayMs: Long = 120L): Boolean {
         if (!hasAudioPermission() || !SpeechRecognizer.isRecognitionAvailable(appContext)) {
             return false
         }
@@ -132,9 +133,25 @@ class HandsFreeVoiceListener(
                 mode = VoiceListenMode.AWAITING_COMMAND,
                 statusNote = "Listening...",
             )
-            cancelCurrentAndRestart(60L)
+            cancelCurrentAndRestart(startDelayMs)
         }
         return true
+    }
+
+    fun cancelManualListening() {
+        mainHandler.post {
+            manualOneShot = false
+            activeCommandWindowUntilMs = 0L
+            if (continuousWakeEnabled) {
+                cancelCurrentAndRestart(300L)
+            } else {
+                stopInternal()
+                _state.value = _state.value.copy(
+                    mode = VoiceListenMode.OFF,
+                    statusNote = "Cancelled",
+                )
+            }
+        }
     }
 
     /** Temporarily suppresses recognition while OpenRadar's TTS is speaking so it never hears itself. */
@@ -235,6 +252,8 @@ class HandsFreeVoiceListener(
                 scheduleRestart(2_500L)
             } else {
                 manualOneShot = false
+                activeCommandWindowUntilMs = 0L
+                stopInternal()
                 _state.value = _state.value.copy(mode = VoiceListenMode.OFF)
             }
         }
@@ -274,6 +293,9 @@ class HandsFreeVoiceListener(
             val wasManual = manualOneShot
             val awaitingCmd = wasManual || now < activeCommandWindowUntilMs
             manualOneShot = false
+            if (wasManual) {
+                activeCommandWindowUntilMs = 0L
+            }
 
             if (matches.isNotEmpty()) {
                 val top = matches.first().trim()
@@ -304,8 +326,11 @@ class HandsFreeVoiceListener(
             isListening = false
             val wasManual = manualOneShot
             manualOneShot = false
-            if (wasManual && error == SpeechRecognizer.ERROR_NO_MATCH) {
-                _state.value = _state.value.copy(statusNote = "No speech heard")
+            if (wasManual) {
+                activeCommandWindowUntilMs = 0L
+                if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+                    _state.value = _state.value.copy(statusNote = "No speech heard")
+                }
             }
             val delayMs = when (error) {
                 SpeechRecognizer.ERROR_NO_MATCH,
@@ -314,6 +339,7 @@ class HandsFreeVoiceListener(
                 SpeechRecognizer.ERROR_AUDIO -> 2_500L
                 SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
                     continuousWakeEnabled = false
+                    stopInternal()
                     _state.value = _state.value.copy(
                         mode = VoiceListenMode.OFF,
                         statusNote = "Microphone permission required",
@@ -335,6 +361,8 @@ class HandsFreeVoiceListener(
             )
             scheduleRestart(if (stillAwaiting) 200L else errorBackoffMs)
         } else {
+            // Release SpeechRecognizer & microphone immediately so car stereo/HFP audio is never held
+            stopInternal()
             _state.value = _state.value.copy(mode = VoiceListenMode.OFF)
         }
     }

@@ -9,6 +9,7 @@ import com.openradar.app.offline.OfflineDownloadProgress
 import com.openradar.app.offline.OfflineMapRegionManager
 import com.openradar.app.update.ApkUpdateManager
 import com.openradar.app.voice.HandsFreeVoiceListener
+import com.openradar.app.voice.VoiceListenMode
 import com.openradar.app.voice.VoiceListenerState
 import com.openradar.core.audio.PriorityAudioRouter
 import com.openradar.core.data.ManifestLoadState
@@ -791,7 +792,21 @@ class RadarEngineController(private val appContext: Context) {
     // Voice Commands & "Hey Google" Assistant / Deep-Link Execution
     // =========================================================================
 
-    fun startManualVoiceCommand(): Boolean = voiceListener.startManualListening()
+    private var lastManualVoiceStartMs: Long = 0L
+
+    fun startManualVoiceCommand(playReadyChime: Boolean = false): Boolean {
+        val now = System.currentTimeMillis()
+        if (voiceListener.state.value.mode == VoiceListenMode.AWAITING_COMMAND) {
+            if (now - lastManualVoiceStartMs < 700L) return true
+            voiceListener.cancelManualListening()
+            return true
+        }
+        lastManualVoiceStartMs = now
+        if (playReadyChime && !settings.value.audio.masterMuted) {
+            audioRouter.playTestAlert(critical = false)
+        }
+        return voiceListener.startManualListening(startDelayMs = if (playReadyChime) 240L else 100L)
+    }
 
     fun refreshVoiceListener() {
         val vc = settings.value.voice
