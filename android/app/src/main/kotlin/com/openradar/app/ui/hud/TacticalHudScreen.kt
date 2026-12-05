@@ -40,6 +40,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Campaign
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Download
@@ -61,6 +62,8 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Straight
 import androidx.compose.material.icons.filled.Terrain
+import androidx.compose.material.icons.filled.ThumbDown
+import androidx.compose.material.icons.filled.ThumbUp
 import androidx.compose.material.icons.filled.TurnLeft
 import androidx.compose.material.icons.filled.TurnRight
 import androidx.compose.material.icons.filled.TurnSharpLeft
@@ -105,6 +108,8 @@ import com.openradar.app.overlay.FloatingHudService
 import com.openradar.app.ui.map.LockstepMapSurface
 import com.openradar.app.ui.obsidian.Obsidian
 import com.openradar.app.ui.settings.ObsidianSettingsStudio
+import com.openradar.core.data.sabre.SabrePluginState
+import com.openradar.core.data.sabre.SabreReportType
 import com.openradar.core.data.update.UpdateState
 import com.openradar.core.engine.model.EngineState
 import com.openradar.core.engine.model.GeoPoint
@@ -171,12 +176,16 @@ fun TacticalHudScreen(
     val searchResults by controller.searchResults.collectAsState()
     val searchBusy by controller.searchBusy.collectAsState()
     val searchError by controller.searchError.collectAsState()
+    val sabreState by controller.sabreState.collectAsState()
+    val sabreFeedback by controller.sabreFeedback.collectAsState()
 
     var manualZoomDelta by remember { mutableFloatStateOf(0f) }
     var recenterNonce by remember { mutableIntStateOf(0) }
     var freePanMode by remember { mutableStateOf(false) }
     var showSettingsStudio by remember { mutableStateOf(false) }
     var showNavSearchDialog by remember { mutableStateOf(false) }
+    var showSabreReportDialog by remember { mutableStateOf(false) }
+    var activeSabreToast by remember { mutableStateOf<String?>(null) }
     var droppedPin by remember { mutableStateOf<GeoPoint?>(null) }
     var showBackDialog by remember { mutableStateOf(false) }
     var showFlashFrame by remember { mutableStateOf(false) }
@@ -187,6 +196,16 @@ fun TacticalHudScreen(
             showFlashFrame = true
             delay(900L)
             showFlashFrame = false
+        }
+    }
+
+    // Auto-fading feedback pill for manual & automatic WzSabre reports / votes
+    LaunchedEffect(sabreFeedback) {
+        val fb = sabreFeedback ?: return@LaunchedEffect
+        activeSabreToast = fb.second
+        delay(4_200L)
+        if (activeSabreToast == fb.second) {
+            activeSabreToast = null
         }
     }
 
@@ -401,11 +420,17 @@ fun TacticalHudScreen(
                 TacticalAlertBadge(
                     threat = threat,
                     onAcknowledge = { controller.acknowledgeThreat(threat.id) },
+                    onConfirm = threat.sabreAlertId?.takeIf { threat.canVote }?.let { alertId ->
+                        { controller.confirmSabreAlert(threat.id, alertId) }
+                    },
+                    onDiscard = threat.sabreAlertId?.takeIf { threat.canVote }?.let { alertId ->
+                        { controller.discardSabreAlert(threat.id, alertId) }
+                    },
                 )
             }
         }
 
-        // 4. Predictive Risk Score Gauge + Optional 1-Tap Update Ready Pill (bottom of unobstructed map)
+        // 4. Predictive Risk Score Gauge + WzSabre Quick Report + Optional Toast/Update Pill
         if (layoutSpec.mode != HudLayoutMode.COMPACT_OVERLAY) {
             val bottomPad = if (layoutSpec.mode == HudLayoutMode.BOTTOM_CARD) (layoutSpec.bottomCardHeightDp + 14f).dp else 10.dp
             Row(
@@ -421,8 +446,62 @@ fun TacticalHudScreen(
                         label = engineState.riskLabel,
                     )
                 }
+                if (settings.sabre.enabled) {
+                    val reportBorder = if (sabreState.isConnected) Color(0xFFF97316) else PanelBorder
+                    Surface(
+                        onClick = { showSabreReportDialog = true },
+                        shape = RoundedCornerShape(10.dp),
+                        color = Color(0xEE18120B),
+                        border = BorderStroke(1.1.dp, reportBorder.copy(alpha = 0.85f)),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Icon(
+                                Icons.Default.Campaign,
+                                contentDescription = "Report via WzSabre",
+                                tint = if (sabreState.isInstalled) Color(0xFFF97316) else TextMuted,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Text(
+                                text = "REPORT",
+                                color = if (sabreState.isInstalled) TextPrimary else TextMuted,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Black,
+                                letterSpacing = 0.6.sp,
+                            )
+                            if (sabreState.isConnected) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(AccentGreen),
+                                )
+                            }
+                        }
+                    }
+                }
+                activeSabreToast?.let { msg ->
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = Color(0xEE0B1D16),
+                        border = BorderStroke(1.dp, AccentGreen.copy(alpha = 0.85f)),
+                    ) {
+                        Text(
+                            text = msg,
+                            color = AccentGreen,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                        )
+                    }
+                }
                 val readyUpd = updateState as? UpdateState.ReadyToInstall
-                if (readyUpd != null) {
+                if (readyUpd != null && activeSabreToast == null) {
                     Surface(
                         onClick = controller::installReadyUpdate,
                         shape = RoundedCornerShape(10.dp),
@@ -466,6 +545,20 @@ fun TacticalHudScreen(
                     onEnterPip()
                 },
                 onClose = { showSettingsStudio = false },
+            )
+        }
+
+        // 7b. Quick Report to WzSabre (Two-Way SABRE v1.2 Reporting Dialog)
+        if (showSabreReportDialog) {
+            SabreQuickReportDialog(
+                sabreState = sabreState,
+                dryRun = settings.sabre.dryRunTestMode,
+                onSubmit = { type, isOpposite ->
+                    controller.submitSabreReport(type, isOpposite)
+                    showSabreReportDialog = false
+                },
+                onRediscover = controller::rediscoverSabrePlugins,
+                onDismiss = { showSabreReportDialog = false },
             )
         }
 
@@ -610,6 +703,8 @@ fun TacticalHudScreen(
 private fun TacticalAlertBadge(
     threat: MapThreat,
     onAcknowledge: () -> Unit,
+    onConfirm: (() -> Unit)? = null,
+    onDiscard: (() -> Unit)? = null,
 ) {
     val accent = when (threat.severity) {
         ThreatSeverity.CRITICAL -> AccentRed
@@ -650,11 +745,171 @@ private fun TacticalAlertBadge(
                 )
                 if (threat.subtitle.isNotBlank()) {
                     Text(
-                        text = threat.subtitle + " · Tap to mute",
+                        text = threat.subtitle + if (onConfirm == null) " · Tap to mute" else "",
                         color = TextMuted,
                         fontSize = 9.5.sp,
                         maxLines = 1,
                     )
+                }
+            }
+            if (onConfirm != null && onDiscard != null) {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Surface(
+                        onClick = onConfirm,
+                        shape = RoundedCornerShape(7.dp),
+                        color = AccentGreen.copy(alpha = 0.18f),
+                        border = BorderStroke(1.dp, AccentGreen.copy(alpha = 0.75f)),
+                    ) {
+                        Box(modifier = Modifier.size(26.dp), contentAlignment = Alignment.Center) {
+                            Icon(Icons.Default.ThumbUp, "Still there", tint = AccentGreen, modifier = Modifier.size(14.dp))
+                        }
+                    }
+                    Surface(
+                        onClick = onDiscard,
+                        shape = RoundedCornerShape(7.dp),
+                        color = AccentRed.copy(alpha = 0.18f),
+                        border = BorderStroke(1.dp, AccentRed.copy(alpha = 0.75f)),
+                    ) {
+                        Box(modifier = Modifier.size(26.dp), contentAlignment = Alignment.Center) {
+                            Icon(Icons.Default.ThumbDown, "Not there", tint = AccentRed, modifier = Modifier.size(14.dp))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SabreQuickReportDialog(
+    sabreState: SabrePluginState,
+    dryRun: Boolean,
+    onSubmit: (SabreReportType, Boolean) -> Unit,
+    onRediscover: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var oppositeSide by remember { mutableStateOf(false) }
+    val plugin = sabreState.activePlugin
+    val statusText = when {
+        plugin != null && plugin.handshakeComplete ->
+            "${plugin.displayName}${plugin.version.takeIf { it.isNotBlank() }?.let { " v$it" }.orEmpty()} · Connected"
+        plugin != null ->
+            "${plugin.displayName} · Ready (awaiting handshake)"
+        else ->
+            "WzSabre not installed — get APK at wzsabre.rocks"
+    }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = Obsidian.Card,
+            border = BorderStroke(1.2.dp, Color(0xFFF97316).copy(alpha = 0.75f)),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier
+                    .padding(14.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (dryRun) "Report via WzSabre [TEST MODE]" else "Report via WzSabre",
+                            color = Obsidian.TextPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                        )
+                        Text(
+                            text = statusText,
+                            color = if (sabreState.isConnected) AccentGreen else AccentAmber,
+                            fontSize = 10.5.sp,
+                        )
+                    }
+                    IconButton(onClick = onDismiss, modifier = Modifier.size(30.dp)) {
+                        Icon(Icons.Default.Close, "Close", tint = Obsidian.TextSecondary, modifier = Modifier.size(18.dp))
+                    }
+                }
+
+                // Side of road selector
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    Surface(
+                        onClick = { oppositeSide = false },
+                        shape = RoundedCornerShape(9.dp),
+                        color = if (!oppositeSide) AccentCyan.copy(alpha = 0.22f) else Obsidian.Tile,
+                        border = BorderStroke(1.dp, if (!oppositeSide) AccentCyan else Obsidian.Border),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(
+                            "My Side",
+                            color = if (!oppositeSide) AccentCyan else Obsidian.TextSecondary,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(vertical = 7.dp),
+                        )
+                    }
+                    Surface(
+                        onClick = { oppositeSide = true },
+                        shape = RoundedCornerShape(9.dp),
+                        color = if (oppositeSide) AccentAmber.copy(alpha = 0.22f) else Obsidian.Tile,
+                        border = BorderStroke(1.dp, if (oppositeSide) AccentAmber else Obsidian.Border),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(
+                            "Opposite Side",
+                            color = if (oppositeSide) AccentAmber else Obsidian.TextSecondary,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(vertical = 7.dp),
+                        )
+                    }
+                }
+
+                // 2-column driving-friendly report grid
+                val rows = SabreReportType.entries.chunked(2)
+                rows.forEach { pair ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        pair.forEach { rType ->
+                            val tileAccent = when (rType) {
+                                SabreReportType.POLICE_VISIBLE -> Color(0xFFF97316)
+                                SabreReportType.POLICE_HIDING -> AccentRed
+                                SabreReportType.ACCIDENT_MAJOR -> AccentRed
+                                SabreReportType.WEATHER_HAZARD -> AccentCyan
+                                else -> AccentAmber
+                            }
+                            Surface(
+                                onClick = { onSubmit(rType, oppositeSide) },
+                                enabled = sabreState.isInstalled,
+                                shape = RoundedCornerShape(10.dp),
+                                color = tileAccent.copy(alpha = if (sabreState.isInstalled) 0.16f else 0.06f),
+                                border = BorderStroke(1.dp, tileAccent.copy(alpha = if (sabreState.isInstalled) 0.8f else 0.3f)),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(
+                                    text = rType.label,
+                                    color = if (sabreState.isInstalled) Obsidian.TextPrimary else Obsidian.TextSecondary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    textAlign = TextAlign.Center,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 12.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (!sabreState.isConnected) {
+                    OutlinedButton(onClick = onRediscover, modifier = Modifier.fillMaxWidth()) {
+                        Text("Scan & Handshake WzSabre", color = AccentCyan, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                    }
                 }
             }
         }

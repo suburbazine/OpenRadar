@@ -279,6 +279,25 @@ data class RallyCopilotSettings(
 )
 
 @Serializable
+data class SabreSettings(
+    val enabled: Boolean = true,
+    val selectedPackageName: String = "",
+    val fetchRadiusMiles: Double = 10.0,
+    val pollIntervalSeconds: Int = 45,
+    val alternativeStartupEnabled: Boolean = false,
+    val autoReportEnabled: Boolean = true,
+    val autoReportLaser: Boolean = true,
+    val autoReportKa: Boolean = true,
+    val autoReportKaMinStrength: Int = 6, // 4..8 scale (default 6/8 strong Ka)
+    val autoReportKaSustainMs: Long = 1_200L, // Anti-glitch sustain window for Ka (Laser & 8/8 peak fire immediately)
+    val autoReportPoliceHidden: Boolean = false, // false = POLICE_VISIBLE, true = POLICE_HIDING
+    val autoConfirmNearbyPolice: Boolean = true, // Confirm existing wzSabre police within 400m instead of duplicating
+    val autoReportCooldownSeconds: Int = 180,
+    val announceAutoReportsTts: Boolean = true,
+    val dryRunTestMode: Boolean = false, // SABRE v1.2 test=true dry-run mode
+)
+
+@Serializable
 data class AutomationSettings(
     val directRaceBoxBleEnabled: Boolean = true,
     val autoStartOnBluetooth: Boolean = false,
@@ -336,6 +355,7 @@ data class OpenRadarSettings(
     val weather: WeatherSettings = WeatherSettings(),
     val navigation: NavigationSettings = NavigationSettings(),
     val rally: RallyCopilotSettings = RallyCopilotSettings(),
+    val sabre: SabreSettings = SabreSettings(),
     val automation: AutomationSettings = AutomationSettings(),
     val profiles: List<SettingsProfile> = defaultProfiles(),
 ) {

@@ -31,6 +31,16 @@
         android:name="android.hardware.bluetooth_le"
         android:required="false" />
 
+    <!-- Android 11+ package visibility for SABRE v1.2 crowdsourced plugins (WzSabre, etc.) -->
+    <queries>
+        <package android:name="app.sabre.wzsabre" />
+        <package android:name="app.sabre.sabreplus" />
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
     <application
         android:name=".OpenRadarApp"
         android:allowBackup="true"

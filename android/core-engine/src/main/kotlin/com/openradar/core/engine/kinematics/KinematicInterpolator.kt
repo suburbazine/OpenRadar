@@ -146,6 +146,7 @@ class KinematicInterpolator(
             source = sample.source,
             health = latestHealth,
             updateRateHz = rateHz,
+            altitudeM = sample.altitudeM,
         )
     }
 

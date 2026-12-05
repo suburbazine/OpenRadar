@@ -40,6 +40,12 @@ data class CrowdsourcedAlertRecord(
     val reliability: Int = 5,
     val timestampMs: Long = 0L,
     val oppositeSide: Boolean = false,
+    val sabreAlertId: String? = null,
+    val alertSource: String? = null,
+    val canVote: Boolean = false,
+    val confirmations: Int = 0,
+    val headingDeg: Double? = null,
+    val speedLimitMps: Double? = null,
 )
 
 data class DetectorBogeyInput(
@@ -175,10 +181,14 @@ object ThreatFusionEngine {
 
         // 2. Crowdsourced Police & Road Hazards
         for (cs in crowdsourced) {
+            val isOpposite = cs.oppositeSide || (
+                cs.headingDeg != null &&
+                    abs(normalizeSignedDeltaDeg(driverBearingDeg, cs.headingDeg)) > 135.0
+                )
             if (filters != null) {
                 if (cs.timestampMs > 0L && (nowMs - cs.timestampMs) > maxAgeMs) continue
                 val allowed = when (cs.kind) {
-                    ThreatKind.POLICE -> filters.alertPolice && (!cs.oppositeSide || filters.alertPoliceOpposite)
+                    ThreatKind.POLICE -> filters.alertPolice && (!isOpposite || filters.alertPoliceOpposite)
                     ThreatKind.ACCIDENT -> filters.alertAccidents
                     ThreatKind.ANIMAL -> filters.alertAnimals
                     ThreatKind.POTHOLE -> filters.alertPotholes
@@ -212,6 +222,12 @@ object ThreatFusionEngine {
                 cs.kind == ThreatKind.ACCIDENT -> 3
                 else -> (cs.confidence.coerceIn(1, 3))
             }
+            val baseSub = formatDistanceDirection(dist, relBearing, unitMetric)
+            val sub = buildString {
+                append(baseSub)
+                if (isOpposite && cs.kind == ThreatKind.POLICE) append(" · Opp")
+                if (cs.confirmations > 0) append(" · ${cs.confirmations}👍")
+            }
             out.add(
                 MapThreat(
                     id = id,
@@ -219,13 +235,16 @@ object ThreatFusionEngine {
                     severity = sev,
                     position = cs.position,
                     title = cs.title,
-                    subtitle = formatDistanceDirection(dist, relBearing, unitMetric),
+                    subtitle = sub,
                     distanceMeters = dist,
                     relativeBearingDeg = relBearing,
                     active = true,
                     muted = ack || belowActivationSpeed,
                     acknowledged = ack,
                     severityDots = dots,
+                    sabreAlertId = cs.sabreAlertId,
+                    canVote = cs.canVote && cs.sabreAlertId != null,
+                    confirmations = cs.confirmations,
                 ),
             )
         }

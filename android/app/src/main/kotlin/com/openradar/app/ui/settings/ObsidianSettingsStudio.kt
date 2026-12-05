@@ -96,6 +96,7 @@ import com.openradar.app.ui.obsidian.ObsidianSliderRow
 import com.openradar.app.ui.obsidian.ObsidianStatusPill
 import com.openradar.app.ui.obsidian.ObsidianToggleRow
 import com.openradar.core.data.offline.OfflineRegionPackMeta
+import com.openradar.core.data.sabre.SabrePluginState
 import com.openradar.core.data.update.UpdateState
 import com.openradar.core.data.weather.ResolvedWeatherTiles
 import com.openradar.core.data.weather.WeatherTileResolver
@@ -179,6 +180,7 @@ fun ObsidianSettingsStudio(
     val rallyState by controller.rallyState.collectAsState()
     val offlineRegions by controller.offlineRegions.collectAsState()
     val offlineProgress by controller.offlineDownloadProgress.collectAsState()
+    val sabreState by controller.sabreState.collectAsState()
 
     var activeCategory by rememberSaveable { mutableStateOf(SettingsCategory.DISPLAY) }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
@@ -263,6 +265,11 @@ fun ObsidianSettingsStudio(
                         SettingsCategory.OFFLINE -> when {
                             offlineProgress.active -> "${(offlineProgress.fraction * 100f).roundToInt()}%"
                             offlineRegions.isNotEmpty() -> "${offlineRegions.size}"
+                            else -> null
+                        }
+                        SettingsCategory.SOURCES -> when {
+                            sabreState.isConnected -> "WZ ${sabreState.liveAlertCount}"
+                            sabreState.isInstalled -> "WZ"
                             else -> null
                         }
                         SettingsCategory.LOCKOUTS -> if (lockoutCount > 0) "$lockoutCount" else null
@@ -376,7 +383,7 @@ fun ObsidianSettingsStudio(
                     SettingsCategory.ALERTS -> AlertsAndFiltersPane(controller, settings)
                     SettingsCategory.DETECTORS -> RadarDetectorsPane(controller, settings, detectorStatus)
                     SettingsCategory.LOCKOUTS -> GpsLockoutsPane(controller, settings, lockoutEntries)
-                    SettingsCategory.SOURCES -> ManifestAndCamerasPane(controller, settings, manifestState, exCamCount)
+                    SettingsCategory.SOURCES -> ManifestAndCamerasPane(controller, settings, manifestState, exCamCount, sabreState)
                     SettingsCategory.GPS -> GpsAndSensorsPane(controller, settings, engineState, externalBridgeDetected, simulationEnabled)
                     SettingsCategory.AUDIO -> AudioAndHapticsPane(controller, settings)
                     SettingsCategory.AUTOMATION -> ProfilesAndAutomationPane(
@@ -1145,10 +1152,198 @@ private fun ManifestAndCamerasPane(
     settings: com.openradar.core.engine.settings.OpenRadarSettings,
     manifestState: com.openradar.core.data.ManifestLoadState,
     exCamCount: Int,
+    sabreState: SabrePluginState,
 ) {
     var urlInput by remember(manifestState.sourceUrl) { mutableStateOf(manifestState.sourceUrl ?: "") }
     var exCamInput by remember(settings.automation.customExCamPath) { mutableStateOf(settings.automation.customExCamPath) }
+    val sabre = settings.sabre
+    val plugin = sabreState.activePlugin
+    val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
 
+    // 1. Two-Way WzSabre (SABRE v1.2) Crowdsourced Plugin + Auto Police Reporting
+    ObsidianHeroStrip(
+        title = "WzSabre · Two-Way SABRE v1.2",
+        subtitle = when {
+            plugin != null && plugin.handshakeComplete ->
+                "${plugin.displayName}${plugin.version.takeIf { it.isNotBlank() }?.let { " v$it" }.orEmpty()} · ${plugin.supportedSources.joinToString(", ") { it.name.ifBlank { it.id } }.ifBlank { "Waze" }}"
+            plugin != null ->
+                "${plugin.packageName} installed — tap Handshake to connect"
+            else ->
+                "Install WzSabre from wzsabre.rocks for live Waze alerts & 2-way reporting"
+        },
+        accent = Obsidian.Orange,
+        trailing = {
+            ObsidianStatusPill(
+                label = when {
+                    !sabre.enabled -> "OFF"
+                    sabreState.isConnected -> "LINKED"
+                    sabreState.isInstalled -> "INSTALLED"
+                    else -> "MISSING"
+                },
+                color = when {
+                    !sabre.enabled -> Obsidian.TextSecondary
+                    sabreState.isConnected -> Obsidian.Emerald
+                    sabreState.isInstalled -> Obsidian.Amber
+                    else -> Obsidian.Crimson
+                },
+            )
+        },
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            ObsidianMetricTile("Live Alerts", "${sabreState.liveAlertCount}", Modifier.weight(1f), Obsidian.Orange)
+            ObsidianMetricTile("Reports Sent", "${sabreState.totalReportsSent}", Modifier.weight(1f), Obsidian.Cyan)
+            ObsidianMetricTile("Votes Sent", "${sabreState.totalVotesSent}", Modifier.weight(1f), Obsidian.Emerald)
+        }
+        sabreState.lastError?.let { err ->
+            Text(err, color = Obsidian.Amber, fontSize = 10.5.sp)
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+                onClick = controller::rediscoverSabrePlugins,
+                colors = ButtonDefaults.buttonColors(containerColor = Obsidian.Orange, contentColor = Color(0xFF1A0900)),
+                modifier = Modifier.weight(1f),
+            ) { Text("Handshake / Poll", fontWeight = FontWeight.Bold, fontSize = 11.5.sp) }
+            OutlinedButton(
+                onClick = { controller.triggerSabreAltStartup() },
+                enabled = sabreState.isInstalled,
+                modifier = Modifier.weight(1f),
+            ) { Text("Wake Service", color = Obsidian.TextPrimary, fontSize = 11.5.sp) }
+        }
+    }
+
+    ObsidianSectionCard(accentBarColor = Obsidian.Orange) {
+        ObsidianToggleRow(
+            title = "Enable WzSabre Two-Way Integration",
+            subtitle = "Receive live Waze police/hazards and submit reports & thumbs-up/down votes",
+            checked = sabre.enabled,
+            accent = Obsidian.Orange,
+        ) { on ->
+            controller.updateSettings { it.copy(sabre = it.sabre.copy(enabled = on)) }
+        }
+        HorizontalDivider(color = Obsidian.Border)
+        ObsidianToggleRow(
+            title = "Auto-Report Police (Strong Ka & Any Laser)",
+            subtitle = "Automatically submits or confirms Police via WzSabre when your radar detector fires",
+            checked = sabre.autoReportEnabled,
+            accent = Obsidian.Crimson,
+        ) { on ->
+            controller.updateSettings { it.copy(sabre = it.sabre.copy(autoReportEnabled = on)) }
+        }
+        if (sabre.autoReportEnabled) {
+            ObsidianToggleRow(
+                title = "Trigger on Any Laser Detection",
+                subtitle = "Reports immediately on any unmuted Laser/Lidar alert",
+                checked = sabre.autoReportLaser,
+                accent = Obsidian.Crimson,
+            ) { on ->
+                controller.updateSettings { it.copy(sabre = it.sabre.copy(autoReportLaser = on)) }
+            }
+            ObsidianToggleRow(
+                title = "Trigger on Strong Ka-Band",
+                subtitle = "Fires immediately on 8/8 peak or after 1.2 s sustained Ka above threshold",
+                checked = sabre.autoReportKa,
+                accent = Obsidian.Orange,
+            ) { on ->
+                controller.updateSettings { it.copy(sabre = it.sabre.copy(autoReportKa = on)) }
+            }
+            if (sabre.autoReportKa) {
+                ObsidianSliderRow(
+                    title = "Minimum Ka Strength for Auto-Report",
+                    valueLabel = "${sabre.autoReportKaMinStrength} / 8",
+                    value = sabre.autoReportKaMinStrength.toFloat(),
+                    range = 4f..8f,
+                    accent = Obsidian.Orange,
+                ) { v ->
+                    controller.updateSettings { it.copy(sabre = it.sabre.copy(autoReportKaMinStrength = v.roundToInt())) }
+                }
+            }
+            ObsidianChipSelector(
+                label = "Auto-Reported Police Type",
+                options = listOf(false to "Police (Visible)", true to "Police (Hidden)"),
+                selected = sabre.autoReportPoliceHidden,
+                accent = Obsidian.Orange,
+            ) { hidden ->
+                controller.updateSettings { it.copy(sabre = it.sabre.copy(autoReportPoliceHidden = hidden)) }
+            }
+            ObsidianToggleRow(
+                title = "Confirm Nearby Existing Police (≤400 m)",
+                subtitle = "Sends Thumbs-Up instead of a duplicate pin if WzSabre already lists a cop nearby",
+                checked = sabre.autoConfirmNearbyPolice,
+                accent = Obsidian.Emerald,
+            ) { on ->
+                controller.updateSettings { it.copy(sabre = it.sabre.copy(autoConfirmNearbyPolice = on)) }
+            }
+            ObsidianSliderRow(
+                title = "Auto-Report Cooldown (600 m dedup)",
+                valueLabel = "${sabre.autoReportCooldownSeconds} s",
+                value = sabre.autoReportCooldownSeconds.toFloat(),
+                range = 60f..600f,
+                accent = Obsidian.Cyan,
+            ) { v ->
+                controller.updateSettings { it.copy(sabre = it.sabre.copy(autoReportCooldownSeconds = v.roundToInt())) }
+            }
+            ObsidianToggleRow(
+                title = "Voice Confirmation (\"Police Reported\")",
+                subtitle = "Spoken confirmation when automatic Ka/Laser report is dispatched",
+                checked = sabre.announceAutoReportsTts,
+                accent = Obsidian.Cyan,
+            ) { on ->
+                controller.updateSettings { it.copy(sabre = it.sabre.copy(announceAutoReportsTts = on)) }
+            }
+        }
+    }
+
+    ObsidianCollapsibleCard("WzSabre Polling, Wake-Up & Outbound Log", "Radius ${sabre.fetchRadiusMiles.roundToInt()} mi · Poll ${sabre.pollIntervalSeconds}s · ${sabreState.recentOutboundLog.size} recent events", Obsidian.Orange) {
+        ObsidianSliderRow(
+            title = "WzSabre Fetch Radius",
+            valueLabel = "${sabre.fetchRadiusMiles.roundToInt()} mi",
+            value = sabre.fetchRadiusMiles.toFloat(),
+            range = 5f..25f,
+            accent = Obsidian.Orange,
+        ) { v ->
+            controller.updateSettings { it.copy(sabre = it.sabre.copy(fetchRadiusMiles = v.roundToInt().toDouble())) }
+        }
+        ObsidianSliderRow(
+            title = "WzSabre Poll Interval",
+            valueLabel = "${sabre.pollIntervalSeconds} s",
+            value = sabre.pollIntervalSeconds.toFloat(),
+            range = 20f..120f,
+            accent = Obsidian.Cyan,
+        ) { v ->
+            controller.updateSettings { it.copy(sabre = it.sabre.copy(pollIntervalSeconds = v.roundToInt())) }
+        }
+        ObsidianToggleRow(
+            title = "Alternative Startup on Launch (Android 15/16)",
+            subtitle = "Briefly invokes WzSabre AltStartupActivity if firmware blocks background service start",
+            checked = sabre.alternativeStartupEnabled,
+            accent = Obsidian.Amber,
+        ) { on ->
+            controller.updateSettings { it.copy(sabre = it.sabre.copy(alternativeStartupEnabled = on)) }
+        }
+        ObsidianToggleRow(
+            title = "Dry-Run Test Mode (SABRE v1.2)",
+            subtitle = "Simulates reports and votes without posting live pins to Waze",
+            checked = sabre.dryRunTestMode,
+            accent = Obsidian.Amber,
+        ) { on ->
+            controller.updateSettings { it.copy(sabre = it.sabre.copy(dryRunTestMode = on)) }
+        }
+        if (sabreState.recentOutboundLog.isNotEmpty()) {
+            HorizontalDivider(color = Obsidian.Border)
+            Text("RECENT OUTBOUND REPORTS & VOTES", color = Obsidian.Orange, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.8.sp)
+            sabreState.recentOutboundLog.forEach { entry ->
+                val tag = if (entry.dryRun) "[TEST] ${entry.actionLabel}" else entry.actionLabel
+                Text(
+                    text = "${timeFmt.format(Date(entry.epochMs))} · $tag · ${entry.detail}",
+                    color = Obsidian.TextSecondary,
+                    fontSize = 10.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
+        }
+    }
+
+    // 2. Drop-In Manifest & Custom ExCam Camera Database
     ObsidianHeroStrip(
         title = manifestState.manifest.name,
         subtitle = manifestState.statusMessage,

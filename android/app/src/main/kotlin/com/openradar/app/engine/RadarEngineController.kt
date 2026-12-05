@@ -1,5 +1,6 @@
 package com.openradar.app.engine
 
+import android.content.ComponentName
 import android.content.Context
 import android.os.SystemClock
 import com.openradar.app.BuildConfig
@@ -20,6 +21,9 @@ import com.openradar.core.data.overpass.OverpassClient
 import com.openradar.core.data.rally.RallyCorridorData
 import com.openradar.core.data.rally.RallyCorridorProvider
 import com.openradar.core.data.roads.RoadsAndCamerasProvider
+import com.openradar.core.data.sabre.SabrePluginClient
+import com.openradar.core.data.sabre.SabrePluginState
+import com.openradar.core.data.sabre.SabreReportType
 import com.openradar.core.data.settings.SettingsRepository
 import com.openradar.core.data.update.GitHubReleaseUpdater
 import com.openradar.core.data.update.UpdateState
@@ -54,6 +58,8 @@ import com.openradar.core.engine.settings.ThemeMode
 import com.openradar.core.engine.settings.UnitSystem
 import com.openradar.core.engine.settings.WeatherSettings
 import com.openradar.core.engine.threat.AircraftTrack
+import com.openradar.core.engine.threat.AutoPoliceAction
+import com.openradar.core.engine.threat.AutoPoliceReporter
 import com.openradar.core.engine.threat.CrowdsourcedAlertRecord
 import com.openradar.core.engine.threat.DetectorBogeyInput
 import com.openradar.core.engine.threat.FixedCameraRecord
@@ -118,6 +124,10 @@ class RadarEngineController(private val appContext: Context) {
     )
     private val adsbProvider = AdsbAircraftProvider()
     private val crowdsourcedProvider = CrowdsourcedAlertProvider()
+    private val autoPoliceReporter = AutoPoliceReporter()
+    private val sabreClient = SabrePluginClient(appContext) { alerts ->
+        onSabreAlertsReceived(alerts)
+    }
     private val weatherTileResolver = WeatherTileResolver()
     private val releaseUpdater = GitHubReleaseUpdater()
     private val navigationRepository = NavigationDataRepository(File(appContext.filesDir, "active_route_cache.json"))
@@ -205,6 +215,10 @@ class RadarEngineController(private val appContext: Context) {
     val offlineRegions: StateFlow<List<OfflineRegionPackMeta>> = offlineMapManager.regions
     val offlineDownloadProgress: StateFlow<OfflineDownloadProgress> = offlineMapManager.progress
 
+    val sabreState: StateFlow<SabrePluginState> = sabreClient.state
+    private val _sabreFeedback = MutableStateFlow<Pair<Long, String>?>(null)
+    val sabreFeedback: StateFlow<Pair<Long, String>?> = _sabreFeedback.asStateFlow()
+
     private var startupUpdateChecked = false
     private var updateJob: Job? = null
     private var navRouteJob: Job? = null
@@ -217,7 +231,12 @@ class RadarEngineController(private val appContext: Context) {
     @Volatile private var livePmTilesCameras: List<FixedCameraRecord> = emptyList()
     @Volatile private var customExCamCameras: List<FixedCameraRecord> = emptyList()
     @Volatile private var liveAircraft: List<AircraftTrack> = emptyList()
+    @Volatile private var liveHttpCrowdsourced: List<CrowdsourcedAlertRecord> = emptyList()
+    @Volatile private var liveSabreAlerts: List<CrowdsourcedAlertRecord> = emptyList()
     @Volatile private var liveCrowdsourced: List<CrowdsourcedAlertRecord> = emptyList()
+    @Volatile private var lastSabrePollMs: Long = 0L
+    private var lastSabreEnabled: Boolean = false
+    private var lastSabrePackage: String = ""
     @Volatile private var acknowledgedThreatIds: MutableSet<String> = HashSet()
     @Volatile private var lastFusionMs: Long = 0L
     @Volatile private var activeDriverMode: DetectorDriverMode = settingsRepository.settings.value.detector.driverMode
@@ -414,6 +433,12 @@ class RadarEngineController(private val appContext: Context) {
             raceBoxBleClient.start()
         }
         startSelectedDetectorDriver()
+        if (settings.value.sabre.enabled) {
+            sabreClient.start(settings.value.sabre.selectedPackageName)
+            if (settings.value.sabre.alternativeStartupEnabled) {
+                triggerSabreAltStartup()
+            }
+        }
         startHealthWatchdog()
         startLiveDataLoop()
         startWeatherRefreshLoop()
@@ -447,6 +472,7 @@ class RadarEngineController(private val appContext: Context) {
         standaloneDriver.stop()
         adsbProvider.disconnectWebSocket()
         crowdsourcedProvider.unregisterExternalPluginReceiver()
+        sabreClient.stop(sendShutdownBroadcast = true)
         carPlayHudBridge.clear(settings.value.navigation.autoNaviBroadcastEnabled)
     }
 
@@ -608,6 +634,136 @@ class RadarEngineController(private val appContext: Context) {
     fun retryOfflineRoadPack(regionId: String) = offlineMapManager.retryRoadPack(regionId)
 
     fun deleteOfflineRegion(regionId: String) = offlineMapManager.deleteRegion(regionId)
+
+    // =========================================================================
+    // Two-Way SABRE (WzSabre) Integration — Alerts, Manual Reports, Voting
+    // =========================================================================
+
+    fun rediscoverSabrePlugins() {
+        val cfg = settings.value.sabre
+        val ok = sabreClient.discoverAndHandshake(cfg.selectedPackageName)
+        if (ok) {
+            emitSabreFeedback("WzSabre handshake sent")
+            fetchSabreAlertsNow()
+        } else {
+            emitSabreFeedback("WzSabre not installed (get at wzsabre.rocks)")
+        }
+    }
+
+    fun fetchSabreAlertsNow() {
+        val pos = _engineState.value.pose?.position ?: return
+        if (!pos.isValid()) return
+        val cfg = settings.value.sabre
+        if (!cfg.enabled) return
+        lastSabrePollMs = System.currentTimeMillis()
+        sabreClient.requestAlerts(
+            pos = pos,
+            radiusMeters = cfg.fetchRadiusMiles * MILE_TO_METERS,
+            preferredPackage = cfg.selectedPackageName,
+        )
+    }
+
+    fun triggerSabreAltStartup(): Boolean {
+        val cb = ComponentName(appContext.packageName, "com.openradar.app.MainActivity")
+        val ok = sabreClient.launchAlternativeStartup(cb)
+        if (ok) emitSabreFeedback("WzSabre wake-up launched")
+        return ok
+    }
+
+    fun submitSabreReport(type: SabreReportType, isOpposite: Boolean = false): Boolean {
+        val pose = _engineState.value.pose
+        val pos = pose?.position
+        if (pose == null || pos == null || !pos.isValid()) {
+            emitSabreFeedback("Waiting for GPS lock to submit report")
+            return false
+        }
+        val cfg = settings.value.sabre
+        val nowMs = System.currentTimeMillis()
+        val ok = sabreClient.submitReport(
+            pos = pos,
+            headingDeg = pose.bearingDeg,
+            altitudeMeters = pose.altitudeM,
+            type = type,
+            isOpposite = isOpposite,
+            timeDeltaSeconds = 0,
+            test = cfg.dryRunTestMode,
+            reason = "Manual",
+        )
+        if (ok) {
+            if (type == SabreReportType.POLICE_VISIBLE || type == SabreReportType.POLICE_HIDING) {
+                autoPoliceReporter.recordManualReport(pos, nowMs)
+                settingsRepository.recordSighting(pos, ThreatKind.POLICE.name, nowMs)
+            }
+            val prefix = if (cfg.dryRunTestMode) "[TEST] " else "✓ "
+            val opp = if (isOpposite) " (Opposite)" else ""
+            emitSabreFeedback("${prefix}Reported ${type.label}$opp via WzSabre")
+        } else {
+            emitSabreFeedback("Install WzSabre from wzsabre.rocks to submit reports")
+        }
+        return ok
+    }
+
+    fun confirmSabreAlert(threatId: String, sabreAlertId: String): Boolean {
+        val pos = _engineState.value.pose?.position
+        if (pos == null || !pos.isValid()) {
+            emitSabreFeedback("Waiting for GPS lock to confirm")
+            return false
+        }
+        val cfg = settings.value.sabre
+        val nowMs = System.currentTimeMillis()
+        val ok = sabreClient.confirmAlert(
+            pos = pos,
+            sabreAlertId = sabreAlertId,
+            test = cfg.dryRunTestMode,
+            reason = "Manual",
+        )
+        if (ok) {
+            autoPoliceReporter.recordManualReport(pos, nowMs, sabreAlertId)
+            val prefix = if (cfg.dryRunTestMode) "[TEST] " else "✓ "
+            emitSabreFeedback("${prefix}Confirmed still there via WzSabre")
+        }
+        return ok
+    }
+
+    fun discardSabreAlert(threatId: String, sabreAlertId: String): Boolean {
+        val pos = _engineState.value.pose?.position
+        if (pos == null || !pos.isValid()) {
+            emitSabreFeedback("Waiting for GPS lock")
+            return false
+        }
+        val cfg = settings.value.sabre
+        val ok = sabreClient.discardAlert(
+            pos = pos,
+            sabreAlertId = sabreAlertId,
+            test = cfg.dryRunTestMode,
+        )
+        if (ok) {
+            acknowledgeThreat(threatId)
+            val prefix = if (cfg.dryRunTestMode) "[TEST] " else "✓ "
+            emitSabreFeedback("${prefix}Marked not there via WzSabre")
+        }
+        return ok
+    }
+
+    private fun onSabreAlertsReceived(alerts: List<CrowdsourcedAlertRecord>) {
+        if (_simulationEnabled.value) return
+        liveSabreAlerts = alerts
+        rebuildMergedCrowdsourced()
+        _engineState.value.pose?.let { p ->
+            recomputeThreatFusion(p.position, p.bearingDeg, force = true)
+        }
+    }
+
+    private fun rebuildMergedCrowdsourced() {
+        val map = LinkedHashMap<String, CrowdsourcedAlertRecord>(liveHttpCrowdsourced.size + liveSabreAlerts.size)
+        for (a in liveHttpCrowdsourced) map[a.id] = a
+        for (a in liveSabreAlerts) map[a.id] = a
+        liveCrowdsourced = map.values.toList()
+    }
+
+    private fun emitSabreFeedback(message: String) {
+        _sabreFeedback.value = System.currentTimeMillis() to message
+    }
 
     private fun refreshRallyCorridorAsync(forceRefresh: Boolean = true) {
         val pose = _engineState.value.pose ?: return
@@ -783,7 +939,8 @@ class RadarEngineController(private val appContext: Context) {
         if (!enabled) {
             livePmTilesCameras = emptyList()
             liveAircraft = emptyList()
-            liveCrowdsourced = emptyList()
+            liveHttpCrowdsourced = emptyList()
+            rebuildMergedCrowdsourced()
             applyDetectorStatus(activeDriver.status.value)
             _engineState.update {
                 it.copy(activeThreats = emptyList(), postedSpeedLimitMps = null, currentStreetName = null)
@@ -953,6 +1110,25 @@ class RadarEngineController(private val appContext: Context) {
             carPlayHudBridge.clear(cfg.navigation.autoNaviBroadcastEnabled)
         }
 
+        // 5c. SABRE (WzSabre) plugin lifecycle sync
+        if (initial) {
+            lastSabreEnabled = cfg.sabre.enabled
+            lastSabrePackage = cfg.sabre.selectedPackageName
+        } else if (cfg.sabre.enabled != lastSabreEnabled || cfg.sabre.selectedPackageName != lastSabrePackage) {
+            lastSabreEnabled = cfg.sabre.enabled
+            lastSabrePackage = cfg.sabre.selectedPackageName
+            if (started) {
+                if (cfg.sabre.enabled) {
+                    sabreClient.start(cfg.sabre.selectedPackageName)
+                    lastSabrePollMs = 0L
+                } else {
+                    sabreClient.stop(sendShutdownBroadcast = true)
+                    liveSabreAlerts = emptyList()
+                    rebuildMergedCrowdsourced()
+                }
+            }
+        }
+
         // 6. Resolve Theme (Manual or Astronomical Sunrise/Sunset)
         val pose = _engineState.value.pose
         val dark = resolveIsDarkTheme(cfg.display.themeMode, pose?.position)
@@ -1065,6 +1241,66 @@ class RadarEngineController(private val appContext: Context) {
         }
 
         val allCameras = if (customExCamCameras.isEmpty()) livePmTilesCameras else livePmTilesCameras + customExCamCameras
+
+        // Automatic two-way WzSabre Police Reporting on Strong Ka & Any Laser detection
+        val currentPose = _engineState.value.pose
+        if (currentPose != null && !_simulationEnabled.value && bogeyInputs.isNotEmpty()) {
+            val autoAction = autoPoliceReporter.evaluate(
+                pose = currentPose,
+                bogeys = bogeyInputs,
+                crowdsourcedAlerts = liveCrowdsourced,
+                settings = cfg.sabre,
+                isSimulation = false,
+                nowMs = nowMs,
+            )
+            when (autoAction) {
+                is AutoPoliceAction.SubmitNewPolice -> {
+                    val repType = if (autoAction.hidden) SabreReportType.POLICE_HIDING else SabreReportType.POLICE_VISIBLE
+                    val sent = sabreClient.submitReport(
+                        pos = autoAction.position,
+                        headingDeg = autoAction.headingDeg,
+                        altitudeMeters = autoAction.altitudeMeters,
+                        type = repType,
+                        isOpposite = false,
+                        timeDeltaSeconds = 0,
+                        test = autoAction.testMode,
+                        reason = autoAction.reason,
+                    )
+                    if (sent) {
+                        settingsRepository.recordSighting(autoAction.position, ThreatKind.POLICE.name, nowMs)
+                        val prefix = if (autoAction.testMode) "[TEST] " else "✓ "
+                        emitSabreFeedback("${prefix}Auto-reported Police (${autoAction.reason})")
+                        if (cfg.sabre.announceAutoReportsTts) {
+                            audioRouter.speakGuidance(
+                                if (autoAction.testMode) "Test police report" else "Police reported",
+                                urgent = false,
+                                nowMs = nowMs,
+                            )
+                        }
+                    }
+                }
+                is AutoPoliceAction.ConfirmExistingPolice -> {
+                    val sent = sabreClient.confirmAlert(
+                        pos = autoAction.position,
+                        sabreAlertId = autoAction.sabreAlertId,
+                        test = autoAction.testMode,
+                        reason = autoAction.reason,
+                    )
+                    if (sent) {
+                        val prefix = if (autoAction.testMode) "[TEST] " else "✓ "
+                        emitSabreFeedback("${prefix}Auto-confirmed Police (${autoAction.reason})")
+                        if (cfg.sabre.announceAutoReportsTts) {
+                            audioRouter.speakGuidance(
+                                if (autoAction.testMode) "Test police confirmed" else "Police confirmed",
+                                urgent = false,
+                                nowMs = nowMs,
+                            )
+                        }
+                    }
+                }
+                null -> Unit
+            }
+        }
 
         val fused = ThreatFusionEngine.fuse(
             driverPos = pos,
@@ -1247,7 +1483,23 @@ class RadarEngineController(private val appContext: Context) {
                         }
 
                         if (tick % 4 == 0) {
-                            liveCrowdsourced = crowdsourcedProvider.fetchAlerts(manifest.crowdsourced, pose.position)
+                            liveHttpCrowdsourced = crowdsourcedProvider.fetchAlerts(manifest.crowdsourced, pose.position)
+                            rebuildMergedCrowdsourced()
+                        }
+
+                        val sabreCfg = settings.value.sabre
+                        if (sabreCfg.enabled) {
+                            val nowPollMs = System.currentTimeMillis()
+                            val intervalMs = sabreCfg.pollIntervalSeconds.coerceIn(15, 300) * 1000L
+                            if (lastSabrePollMs == 0L || (nowPollMs - lastSabrePollMs) >= intervalMs) {
+                                lastSabrePollMs = nowPollMs
+                                sabreClient.requestAlerts(
+                                    pos = pose.position,
+                                    radiusMeters = sabreCfg.fetchRadiusMiles * MILE_TO_METERS,
+                                    preferredPackage = sabreCfg.selectedPackageName,
+                                    nowMs = nowPollMs,
+                                )
+                            }
                         }
 
                         if (tick % 3 == 0 && settings.value.rally.enabled) {

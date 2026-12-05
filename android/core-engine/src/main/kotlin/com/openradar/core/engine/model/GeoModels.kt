@@ -140,6 +140,7 @@ data class KinematicPose(
     val source: GpsSourceKind,
     val health: GpsHealthState,
     val updateRateHz: Double,
+    val altitudeM: Double = 0.0,
 ) {
     val speedMph: Double get() = speedMps * MPS_TO_MPH
     val speedKph: Double get() = speedMps * MPS_TO_KPH
@@ -185,6 +186,9 @@ data class MapThreat(
         ThreatSeverity.MEDIUM -> 3
         ThreatSeverity.ADVISORY -> 2
     },
+    val sabreAlertId: String? = null,
+    val canVote: Boolean = false,
+    val confirmations: Int = 0,
 )
 
 data class EngineState(
