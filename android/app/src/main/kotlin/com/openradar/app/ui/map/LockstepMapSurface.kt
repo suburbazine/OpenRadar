@@ -24,6 +24,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.openradar.app.engine.RadarEngineController
 import com.openradar.core.engine.geojson.HudGeoJsonBuilder
 import com.openradar.core.engine.model.EngineState
+import com.openradar.core.engine.model.GeoPoint
+import com.openradar.core.engine.rally.RallyCallout
 import com.openradar.core.engine.viewport.HudLayoutSpec
 import com.openradar.core.engine.viewport.SafeInsetsPx
 import com.openradar.core.engine.viewport.ViewportCameraConfig
@@ -67,9 +69,15 @@ fun LockstepMapSurface(
     heatmapOpacity: Float,
     mapTiltDeg: Float = 60f,
     zoomBias: Float = 0f,
+    navRoutePoints: List<GeoPoint> = emptyList(),
+    navDestination: GeoPoint? = null,
+    navDestinationName: String = "",
+    rallyPathPoints: List<GeoPoint> = emptyList(),
+    rallyCallouts: List<RallyCallout> = emptyList(),
     manualZoomDelta: Float,
     recenterNonce: Int,
     onFreePanChanged: (Boolean) -> Unit,
+    onMapLongPress: (GeoPoint) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -87,6 +95,12 @@ fun LockstepMapSurface(
     val latestHeatmapOpacity by rememberUpdatedState(heatmapOpacity)
     val latestMapTilt by rememberUpdatedState(mapTiltDeg)
     val latestZoomBias by rememberUpdatedState(zoomBias)
+    val latestNavRoute by rememberUpdatedState(navRoutePoints)
+    val latestNavDest by rememberUpdatedState(navDestination)
+    val latestNavDestName by rememberUpdatedState(navDestinationName)
+    val latestRallyPath by rememberUpdatedState(rallyPathPoints)
+    val latestRallyCallouts by rememberUpdatedState(rallyCallouts)
+    val latestOnMapLongPress by rememberUpdatedState(onMapLongPress)
 
     var mapLibreMap by remember { mutableStateOf<MapLibreMap?>(null) }
     var freePanMode by remember { mutableStateOf(false) }
@@ -166,8 +180,36 @@ fun LockstepMapSurface(
                 heatmapUrl = if (latestState.heatmapOverlayEnabled) latestHeatmapUrl else null,
                 heatmapOpacity = latestHeatmapOpacity,
             )
+            style.getSourceAs<GeoJsonSource>(SRC_NAV_ROUTE)
+                ?.setGeoJson(HudGeoJsonBuilder.buildLineStringGeoJson(latestNavRoute))
+            style.getSourceAs<GeoJsonSource>(SRC_NAV_DEST)
+                ?.setGeoJson(HudGeoJsonBuilder.buildDestinationPinGeoJson(latestNavDest, latestNavDestName))
+            style.getSourceAs<GeoJsonSource>(SRC_RALLY_PATH)
+                ?.setGeoJson(HudGeoJsonBuilder.buildLineStringGeoJson(if (latestNavRoute.isEmpty()) latestRallyPath else emptyList()))
+            style.getSourceAs<GeoJsonSource>(SRC_RALLY_CALLOUTS)
+                ?.setGeoJson(HudGeoJsonBuilder.buildRallyCalloutsGeoJson(latestRallyCallouts))
             lastThreatsSig = ""
         }
+    }
+
+    // Update Navigation route polyline & destination pin live on GPU
+    LaunchedEffect(mapLibreMap, navRoutePoints, navDestination, navDestinationName) {
+        val st = mapLibreMap?.style ?: return@LaunchedEffect
+        if (!st.isFullyLoaded) return@LaunchedEffect
+        st.getSourceAs<GeoJsonSource>(SRC_NAV_ROUTE)
+            ?.setGeoJson(HudGeoJsonBuilder.buildLineStringGeoJson(navRoutePoints))
+        st.getSourceAs<GeoJsonSource>(SRC_NAV_DEST)
+            ?.setGeoJson(HudGeoJsonBuilder.buildDestinationPinGeoJson(navDestination, navDestinationName))
+    }
+
+    // Update Rally Co-Pilot forward corridor & curve/sign markers live on GPU
+    LaunchedEffect(mapLibreMap, rallyPathPoints, rallyCallouts, navRoutePoints.isEmpty()) {
+        val st = mapLibreMap?.style ?: return@LaunchedEffect
+        if (!st.isFullyLoaded) return@LaunchedEffect
+        st.getSourceAs<GeoJsonSource>(SRC_RALLY_PATH)
+            ?.setGeoJson(HudGeoJsonBuilder.buildLineStringGeoJson(if (navRoutePoints.isEmpty()) rallyPathPoints else emptyList()))
+        st.getSourceAs<GeoJsonSource>(SRC_RALLY_CALLOUTS)
+            ?.setGeoJson(HudGeoJsonBuilder.buildRallyCalloutsGeoJson(rallyCallouts))
     }
 
     // Toggle 3D buildings visibility live without reloading the entire GL style
@@ -297,6 +339,10 @@ fun LockstepMapSurface(
                         onFreePanChanged(true)
                     }
                 }
+                map.addOnMapLongClickListener { latLng ->
+                    latestOnMapLongPress(GeoPoint(latLng.latitude, latLng.longitude))
+                    true
+                }
                 map.cameraPosition = CameraPosition.Builder()
                     .target(LatLng(39.8283, -98.5795))
                     .zoom(4.2)
@@ -402,6 +448,66 @@ private fun installHudLayers(
         ),
     )
 
+    // 4b. Active Turn-by-Turn Route Polyline (casing + neon cyan line) & Destination Pin
+    style.addSource(GeoJsonSource(SRC_NAV_ROUTE))
+    style.addLayer(
+        LineLayer(LAYER_NAV_ROUTE_CASING, SRC_NAV_ROUTE).withProperties(
+            PropertyFactory.lineColor("#041624"),
+            PropertyFactory.lineWidth(10.0f),
+            PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
+            PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
+            PropertyFactory.lineOpacity(0.92f),
+        ),
+    )
+    style.addLayer(
+        LineLayer(LAYER_NAV_ROUTE, SRC_NAV_ROUTE).withProperties(
+            PropertyFactory.lineColor("#00D4FF"),
+            PropertyFactory.lineWidth(6.0f),
+            PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
+            PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
+            PropertyFactory.lineOpacity(0.95f),
+        ),
+    )
+    style.addSource(GeoJsonSource(SRC_NAV_DEST))
+    style.addLayer(
+        CircleLayer(LAYER_NAV_DEST, SRC_NAV_DEST).withProperties(
+            PropertyFactory.circleRadius(10.5f),
+            PropertyFactory.circleColor("#22C55E"),
+            PropertyFactory.circleStrokeWidth(3.0f),
+            PropertyFactory.circleStrokeColor("#FFFFFF"),
+        ),
+    )
+
+    // 4c. Rally Co-Pilot Forward Road Preview & Color-Coded Corner / Stop-Sign Markers
+    style.addSource(GeoJsonSource(SRC_RALLY_PATH))
+    style.addLayer(
+        LineLayer(LAYER_RALLY_PATH, SRC_RALLY_PATH).withProperties(
+            PropertyFactory.lineColor("#F59E0B"),
+            PropertyFactory.lineWidth(4.5f),
+            PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
+            PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
+            PropertyFactory.lineOpacity(0.78f),
+        ),
+    )
+    style.addSource(GeoJsonSource(SRC_RALLY_CALLOUTS))
+    style.addLayer(
+        CircleLayer(LAYER_RALLY_CALLOUTS, SRC_RALLY_CALLOUTS).withProperties(
+            PropertyFactory.circleRadius(8.0f),
+            PropertyFactory.circleColor(
+                Expression.match(
+                    Expression.get("tier"),
+                    Expression.literal("STOP"), Expression.color(Color.parseColor("#EF4444")),
+                    Expression.literal("CRITICAL"), Expression.color(Color.parseColor("#EF4444")),
+                    Expression.literal("HIGH"), Expression.color(Color.parseColor("#F97316")),
+                    Expression.literal("MEDIUM"), Expression.color(Color.parseColor("#FACC15")),
+                    Expression.color(Color.parseColor("#38BDF8")),
+                ),
+            ),
+            PropertyFactory.circleStrokeWidth(2.0f),
+            PropertyFactory.circleStrokeColor("#FFFFFF"),
+        ),
+    )
+
     // 5. Threats / Alerts GPU Layer (color-coded by severity)
     style.addSource(GeoJsonSource(SRC_THREATS))
     style.addLayer(
@@ -480,6 +586,15 @@ private const val SRC_HEATMAP = "openradar-heatmap-src"
 private const val LAYER_HEATMAP = "openradar-heatmap-layer"
 private const val SRC_RANGE_RINGS = "openradar-range-rings-src"
 private const val LAYER_RANGE_RINGS = "openradar-range-rings-layer"
+private const val SRC_NAV_ROUTE = "openradar-nav-route-src"
+private const val LAYER_NAV_ROUTE_CASING = "openradar-nav-route-casing"
+private const val LAYER_NAV_ROUTE = "openradar-nav-route-layer"
+private const val SRC_NAV_DEST = "openradar-nav-dest-src"
+private const val LAYER_NAV_DEST = "openradar-nav-dest-layer"
+private const val SRC_RALLY_PATH = "openradar-rally-path-src"
+private const val LAYER_RALLY_PATH = "openradar-rally-path-layer"
+private const val SRC_RALLY_CALLOUTS = "openradar-rally-callouts-src"
+private const val LAYER_RALLY_CALLOUTS = "openradar-rally-callouts-layer"
 private const val SRC_THREATS = "openradar-threats-src"
 private const val LAYER_THREATS_CIRCLE = "openradar-threats-circle"
 private const val SRC_DRIVER_PUCK = "openradar-driver-puck-src"

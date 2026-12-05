@@ -1,5 +1,6 @@
 package com.openradar.core.data.roads
 
+import com.openradar.core.data.offline.OfflineRegionPackStore
 import com.openradar.core.data.pmtiles.HttpByteRangeFetcher
 import com.openradar.core.data.pmtiles.LocalFileByteRangeFetcher
 import com.openradar.core.data.pmtiles.MvtTileDecoder
@@ -29,6 +30,7 @@ import java.util.concurrent.TimeUnit
  * from user-configured PMTiles packs (HTTP Range or offline file://) with optional Overpass fallback.
  */
 class RoadsAndCamerasProvider(
+    private val offlinePackStore: OfflineRegionPackStore? = null,
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(6, TimeUnit.SECONDS)
         .readTimeout(8, TimeUnit.SECONDS)
@@ -79,6 +81,9 @@ class RoadsAndCamerasProvider(
                 }
             }
         }
+
+        // 1b. Preloaded Offline Region Pack (zero internet street name & Posted Speed Limit)
+        offlinePackStore?.findNearestRoad(pos)?.let { return it }
 
         // 2. Fallback: Rate-limited Overpass API lookup when enabled in manifest
         val cfg = roadsConfig

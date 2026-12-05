@@ -28,29 +28,55 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Flag
+import androidx.compose.material.icons.filled.ForkLeft
+import androidx.compose.material.icons.filled.ForkRight
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.Merge
 import androidx.compose.material.icons.filled.MyLocation
+import androidx.compose.material.icons.filled.Navigation
+import androidx.compose.material.icons.filled.Place
+import androidx.compose.material.icons.filled.RampLeft
+import androidx.compose.material.icons.filled.RampRight
 import androidx.compose.material.icons.filled.Remove
+import androidx.compose.material.icons.filled.RoundaboutLeft
+import androidx.compose.material.icons.filled.Route
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Straight
 import androidx.compose.material.icons.filled.Terrain
+import androidx.compose.material.icons.filled.TurnLeft
+import androidx.compose.material.icons.filled.TurnRight
+import androidx.compose.material.icons.filled.TurnSharpLeft
+import androidx.compose.material.icons.filled.TurnSharpRight
+import androidx.compose.material.icons.filled.TurnSlightLeft
+import androidx.compose.material.icons.filled.TurnSlightRight
+import androidx.compose.material.icons.filled.UTurnLeft
 import androidx.compose.material.icons.filled.WaterDrop
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -81,16 +107,28 @@ import com.openradar.app.ui.obsidian.Obsidian
 import com.openradar.app.ui.settings.ObsidianSettingsStudio
 import com.openradar.core.data.update.UpdateState
 import com.openradar.core.engine.model.EngineState
+import com.openradar.core.engine.model.GeoPoint
 import com.openradar.core.engine.model.GpsHealthState
 import com.openradar.core.engine.model.MPS_TO_KPH
 import com.openradar.core.engine.model.MPS_TO_MPH
 import com.openradar.core.engine.model.MapThreat
 import com.openradar.core.engine.model.ThreatKind
 import com.openradar.core.engine.model.ThreatSeverity
+import com.openradar.core.engine.navigation.ActiveNavigationState
+import com.openradar.core.engine.navigation.NavManeuverType
+import com.openradar.core.engine.navigation.NavigationGuidanceEngine
+import com.openradar.core.engine.navigation.SearchPlaceResult
+import com.openradar.core.engine.rally.RallyCallout
+import com.openradar.core.engine.rally.RallyCalloutCategory
+import com.openradar.core.engine.rally.RallyCopilotState
+import com.openradar.core.engine.rally.RallyCurveModifier
 import com.openradar.core.engine.settings.BackButtonAction
+import com.openradar.core.engine.settings.SavedDestination
 import com.openradar.core.engine.settings.SpeedLimitPosition
 import com.openradar.core.engine.settings.SpeedingEvaluator
 import com.openradar.core.engine.settings.SpeedingTier
+import java.text.SimpleDateFormat
+import java.util.Date
 import com.openradar.core.engine.viewport.HudLayoutMode
 import com.openradar.core.engine.viewport.ViewportCenteringSolver
 import com.openradar.core.radar.RadarBand
@@ -128,11 +166,18 @@ fun TacticalHudScreen(
     val weatherResolution by controller.weatherResolution.collectAsState()
     val floatingHudRunning by controller.floatingHudRunning.collectAsState()
     val updateState by controller.updateState.collectAsState()
+    val navigationState by controller.navigationState.collectAsState()
+    val rallyState by controller.rallyState.collectAsState()
+    val searchResults by controller.searchResults.collectAsState()
+    val searchBusy by controller.searchBusy.collectAsState()
+    val searchError by controller.searchError.collectAsState()
 
     var manualZoomDelta by remember { mutableFloatStateOf(0f) }
     var recenterNonce by remember { mutableIntStateOf(0) }
     var freePanMode by remember { mutableStateOf(false) }
     var showSettingsStudio by remember { mutableStateOf(false) }
+    var showNavSearchDialog by remember { mutableStateOf(false) }
+    var droppedPin by remember { mutableStateOf<GeoPoint?>(null) }
     var showBackDialog by remember { mutableStateOf(false) }
     var showFlashFrame by remember { mutableStateOf(false) }
 
@@ -193,9 +238,15 @@ fun TacticalHudScreen(
             heatmapOpacity = manifestState.manifest.heatmap?.opacity ?: 0.55f,
             mapTiltDeg = settings.display.mapTiltDeg,
             zoomBias = settings.display.zoomBias,
+            navRoutePoints = navigationState.route?.geometry.orEmpty(),
+            navDestination = navigationState.route?.destination,
+            navDestinationName = navigationState.route?.destinationName.orEmpty(),
+            rallyPathPoints = rallyState.forwardPath,
+            rallyCallouts = rallyState.upcomingCallouts,
             manualZoomDelta = manualZoomDelta,
             recenterNonce = recenterNonce,
             onFreePanChanged = { freePanMode = it },
+            onMapLongPress = { pt -> droppedPin = pt },
             modifier = Modifier.fillMaxSize(),
         )
 
@@ -224,6 +275,9 @@ fun TacticalHudScreen(
                     terrainEnabled = engineState.terrainOverlayEnabled,
                     weatherEnabled = engineState.weatherOverlayEnabled,
                     floatingHudRunning = floatingHudRunning,
+                    navActive = navigationState.isActive,
+                    rallyEnabled = settings.rally.enabled,
+                    compact = layoutSpec.denseTypography,
                     onZoomIn = { manualZoomDelta = (manualZoomDelta + 0.7f).coerceAtMost(3.5f) },
                     onZoomOut = { manualZoomDelta = (manualZoomDelta - 0.7f).coerceAtLeast(-3.0f) },
                     onRecenter = {
@@ -233,6 +287,8 @@ fun TacticalHudScreen(
                     onToggleTerrain = controller::toggleTerrainOverlay,
                     onToggleWeather = controller::toggleWeatherOverlay,
                     onToggleFloatingHud = toggleFloatingHud,
+                    onOpenNavSearch = { showNavSearchDialog = true },
+                    onToggleRally = controller::toggleRallyCopilot,
                     modifier = Modifier
                         .align(Alignment.CenterEnd)
                         .padding(end = 6.dp),
@@ -265,6 +321,9 @@ fun TacticalHudScreen(
                     terrainEnabled = engineState.terrainOverlayEnabled,
                     weatherEnabled = engineState.weatherOverlayEnabled,
                     floatingHudRunning = floatingHudRunning,
+                    navActive = navigationState.isActive,
+                    rallyEnabled = settings.rally.enabled,
+                    compact = false,
                     onZoomIn = { manualZoomDelta = (manualZoomDelta + 0.7f).coerceAtMost(3.5f) },
                     onZoomOut = { manualZoomDelta = (manualZoomDelta - 0.7f).coerceAtLeast(-3.0f) },
                     onRecenter = {
@@ -274,6 +333,8 @@ fun TacticalHudScreen(
                     onToggleTerrain = controller::toggleTerrainOverlay,
                     onToggleWeather = controller::toggleWeatherOverlay,
                     onToggleFloatingHud = toggleFloatingHud,
+                    onOpenNavSearch = { showNavSearchDialog = true },
+                    onToggleRally = controller::toggleRallyCopilot,
                     modifier = Modifier
                         .align(Alignment.CenterEnd)
                         .padding(end = 8.dp),
@@ -303,8 +364,8 @@ fun TacticalHudScreen(
         Column(
             modifier = Modifier
                 .align(Alignment.TopStart)
-                .padding(start = leftPad, top = topPad, end = 56.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+                .padding(start = leftPad, top = topPad, end = 52.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             val primaryBogey = detectorStatus.activeBogeys.firstOrNull()
             if (primaryBogey != null) {
@@ -316,10 +377,26 @@ fun TacticalHudScreen(
                 )
             }
 
-            // Up to 3 active spatial alert badges with 1-5 severity dots (tap to mute/acknowledge)
+            if (navigationState.isActive || navigationState.isRouting || navigationState.errorMessage != null) {
+                TurnByTurnBanner(
+                    nav = navigationState,
+                    unitMetric = engineState.unitMetric,
+                    onCancel = controller::cancelNavigation,
+                )
+            }
+
+            if (rallyState.active) {
+                RallyPacenoteRibbon(
+                    rally = rallyState,
+                    unitMetric = engineState.unitMetric,
+                )
+            }
+
+            // Active spatial alert badges with 1-5 severity dots (trim when nav+rally active)
+            val maxThreatBadges = if (navigationState.isActive && rallyState.active) 1 else if (navigationState.isActive || rallyState.active) 2 else 3
             val spatialThreats = engineState.activeThreats
                 .filter { it.kind != ThreatKind.RADAR && it.kind != ThreatKind.LASER && !it.acknowledged }
-                .take(3)
+                .take(maxThreatBadges)
             spatialThreats.forEach { threat ->
                 TacticalAlertBadge(
                     threat = threat,
@@ -429,6 +506,98 @@ fun TacticalHudScreen(
                                 },
                                 modifier = Modifier.weight(1f),
                             ) { Text("Shutdown", color = Obsidian.Crimson, fontSize = 11.5.sp) }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 7b. Destination Search & Saved Places Dialog
+        if (showNavSearchDialog) {
+            NavigationSearchDialog(
+                results = searchResults,
+                savedDestinations = settings.navigation.savedDestinations,
+                busy = searchBusy,
+                error = searchError,
+                unitMetric = engineState.unitMetric,
+                navActive = navigationState.isActive,
+                onSearch = controller::searchDestinations,
+                onSelectDestination = { pt, name, sub ->
+                    showNavSearchDialog = false
+                    controller.clearDestinationSearch()
+                    controller.startNavigationTo(pt, name, sub)
+                },
+                onCancelRoute = {
+                    controller.cancelNavigation()
+                    showNavSearchDialog = false
+                },
+                onDismiss = {
+                    showNavSearchDialog = false
+                    controller.clearDestinationSearch()
+                },
+            )
+        }
+
+        // 7c. Long-Press Map Pin Quick Action (Navigate Here OR Preload Offline Region Here)
+        val pin = droppedPin
+        if (pin != null) {
+            Dialog(onDismissRequest = { droppedPin = null }) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = Obsidian.Card,
+                    border = BorderStroke(1.dp, Obsidian.BorderHi),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(Icons.Default.Place, null, tint = Obsidian.Cyan, modifier = Modifier.size(20.dp))
+                            Column {
+                                Text("Map Pin Dropped", color = Obsidian.TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                                Text(
+                                    String.format(Locale.US, "%.5f, %.5f", pin.lat, pin.lon),
+                                    color = Obsidian.TextSecondary,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 11.sp,
+                                )
+                            }
+                        }
+                        Button(
+                            onClick = {
+                                droppedPin = null
+                                controller.startNavigationTo(
+                                    pin,
+                                    "Pinned Location",
+                                    String.format(Locale.US, "%.4f, %.4f", pin.lat, pin.lon),
+                                )
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = Obsidian.Cyan, contentColor = Color.Black),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(Icons.Default.Navigation, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Navigate Here (Turn-by-Turn)", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                droppedPin = null
+                                controller.preloadOfflineRegion(
+                                    name = String.format(Locale.US, "Region %.2f, %.2f", pin.lat, pin.lon),
+                                    center = pin,
+                                    radiusMiles = 20.0,
+                                    maxZoom = 14,
+                                    includeRallyAndPslPack = true,
+                                )
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(Icons.Default.Download, null, tint = Obsidian.Emerald, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Preload Offline Map + Rally Pack (20 mi)", color = Obsidian.Emerald, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
@@ -1080,56 +1249,499 @@ private fun BottomTacticalCard(
 }
 
 @Composable
+private fun TurnByTurnBanner(
+    nav: ActiveNavigationState,
+    unitMetric: Boolean,
+    onCancel: () -> Unit,
+) {
+    if (nav.isRouting) {
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = Color(0xEE071A26),
+            border = BorderStroke(1.2.dp, AccentCyan),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(Icons.Default.Navigation, null, tint = AccentCyan, modifier = Modifier.size(18.dp))
+                Text("Calculating route...", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+        return
+    }
+
+    val errMsg = nav.errorMessage
+    if (errMsg != null && !nav.isActive) {
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = Color(0xEE220C0E),
+            border = BorderStroke(1.dp, AccentRed),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(errMsg, color = AccentRed, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                IconButton(onClick = onCancel, modifier = Modifier.size(24.dp)) {
+                    Icon(Icons.Default.Close, "Dismiss", tint = TextMuted, modifier = Modifier.size(14.dp))
+                }
+            }
+        }
+        return
+    }
+
+    val step = nav.currentStep ?: return
+    val distText = NavigationGuidanceEngine.formatDisplayDistance(nav.distanceToManeuverMeters, unitMetric)
+    val remDistText = NavigationGuidanceEngine.formatDisplayDistance(nav.remainingRouteMeters, unitMetric)
+    val remTimeText = NavigationGuidanceEngine.formatDurationShort(nav.remainingDurationSeconds)
+    val etaFmt = remember { SimpleDateFormat("h:mm a", Locale.US) }
+    val etaText = if (nav.etaEpochMs > 0L) etaFmt.format(Date(nav.etaEpochMs)) else ""
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = Color(0xEE081523),
+        border = BorderStroke(1.4.dp, if (nav.offRoute) AccentAmber else AccentCyan),
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(AccentCyan.copy(alpha = 0.18f))
+                        .border(1.dp, AccentCyan.copy(alpha = 0.65f), RoundedCornerShape(8.dp)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = maneuverIconFor(step.maneuver),
+                        contentDescription = step.instruction,
+                        tint = AccentCyan,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+
+                Column(modifier = Modifier.weight(1f, fill = false)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = distText,
+                            color = AccentCyan,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Black,
+                        )
+                        if (nav.offRoute) {
+                            Text("REROUTING", color = AccentAmber, fontSize = 9.5.sp, fontWeight = FontWeight.ExtraBold)
+                        }
+                    }
+                    Text(
+                        text = step.roadName.ifBlank { step.instruction },
+                        color = TextPrimary,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                IconButton(onClick = onCancel, modifier = Modifier.size(26.dp)) {
+                    Icon(Icons.Default.Close, "End Navigation", tint = TextMuted, modifier = Modifier.size(16.dp))
+                }
+            }
+
+            Row(
+                modifier = Modifier.padding(top = 3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "$remTimeText · $remDistText${if (etaText.isNotBlank()) " · ETA $etaText" else ""}",
+                    color = AccentGreen,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                )
+                nav.nextStep?.let { next ->
+                    Text(
+                        text = "Then: ${next.roadName.ifBlank { next.instruction }}",
+                        color = TextMuted,
+                        fontSize = 9.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RallyPacenoteRibbon(
+    rally: RallyCopilotState,
+    unitMetric: Boolean,
+) {
+    Surface(
+        shape = RoundedCornerShape(11.dp),
+        color = Color(0xE813120B),
+        border = BorderStroke(1.2.dp, AccentAmber.copy(alpha = 0.78f)),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = "RALLY CO-PILOT",
+                    color = AccentAmber,
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = 0.7.sp,
+                )
+                Text(
+                    text = "· ${rally.dataSourceLabel}",
+                    color = TextMuted,
+                    fontSize = 9.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            if (rally.upcomingCallouts.isEmpty()) {
+                Text(
+                    text = "Clear straight ahead — scanning curves, stop signs & intersections",
+                    color = TextMuted,
+                    fontSize = 10.sp,
+                )
+            } else {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    rally.upcomingCallouts.take(3).forEach { call ->
+                        RallyCalloutChip(call, unitMetric)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RallyCalloutChip(call: RallyCallout, unitMetric: Boolean) {
+    val badgeColor = when {
+        call.severityRank >= 5 -> AccentRed
+        call.severityRank >= 4 -> Color(0xFFF97316)
+        call.severityRank >= 3 -> AccentYellow
+        else -> AccentCyan
+    }
+    val distText = NavigationGuidanceEngine.formatDisplayDistance(call.distanceMeters, unitMetric)
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = Color(0xFF0E1624),
+        border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.75f)),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(5.dp))
+                    .background(badgeColor.copy(alpha = 0.22f))
+                    .border(1.dp, badgeColor, RoundedCornerShape(5.dp))
+                    .padding(horizontal = 5.dp, vertical = 2.dp),
+            ) {
+                Text(
+                    text = call.badgeCode,
+                    color = badgeColor,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Black,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
+            Column {
+                Text(
+                    text = distText,
+                    color = TextPrimary,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                )
+                val detail = if (call.category == RallyCalloutCategory.CURVE) {
+                    val rateStr = if (call.turnRateDegPerSec >= 5.0) "${call.turnRateDegPerSec.roundToInt()}°/s" else ""
+                    val modStr = when (call.modifier) {
+                        RallyCurveModifier.TIGHTENS -> "TIGHT"
+                        RallyCurveModifier.OPENS -> "OPEN"
+                        RallyCurveModifier.LONG -> "LONG"
+                        RallyCurveModifier.NONE -> call.radiusMeters?.let { "R${it.roundToInt()}m" }.orEmpty()
+                    }
+                    listOf(rateStr, modStr).filter { it.isNotBlank() }.joinToString(" · ")
+                } else {
+                    call.title.take(14)
+                }
+                if (detail.isNotBlank()) {
+                    Text(
+                        text = detail,
+                        color = if (call.modifier == RallyCurveModifier.TIGHTENS) AccentRed else TextMuted,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NavigationSearchDialog(
+    results: List<SearchPlaceResult>,
+    savedDestinations: List<SavedDestination>,
+    busy: Boolean,
+    error: String?,
+    unitMetric: Boolean,
+    navActive: Boolean,
+    onSearch: (String) -> Unit,
+    onSelectDestination: (GeoPoint, String, String) -> Unit,
+    onCancelRoute: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var query by remember { mutableStateOf("") }
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = Obsidian.Card,
+            border = BorderStroke(1.dp, Obsidian.BorderHi),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier
+                    .padding(14.dp)
+                    .heightIn(max = 420.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text("Turn-by-Turn Navigation", color = Obsidian.TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (navActive) {
+                            OutlinedButton(
+                                onClick = onCancelRoute,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                modifier = Modifier.height(28.dp),
+                            ) {
+                                Text("End Route", color = Obsidian.Crimson, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                        IconButton(onClick = onDismiss, modifier = Modifier.size(28.dp)) {
+                            Icon(Icons.Default.Close, "Close", tint = Obsidian.TextSecondary, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        placeholder = { Text("Search address, road, or POI...", fontSize = 12.sp) },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Button(
+                        onClick = { onSearch(query) },
+                        enabled = !busy && query.trim().length >= 2,
+                        colors = ButtonDefaults.buttonColors(containerColor = Obsidian.Cyan, contentColor = Color.Black),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    ) {
+                        Icon(Icons.Default.Search, null, modifier = Modifier.size(18.dp))
+                    }
+                }
+
+                if (busy) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = Obsidian.Cyan)
+                }
+                if (!error.isNullOrBlank()) {
+                    Text(error, color = Obsidian.Amber, fontSize = 11.sp)
+                }
+
+                if (results.isNotEmpty()) {
+                    Text("SEARCH RESULTS", color = Obsidian.Cyan, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.8.sp)
+                    results.forEach { place ->
+                        Surface(
+                            onClick = { onSelectDestination(GeoPoint(place.lat, place.lon), place.name, place.subtitle) },
+                            shape = RoundedCornerShape(10.dp),
+                            color = Obsidian.Tile,
+                            border = BorderStroke(1.dp, Obsidian.Border),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(Icons.Default.Place, null, tint = Obsidian.Cyan, modifier = Modifier.size(18.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(place.name, color = Obsidian.TextPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    if (place.subtitle.isNotBlank()) {
+                                        Text(place.subtitle, color = Obsidian.TextSecondary, fontSize = 10.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                                place.distanceMeters?.let { dm ->
+                                    Text(
+                                        NavigationGuidanceEngine.formatDisplayDistance(dm, unitMetric),
+                                        color = Obsidian.Cyan,
+                                        fontSize = 10.5.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (savedDestinations.isNotEmpty()) {
+                    Text("RECENT & SAVED", color = Obsidian.TextSecondary, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.8.sp)
+                    savedDestinations.take(6).forEach { saved ->
+                        Surface(
+                            onClick = { onSelectDestination(GeoPoint(saved.lat, saved.lon), saved.name, saved.subtitle) },
+                            shape = RoundedCornerShape(10.dp),
+                            color = Obsidian.Tile,
+                            border = BorderStroke(1.dp, Obsidian.Border),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(Icons.Default.Navigation, null, tint = Obsidian.Emerald, modifier = Modifier.size(16.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(saved.name, color = Obsidian.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    if (saved.subtitle.isNotBlank()) {
+                                        Text(saved.subtitle, color = Obsidian.TextSecondary, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Text(
+                    "Tip: Long-press anywhere on the map to navigate directly or preload an offline region there.",
+                    color = Obsidian.TextSecondary,
+                    fontSize = 10.5.sp,
+                )
+            }
+        }
+    }
+}
+
+private fun maneuverIconFor(m: NavManeuverType) = when (m) {
+    NavManeuverType.LEFT -> Icons.Default.TurnLeft
+    NavManeuverType.SHARP_LEFT -> Icons.Default.TurnSharpLeft
+    NavManeuverType.SLIGHT_LEFT -> Icons.Default.TurnSlightLeft
+    NavManeuverType.RIGHT -> Icons.Default.TurnRight
+    NavManeuverType.SHARP_RIGHT -> Icons.Default.TurnSharpRight
+    NavManeuverType.SLIGHT_RIGHT -> Icons.Default.TurnSlightRight
+    NavManeuverType.U_TURN_LEFT, NavManeuverType.U_TURN_RIGHT -> Icons.Default.UTurnLeft
+    NavManeuverType.ROUNDABOUT -> Icons.Default.RoundaboutLeft
+    NavManeuverType.MERGE_LEFT, NavManeuverType.MERGE_RIGHT, NavManeuverType.MERGE -> Icons.Default.Merge
+    NavManeuverType.RAMP_LEFT -> Icons.Default.RampLeft
+    NavManeuverType.RAMP_RIGHT -> Icons.Default.RampRight
+    NavManeuverType.FORK_LEFT -> Icons.Default.ForkLeft
+    NavManeuverType.FORK_RIGHT -> Icons.Default.ForkRight
+    NavManeuverType.ARRIVE -> Icons.Default.Flag
+    else -> Icons.Default.Straight
+}
+
+@Composable
 private fun RightMapControlStrip(
     freePanMode: Boolean,
     terrainEnabled: Boolean,
     weatherEnabled: Boolean,
     floatingHudRunning: Boolean,
+    navActive: Boolean,
+    rallyEnabled: Boolean,
+    compact: Boolean,
     onZoomIn: () -> Unit,
     onZoomOut: () -> Unit,
     onRecenter: () -> Unit,
     onToggleTerrain: () -> Unit,
     onToggleWeather: () -> Unit,
     onToggleFloatingHud: () -> Unit,
+    onOpenNavSearch: () -> Unit,
+    onToggleRally: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        SmallMapButton(onClick = onZoomIn) {
-            Icon(Icons.Default.Add, "Zoom In", tint = TextPrimary, modifier = Modifier.size(20.dp))
+    val btnSize = if (compact) 33.dp else 37.dp
+    val iconSize = if (compact) 17.dp else 19.dp
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 6.dp)) {
+        SmallMapButton(onClick = onOpenNavSearch, highlight = navActive, sizeDp = btnSize) {
+            Icon(
+                Icons.Default.Navigation,
+                "Navigation",
+                tint = if (navActive) AccentCyan else TextPrimary,
+                modifier = Modifier.size(iconSize),
+            )
         }
-        SmallMapButton(onClick = onZoomOut) {
-            Icon(Icons.Default.Remove, "Zoom Out", tint = TextPrimary, modifier = Modifier.size(20.dp))
+        SmallMapButton(onClick = onToggleRally, highlight = rallyEnabled, accent = AccentAmber, sizeDp = btnSize) {
+            Icon(
+                Icons.Default.Route,
+                "Rally Co-Pilot",
+                tint = if (rallyEnabled) AccentAmber else TextMuted,
+                modifier = Modifier.size(iconSize),
+            )
         }
-        SmallMapButton(onClick = onRecenter, highlight = freePanMode) {
+        SmallMapButton(onClick = onZoomIn, sizeDp = btnSize) {
+            Icon(Icons.Default.Add, "Zoom In", tint = TextPrimary, modifier = Modifier.size(iconSize))
+        }
+        SmallMapButton(onClick = onZoomOut, sizeDp = btnSize) {
+            Icon(Icons.Default.Remove, "Zoom Out", tint = TextPrimary, modifier = Modifier.size(iconSize))
+        }
+        SmallMapButton(onClick = onRecenter, highlight = freePanMode, sizeDp = btnSize) {
             Icon(
                 Icons.Default.MyLocation,
                 "Recenter",
                 tint = if (freePanMode) AccentCyan else TextPrimary,
-                modifier = Modifier.size(20.dp),
+                modifier = Modifier.size(iconSize),
             )
         }
-        SmallMapButton(onClick = onToggleTerrain, highlight = terrainEnabled) {
+        SmallMapButton(onClick = onToggleTerrain, highlight = terrainEnabled, accent = AccentGreen, sizeDp = btnSize) {
             Icon(
                 Icons.Default.Terrain,
                 "3D Terrain",
                 tint = if (terrainEnabled) AccentGreen else TextMuted,
-                modifier = Modifier.size(20.dp),
+                modifier = Modifier.size(iconSize),
             )
         }
-        SmallMapButton(onClick = onToggleWeather, highlight = weatherEnabled) {
+        SmallMapButton(onClick = onToggleWeather, highlight = weatherEnabled, sizeDp = btnSize) {
             Icon(
                 Icons.Default.WaterDrop,
                 "Weather Radar",
                 tint = if (weatherEnabled) AccentCyan else TextMuted,
-                modifier = Modifier.size(20.dp),
+                modifier = Modifier.size(iconSize),
             )
         }
-        SmallMapButton(onClick = onToggleFloatingHud, highlight = floatingHudRunning) {
+        SmallMapButton(onClick = onToggleFloatingHud, highlight = floatingHudRunning, accent = AccentAmber, sizeDp = btnSize) {
             Icon(
                 Icons.Default.Layers,
                 "Floating HUD",
                 tint = if (floatingHudRunning) AccentAmber else TextMuted,
-                modifier = Modifier.size(20.dp),
+                modifier = Modifier.size(iconSize),
             )
         }
     }
@@ -1139,14 +1751,16 @@ private fun RightMapControlStrip(
 private fun SmallMapButton(
     onClick: () -> Unit,
     highlight: Boolean = false,
+    accent: Color = AccentCyan,
+    sizeDp: androidx.compose.ui.unit.Dp = 38.dp,
     content: @Composable () -> Unit,
 ) {
     Surface(
         onClick = onClick,
-        modifier = Modifier.size(38.dp),
-        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier.size(sizeDp),
+        shape = RoundedCornerShape(9.dp),
         color = PanelBg,
-        border = BorderStroke(1.dp, if (highlight) AccentCyan else PanelBorder),
+        border = BorderStroke(1.dp, if (highlight) accent else PanelBorder),
     ) {
         Box(contentAlignment = Alignment.Center) { content() }
     }

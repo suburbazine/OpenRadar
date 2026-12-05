@@ -59,6 +59,8 @@ class PriorityAudioRouter(context: Context) {
 
     @Volatile
     private var ttsReady = false
+    @Volatile
+    private var lastCriticalAlertMs = 0L
     private var tts: TextToSpeech? = null
     private var activeDuckFocus: AudioFocusRequest? = null
 
@@ -114,7 +116,36 @@ class PriorityAudioRouter(context: Context) {
                 unitMetric = unitMetric,
             ) ?: continue
             playPlan(plan)
+            if (threat.severity == com.openradar.core.engine.model.ThreatSeverity.CRITICAL) {
+                lastCriticalAlertMs = nowMs
+            }
             break
+        }
+    }
+
+    /**
+     * Speaks a Navigation turn-by-turn instruction or Rally Co-Pilot pacenote without
+     * ever preempting an active critical radar/laser warning.
+     */
+    fun speakGuidance(text: String, urgent: Boolean = false, nowMs: Long = System.currentTimeMillis()) {
+        if (muted || audioSettings.masterMuted || !audioSettings.ttsEnabled || !ttsReady) return
+        if (text.isBlank()) return
+        // Critical radar/laser warnings always keep top audio priority for 2.5 seconds
+        if ((nowMs - lastCriticalAlertMs) < 2_500L) return
+
+        val attrs = buildAudioAttributes(audioSettings.streamMode)
+        scope.launch {
+            if (urgent && audioSettings.duckMusicOnCritical) {
+                acquireDuckFocus(attrs)
+            }
+            val utteranceId = UUID.randomUUID().toString()
+            tts?.setAudioAttributes(attrs)
+            val queueMode = if (urgent) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+            tts?.speak(text, queueMode, null, utteranceId)
+            if (urgent && audioSettings.duckMusicOnCritical) {
+                mainHandler.removeCallbacks(releaseFocusFailsafe)
+                mainHandler.postDelayed(releaseFocusFailsafe, 4_500L)
+            }
         }
     }
 

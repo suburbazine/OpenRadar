@@ -3,6 +3,9 @@ package com.openradar.app.engine
 import android.content.Context
 import android.os.SystemClock
 import com.openradar.app.BuildConfig
+import com.openradar.app.navigation.CarPlayHudBridge
+import com.openradar.app.offline.OfflineDownloadProgress
+import com.openradar.app.offline.OfflineMapRegionManager
 import com.openradar.app.update.ApkUpdateManager
 import com.openradar.core.audio.PriorityAudioRouter
 import com.openradar.core.data.ManifestLoadState
@@ -10,6 +13,11 @@ import com.openradar.core.data.ManifestRepository
 import com.openradar.core.data.adsb.AdsbAircraftProvider
 import com.openradar.core.data.cameras.ExCamCameraLoader
 import com.openradar.core.data.crowdsourced.CrowdsourcedAlertProvider
+import com.openradar.core.data.navigation.NavigationDataRepository
+import com.openradar.core.data.offline.OfflineRegionPackMeta
+import com.openradar.core.data.offline.OfflineRegionPackStore
+import com.openradar.core.data.rally.RallyCorridorData
+import com.openradar.core.data.rally.RallyCorridorProvider
 import com.openradar.core.data.roads.RoadsAndCamerasProvider
 import com.openradar.core.data.settings.SettingsRepository
 import com.openradar.core.data.update.GitHubReleaseUpdater
@@ -25,12 +33,22 @@ import com.openradar.core.engine.model.KinematicPose
 import com.openradar.core.engine.model.MILE_TO_METERS
 import com.openradar.core.engine.model.ThreatKind
 import com.openradar.core.engine.model.ThreatSeverity
+import com.openradar.core.engine.navigation.ActiveNavigationState
+import com.openradar.core.engine.navigation.NavigationGuidanceEngine
+import com.openradar.core.engine.navigation.SearchPlaceResult
+import com.openradar.core.engine.rally.RallyCopilotState
+import com.openradar.core.engine.rally.RallyPacenoteEngine
+import com.openradar.core.engine.rally.RallyRoadSegment
+import com.openradar.core.engine.rally.RallyRoadSign
+import com.openradar.core.engine.rally.RallySignKind
 import com.openradar.core.engine.risk.RiskScoreEstimator
 import com.openradar.core.engine.settings.AlertHistoryEntry
 import com.openradar.core.engine.settings.DetectorDriverMode
+import com.openradar.core.engine.settings.DrivingMode
 import com.openradar.core.engine.settings.FrequencyRule
 import com.openradar.core.engine.settings.LocalSightingRecord
 import com.openradar.core.engine.settings.OpenRadarSettings
+import com.openradar.core.engine.settings.SavedDestination
 import com.openradar.core.engine.settings.ThemeMode
 import com.openradar.core.engine.settings.UnitSystem
 import com.openradar.core.engine.settings.WeatherSettings
@@ -88,12 +106,20 @@ class RadarEngineController(private val appContext: Context) {
     val interpolator = KinematicInterpolator()
     val lockoutStore = GpsLockoutStore(File(appContext.filesDir, "gps_lockouts.json"))
 
+    val offlinePackStore = OfflineRegionPackStore(File(appContext.filesDir, "offline_regions"))
+    val offlineMapManager = OfflineMapRegionManager(appContext, offlinePackStore)
+
     private val arbitrator = HybridGpsArbitrator()
-    private val roadsAndCamerasProvider = RoadsAndCamerasProvider()
+    private val roadsAndCamerasProvider = RoadsAndCamerasProvider(offlinePackStore = offlinePackStore)
     private val adsbProvider = AdsbAircraftProvider()
     private val crowdsourcedProvider = CrowdsourcedAlertProvider()
     private val weatherTileResolver = WeatherTileResolver()
     private val releaseUpdater = GitHubReleaseUpdater()
+    private val navigationRepository = NavigationDataRepository(File(appContext.filesDir, "active_route_cache.json"))
+    private val navigationGuidance = NavigationGuidanceEngine()
+    private val rallyCorridorProvider = RallyCorridorProvider(offlineStore = offlinePackStore)
+    private val rallyPacenoteEngine = RallyPacenoteEngine()
+    private val carPlayHudBridge = CarPlayHudBridge(appContext)
 
     private val standaloneDriver = StandaloneDetectorDriver()
     private val unidenDriver = UnidenBleDriver(
@@ -152,8 +178,31 @@ class RadarEngineController(private val appContext: Context) {
     private val _updateState = MutableStateFlow<UpdateState>(UpdateState.Idle)
     val updateState: StateFlow<UpdateState> = _updateState.asStateFlow()
 
+    private val _navigationState = MutableStateFlow(ActiveNavigationState())
+    val navigationState: StateFlow<ActiveNavigationState> = _navigationState.asStateFlow()
+
+    private val _rallyState = MutableStateFlow(RallyCopilotState())
+    val rallyState: StateFlow<RallyCopilotState> = _rallyState.asStateFlow()
+
+    private val _searchResults = MutableStateFlow<List<SearchPlaceResult>>(emptyList())
+    val searchResults: StateFlow<List<SearchPlaceResult>> = _searchResults.asStateFlow()
+
+    private val _searchBusy = MutableStateFlow(false)
+    val searchBusy: StateFlow<Boolean> = _searchBusy.asStateFlow()
+
+    private val _searchError = MutableStateFlow<String?>(null)
+    val searchError: StateFlow<String?> = _searchError.asStateFlow()
+
+    val offlineRegions: StateFlow<List<OfflineRegionPackMeta>> = offlineMapManager.regions
+    val offlineDownloadProgress: StateFlow<OfflineDownloadProgress> = offlineMapManager.progress
+
     private var startupUpdateChecked = false
     private var updateJob: Job? = null
+    private var navRouteJob: Job? = null
+    private var searchJob: Job? = null
+
+    @Volatile private var liveRallyCorridor: RallyCorridorData = RallyCorridorData("Standby", emptyList(), emptyList())
+    @Volatile private var lastNavRallyEvalMs: Long = 0L
 
     // Cached live feed records for deterministic ThreatFusionEngine execution
     @Volatile private var livePmTilesCameras: List<FixedCameraRecord> = emptyList()
@@ -189,6 +238,21 @@ class RadarEngineController(private val appContext: Context) {
 
     init {
         applySettingsToSubsystems(settingsRepository.settings.value, initial = true)
+
+        // Restore cached active route across quick ignition-off pit stops (< 4h old)
+        navigationRepository.loadCachedRoute()?.let { cached ->
+            if ((System.currentTimeMillis() - cached.createdAtMs) < 4 * 3_600_000L) {
+                navigationGuidance.startRoute(cached)
+                _navigationState.value = ActiveNavigationState(
+                    route = cached,
+                    currentStep = cached.steps.getOrNull(1) ?: cached.steps.firstOrNull(),
+                    nextStep = cached.steps.getOrNull(2),
+                    remainingRouteMeters = cached.totalDistanceMeters,
+                    remainingDurationSeconds = cached.totalDurationSeconds,
+                    etaEpochMs = System.currentTimeMillis() + (cached.totalDurationSeconds * 1000.0).toLong(),
+                )
+            }
+        }
 
         scope.launch {
             settingsRepository.settings.collect { cfg ->
@@ -364,6 +428,175 @@ class RadarEngineController(private val appContext: Context) {
         standaloneDriver.stop()
         adsbProvider.disconnectWebSocket()
         crowdsourcedProvider.unregisterExternalPluginReceiver()
+        carPlayHudBridge.clear(settings.value.navigation.autoNaviBroadcastEnabled)
+    }
+
+    // =========================================================================
+    // Navigation, Rally Co-Pilot, CarPlay HUD Bridge & Offline Region Actions
+    // =========================================================================
+
+    fun setDrivingMode(mode: DrivingMode) {
+        val rallyOn = mode == DrivingMode.RALLY_COPILOT || mode == DrivingMode.NAV_AND_RALLY
+        updateSettings { cfg ->
+            cfg.copy(
+                navigation = cfg.navigation.copy(drivingMode = mode),
+                rally = cfg.rally.copy(enabled = rallyOn),
+            )
+        }
+        if (!rallyOn) {
+            rallyPacenoteEngine.reset()
+            _rallyState.value = RallyCopilotState(active = false)
+        } else {
+            refreshRallyCorridorAsync()
+        }
+    }
+
+    fun toggleRallyCopilot() {
+        val currentlyOn = settings.value.rally.enabled
+        val hasNav = _navigationState.value.isActive
+        val nextMode = when {
+            !currentlyOn && hasNav -> DrivingMode.NAV_AND_RALLY
+            !currentlyOn -> DrivingMode.RALLY_COPILOT
+            hasNav -> DrivingMode.NAVIGATION
+            else -> DrivingMode.RADAR_ONLY
+        }
+        setDrivingMode(nextMode)
+    }
+
+    fun searchDestinations(query: String) {
+        searchJob?.cancel()
+        val trimmed = query.trim()
+        if (trimmed.length < 2) {
+            _searchResults.value = emptyList()
+            _searchError.value = null
+            _searchBusy.value = false
+            return
+        }
+        searchJob = scope.launch(Dispatchers.IO) {
+            _searchBusy.value = true
+            _searchError.value = null
+            val res = navigationRepository.searchPlaces(trimmed, _engineState.value.pose?.position)
+            res.onSuccess { list ->
+                _searchResults.value = list
+                if (list.isEmpty()) _searchError.value = "No matches found for \"$trimmed\""
+            }.onFailure { err ->
+                _searchError.value = err.message ?: "Destination search failed"
+            }
+            _searchBusy.value = false
+        }
+    }
+
+    fun clearDestinationSearch() {
+        searchJob?.cancel()
+        _searchResults.value = emptyList()
+        _searchError.value = null
+        _searchBusy.value = false
+    }
+
+    fun startNavigationTo(destination: GeoPoint, name: String, subtitle: String = "") {
+        if (!destination.isValid()) return
+        navRouteJob?.cancel()
+
+        // Persist in recent saved destinations list
+        val entry = SavedDestination(
+            id = "${(destination.lat * 1e4).roundToInt()}_${(destination.lon * 1e4).roundToInt()}",
+            name = name.ifBlank { "Dropped Pin" },
+            subtitle = subtitle,
+            lat = destination.lat,
+            lon = destination.lon,
+            lastUsedMs = System.currentTimeMillis(),
+        )
+        updateSettings { cfg ->
+            val updated = (listOf(entry) + cfg.navigation.savedDestinations.filterNot { it.id == entry.id }).take(12)
+            val nextMode = if (cfg.rally.enabled) DrivingMode.NAV_AND_RALLY else DrivingMode.NAVIGATION
+            cfg.copy(navigation = cfg.navigation.copy(drivingMode = nextMode, savedDestinations = updated))
+        }
+
+        val origin = _engineState.value.pose?.position?.takeIf { it.isValid() }
+            ?: GeoPoint(39.9612, -82.9988) // Fallback if no GPS lock yet
+        val osrmBase = settings.value.navigation.osrmBaseUrl
+
+        navRouteJob = scope.launch(Dispatchers.IO) {
+            _navigationState.update { it.copy(isRouting = true, errorMessage = null, arrived = false) }
+            val res = navigationRepository.fetchDrivingRoute(
+                origin = origin,
+                destination = destination,
+                destinationName = entry.name,
+                destinationSubtitle = subtitle,
+                osrmBaseUrl = osrmBase,
+            )
+            res.onSuccess { route ->
+                navigationGuidance.startRoute(route)
+                val metric = settings.value.display.unitSystem == UnitSystem.METRIC
+                val firstUpdate = navigationGuidance.onPositionUpdate(
+                    pos = origin,
+                    speedMps = _engineState.value.pose?.speedMps ?: 0.0,
+                    unitMetric = metric,
+                )
+                _navigationState.value = firstUpdate.state
+                val navCfg = settings.value.navigation
+                carPlayHudBridge.update(
+                    navState = firstUpdate.state,
+                    unitMetric = metric,
+                    bridgeEnabled = navCfg.carPlayHudBridgeEnabled,
+                    autoNaviBroadcastEnabled = navCfg.autoNaviBroadcastEnabled,
+                )
+                if (navCfg.voiceGuidanceEnabled) {
+                    val distStr = NavigationGuidanceEngine.formatSpokenDistance(route.totalDistanceMeters, metric)
+                    val firstInstr = firstUpdate.state.currentStep?.instruction.orEmpty()
+                    audioRouter.speakGuidance("Route to ${route.destinationName}, $distStr. $firstInstr", urgent = false)
+                }
+            }.onFailure { err ->
+                _navigationState.update {
+                    it.copy(isRouting = false, errorMessage = err.message ?: "Unable to calculate route")
+                }
+            }
+        }
+    }
+
+    fun cancelNavigation() {
+        navRouteJob?.cancel()
+        navigationGuidance.clearRoute()
+        navigationRepository.saveCachedRoute(null)
+        _navigationState.value = ActiveNavigationState()
+        carPlayHudBridge.clear(settings.value.navigation.autoNaviBroadcastEnabled)
+        updateSettings { cfg ->
+            val nextMode = if (cfg.rally.enabled) DrivingMode.RALLY_COPILOT else DrivingMode.RADAR_ONLY
+            cfg.copy(navigation = cfg.navigation.copy(drivingMode = nextMode))
+        }
+    }
+
+    fun preloadOfflineRegion(
+        name: String,
+        center: GeoPoint,
+        radiusMiles: Double,
+        maxZoom: Int,
+        includeRallyAndPslPack: Boolean,
+    ) {
+        val styleUri = manifestRepository.state.value.manifest.basemap.styleNightUrl
+        offlineMapManager.preloadRegion(
+            name = name,
+            center = center,
+            radiusMiles = radiusMiles,
+            maxZoom = maxZoom,
+            includeRallyAndPslPack = includeRallyAndPslPack,
+            styleUri = styleUri,
+        )
+    }
+
+    fun cancelOfflineDownload() = offlineMapManager.cancelActiveDownload()
+
+    fun deleteOfflineRegion(regionId: String) = offlineMapManager.deleteRegion(regionId)
+
+    private fun refreshRallyCorridorAsync() {
+        val pos = _engineState.value.pose?.position ?: return
+        if (!pos.isValid()) return
+        scope.launch(Dispatchers.IO) {
+            liveRallyCorridor = rallyCorridorProvider.fetchCorridor(pos)
+            _engineState.value.pose?.let { p ->
+                evaluateNavigationAndRally(p, force = true)
+            }
+        }
     }
 
     fun muteDetector() {
@@ -563,6 +796,10 @@ class RadarEngineController(private val appContext: Context) {
                 )
 
                 if (tick % 25 == 0) {
+                    // Provide synthetic twisty backroad + stop sign + intersection when Rally mode is enabled in Demo!
+                    if (settings.value.rally.enabled) {
+                        liveRallyCorridor = buildDemoRallyCorridor(pos, heading)
+                    }
                     val phase = (tick / 25) % 16
                     val simBogeys = if (phase in 4..9) {
                         val strength = (phase - 2).coerceIn(2, 7)
@@ -680,6 +917,14 @@ class RadarEngineController(private val appContext: Context) {
             refreshWeatherUrlAsync(forceRefresh = false)
         } else if (initial) {
             lastWeatherResolveKey = wxKey
+        }
+
+        if (!cfg.rally.enabled && _rallyState.value.active) {
+            rallyPacenoteEngine.reset()
+            _rallyState.value = RallyCopilotState(active = false)
+        }
+        if (!cfg.navigation.carPlayHudBridgeEnabled) {
+            carPlayHudBridge.clear(cfg.navigation.autoNaviBroadcastEnabled)
         }
 
         // 6. Resolve Theme (Manual or Astronomical Sunrise/Sunset)
@@ -885,6 +1130,7 @@ class RadarEngineController(private val appContext: Context) {
             }
             if (sampled != null) {
                 recomputeThreatFusion(sampled.position, sampled.bearingDeg, force = false)
+                evaluateNavigationAndRally(sampled, force = false)
             }
         } else {
             interpolator.updateHealth(result.health)
@@ -984,6 +1230,10 @@ class RadarEngineController(private val appContext: Context) {
                             _resolvedWeatherTileUrl.value = resolved.tileUrl
                         }
 
+                        if (tick % 3 == 0 && settings.value.rally.enabled) {
+                            liveRallyCorridor = rallyCorridorProvider.fetchCorridor(pose.position)
+                        }
+
                         recomputeThreatFusion(pose.position, pose.bearingDeg, force = true)
                     }
                 }
@@ -991,6 +1241,99 @@ class RadarEngineController(private val appContext: Context) {
                 delay(2_000L)
             }
         }
+    }
+
+    private fun evaluateNavigationAndRally(pose: KinematicPose, force: Boolean) {
+        val nowMs = System.currentTimeMillis()
+        if (!force && (nowMs - lastNavRallyEvalMs) < 450L) return
+        lastNavRallyEvalMs = nowMs
+
+        val cfg = settings.value
+        val metric = cfg.display.unitSystem == UnitSystem.METRIC
+
+        // 1. Active Turn-by-Turn Navigation evaluation + CarPlay HUD Bridge update
+        val currentNav = _navigationState.value
+        val activeRoute = currentNav.route
+        var routeAheadPts: List<GeoPoint>? = null
+        if (activeRoute != null && !currentNav.arrived) {
+            val res = navigationGuidance.onPositionUpdate(
+                pos = pose.position,
+                speedMps = pose.speedMps,
+                unitMetric = metric,
+                nowMs = nowMs,
+            )
+            _navigationState.value = res.state
+            routeAheadPts = res.state.route?.geometry
+
+            val ann = res.announcement
+            if (ann != null && cfg.navigation.voiceGuidanceEnabled) {
+                audioRouter.speakGuidance(ann.spokenText, urgent = ann.urgent, nowMs = nowMs)
+            }
+            carPlayHudBridge.update(
+                navState = res.state,
+                unitMetric = metric,
+                bridgeEnabled = cfg.navigation.carPlayHudBridgeEnabled,
+                autoNaviBroadcastEnabled = cfg.navigation.autoNaviBroadcastEnabled,
+                nowMs = nowMs,
+            )
+            if (res.shouldReroute && cfg.navigation.autoRerouteEnabled) {
+                startNavigationTo(activeRoute.destination, activeRoute.destinationName, activeRoute.destinationSubtitle)
+            }
+        }
+
+        // 2. Rally Co-Pilot curvature, turn rate, intersection & stop-sign evaluation
+        if (cfg.rally.enabled) {
+            val corridor = liveRallyCorridor
+            val eval = rallyPacenoteEngine.evaluate(
+                driverPos = pose.position,
+                driverBearingDeg = pose.bearingDeg,
+                speedMps = pose.speedMps,
+                routeAheadPoints = routeAheadPts,
+                corridorSegments = corridor.segments,
+                corridorSigns = corridor.signs,
+                settings = cfg.rally,
+                unitMetric = metric,
+                dataSourceLabel = corridor.sourceLabel,
+                nowMs = nowMs,
+            )
+            _rallyState.value = eval.state
+            eval.voiceCallout?.let { call ->
+                audioRouter.speakGuidance(call.spokenText, urgent = call.urgent, nowMs = nowMs)
+            }
+        }
+    }
+
+    private fun buildDemoRallyCorridor(origin: GeoPoint, headingDeg: Double): RallyCorridorData {
+        // Synthesizes a 900m twisty backroad ahead with Left 3 -> Right 2 tightens + Stop Sign + Crossroads
+        val pts = ArrayList<GeoPoint>(76)
+        var cur = origin
+        var hdg = headingDeg
+        pts.add(cur)
+        for (i in 1..75) {
+            val turnStep = when (i) {
+                in 14..24 -> -6.5  // Left 3 curve (~65 deg sweep)
+                in 34..46 -> 8.2   // Right 2 tightens (~98 deg sweep)
+                in 55..62 -> -4.5  // Left 4 sweep
+                else -> 0.0
+            }
+            hdg = (hdg + turnStep + 360.0) % 360.0
+            cur = cur.offsetBy(12.0, hdg)
+            pts.add(cur)
+        }
+        val mainWay = RallyRoadSegment(
+            id = 9001L,
+            name = "Hocking Hills Demo Stage",
+            highway = "secondary",
+            maxSpeedMps = 24.59,
+            points = pts,
+        )
+        val stopPos = pts[50]
+        val xrdPos = pts[29]
+        val signs = listOf(
+            RallyRoadSign("demo_xrd", RallySignKind.INTERSECTION, xrdPos, "SR-374"),
+            RallyRoadSign("demo_stop", RallySignKind.STOP_SIGN, stopPos, "Stop"),
+        )
+        return RallyCorridorData("Demo Rally Stage", listOf(mainWay), signs)
     }
 
     private fun loadExCamAsync(path: String) {

@@ -1,5 +1,6 @@
 package com.openradar.core.engine.model
 
+import kotlinx.serialization.Serializable
 import kotlin.math.PI
 import kotlin.math.asin
 import kotlin.math.atan2
@@ -13,6 +14,7 @@ const val MPS_TO_MPH = 2.2369362920544
 const val MPS_TO_KPH = 3.6
 const val MILE_TO_METERS = 1_609.344
 
+@Serializable
 data class GeoPoint(
     val lat: Double,
     val lon: Double,

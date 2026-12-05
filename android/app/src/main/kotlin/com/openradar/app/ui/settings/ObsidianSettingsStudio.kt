@@ -31,11 +31,13 @@ import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.GpsFixed
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Map
 import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.Navigation
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Refresh
@@ -79,6 +81,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.openradar.app.BuildConfig
 import com.openradar.app.engine.RadarEngineController
+import com.openradar.app.offline.OfflineDownloadProgress
+import com.openradar.app.offline.OfflineMapRegionManager
 import com.openradar.app.ui.obsidian.AnchoredVerticalScrollColumn
 import com.openradar.app.ui.obsidian.Obsidian
 import com.openradar.app.ui.obsidian.ObsidianChipSelector
@@ -91,13 +95,19 @@ import com.openradar.app.ui.obsidian.ObsidianSectionCard
 import com.openradar.app.ui.obsidian.ObsidianSliderRow
 import com.openradar.app.ui.obsidian.ObsidianStatusPill
 import com.openradar.app.ui.obsidian.ObsidianToggleRow
+import com.openradar.core.data.offline.OfflineRegionPackMeta
 import com.openradar.core.data.update.UpdateState
 import com.openradar.core.data.weather.ResolvedWeatherTiles
 import com.openradar.core.data.weather.WeatherTileResolver
+import com.openradar.core.engine.model.GeoPoint
 import com.openradar.core.engine.model.GpsHealthState
+import com.openradar.core.engine.navigation.ActiveNavigationState
+import com.openradar.core.engine.navigation.NavigationGuidanceEngine
+import com.openradar.core.engine.rally.RallyCopilotState
 import com.openradar.core.engine.settings.AudioStreamMode
 import com.openradar.core.engine.settings.BackButtonAction
 import com.openradar.core.engine.settings.DetectorDriverMode
+import com.openradar.core.engine.settings.DrivingMode
 import com.openradar.core.engine.settings.FrequencyRule
 import com.openradar.core.engine.settings.FrequencyRuleAction
 import com.openradar.core.engine.settings.RainbowWeatherLayer
@@ -123,6 +133,8 @@ private enum class SettingsCategory(
 ) {
     DISPLAY("MAP & DISPLAY", "Display & Theme", "Auto sun, units, tilt, rings & pill offset", Icons.Default.Map, Obsidian.Cyan),
     OVERLAYS("MAP & DISPLAY", "Overlays & Risk", "3D terrain, weather, heatmap & risk gauge", Icons.Default.Layers, Obsidian.Teal),
+    NAV_RALLY("NAVIGATION & RALLY", "Navigation & Rally", "Turn-by-turn, CarPlay HUD & WRC co-pilot", Icons.Default.Navigation, Obsidian.Cyan),
+    OFFLINE("NAVIGATION & RALLY", "Offline Regions", "Preload maps, 3D buildings, PSL & rally roads", Icons.Default.Download, Obsidian.Emerald),
     ALERTS("RADAR & ALERTS", "Alerts & Filters", "Activation speed, ranges, cameras & aircraft", Icons.Default.NotificationsActive, Obsidian.Orange),
     DETECTORS("RADAR & ALERTS", "Radar Detectors", "Uniden R8/R4/R9, Valentine V1G2 & rules", Icons.Default.Radar, Obsidian.Crimson),
     LOCKOUTS("RADAR & ALERTS", "GPS Lockouts", "Auto-learn thresholds & lockout manager", Icons.Default.Lock, Obsidian.Amber),
@@ -163,6 +175,10 @@ fun ObsidianSettingsStudio(
     val updateState by controller.updateState.collectAsState()
     val weatherResolution by controller.weatherResolution.collectAsState()
     val weatherRefreshing by controller.weatherRefreshing.collectAsState()
+    val navigationState by controller.navigationState.collectAsState()
+    val rallyState by controller.rallyState.collectAsState()
+    val offlineRegions by controller.offlineRegions.collectAsState()
+    val offlineProgress by controller.offlineDownloadProgress.collectAsState()
 
     var activeCategory by rememberSaveable { mutableStateOf(SettingsCategory.DISPLAY) }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
@@ -238,6 +254,17 @@ fun ObsidianSettingsStudio(
                 ObsidianDrawerSectionLabel(groupName)
                 items.forEach { cat ->
                     val badge = when (cat) {
+                        SettingsCategory.NAV_RALLY -> when {
+                            navigationState.isActive && rallyState.active -> "BOTH"
+                            navigationState.isActive -> "NAV"
+                            rallyState.active -> "RALLY"
+                            else -> null
+                        }
+                        SettingsCategory.OFFLINE -> when {
+                            offlineProgress.active -> "${(offlineProgress.fraction * 100f).roundToInt()}%"
+                            offlineRegions.isNotEmpty() -> "${offlineRegions.size}"
+                            else -> null
+                        }
                         SettingsCategory.LOCKOUTS -> if (lockoutCount > 0) "$lockoutCount" else null
                         SettingsCategory.DETECTORS -> if (detectorStatus.connectionState == DetectorConnectionState.CONNECTED) "LINK" else null
                         SettingsCategory.AUTOMATION -> when (updateState) {
@@ -332,6 +359,19 @@ fun ObsidianSettingsStudio(
                         weatherRefreshing = weatherRefreshing,
                         manifestWeatherIsRainbow = manifestState.manifest.weather?.type.equals(WeatherTileResolver.TYPE_RAINBOW_AI, ignoreCase = true) ||
                             manifestState.manifest.weather?.urlTemplate?.contains("api.rainbow.ai", ignoreCase = true) == true,
+                    )
+                    SettingsCategory.NAV_RALLY -> NavigationAndRallyPane(
+                        controller = controller,
+                        settings = settings,
+                        navState = navigationState,
+                        rallyState = rallyState,
+                    )
+                    SettingsCategory.OFFLINE -> OfflineRegionsPane(
+                        controller = controller,
+                        engineState = engineState,
+                        navState = navigationState,
+                        regions = offlineRegions,
+                        progress = offlineProgress,
                     )
                     SettingsCategory.ALERTS -> AlertsAndFiltersPane(controller, settings)
                     SettingsCategory.DETECTORS -> RadarDetectorsPane(controller, settings, detectorStatus)
@@ -1530,6 +1570,444 @@ private fun ProfilesAndAutomationPane(
                             Text("${entry.subtitle} · ${entry.speedMph} mph", color = Obsidian.TextSecondary, fontSize = 10.sp)
                         }
                         Text(timeFmt.format(Date(entry.timestampMs)), color = Obsidian.TextMuted, fontFamily = FontFamily.Monospace, fontSize = 10.sp)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NavigationAndRallyPane(
+    controller: RadarEngineController,
+    settings: com.openradar.core.engine.settings.OpenRadarSettings,
+    navState: ActiveNavigationState,
+    rallyState: RallyCopilotState,
+) {
+    val nav = settings.navigation
+    val rally = settings.rally
+    val metric = settings.display.unitSystem == UnitSystem.METRIC
+
+    val modeLabel = when (nav.drivingMode) {
+        DrivingMode.RADAR_ONLY -> "Radar Only"
+        DrivingMode.NAVIGATION -> "Turn-by-Turn"
+        DrivingMode.RALLY_COPILOT -> "Rally Co-Pilot"
+        DrivingMode.NAV_AND_RALLY -> "Nav + Rally"
+    }
+
+    ObsidianHeroStrip(
+        title = "Navigation & Rally Co-Pilot",
+        subtitle = "Active Mode: $modeLabel · Rally Source: ${rallyState.dataSourceLabel}",
+        accent = Obsidian.Cyan,
+        trailing = {
+            ObsidianStatusPill(
+                label = if (navState.isActive) "NAV ACTIVE" else if (rallyState.active) "RALLY ON" else "STANDBY",
+                color = if (navState.isActive) Obsidian.Cyan else if (rallyState.active) Obsidian.Amber else Obsidian.TextSecondary,
+            )
+        },
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            ObsidianMetricTile(
+                label = "Active Route",
+                value = navState.route?.destinationName?.take(18) ?: "None",
+                modifier = Modifier.weight(1f),
+                valueColor = if (navState.isActive) Obsidian.Cyan else Obsidian.TextMuted,
+            )
+            ObsidianMetricTile(
+                label = "CarPlay HUD Hook",
+                value = if (nav.carPlayHudBridgeEnabled) "Armed" else "Off",
+                modifier = Modifier.weight(1f),
+                valueColor = if (nav.carPlayHudBridgeEnabled) Obsidian.Emerald else Obsidian.TextMuted,
+            )
+            ObsidianMetricTile(
+                label = "Upcoming Notes",
+                value = "${rallyState.upcomingCallouts.size}",
+                modifier = Modifier.weight(1f),
+                valueColor = if (rallyState.upcomingCallouts.isNotEmpty()) Obsidian.Amber else Obsidian.TextPrimary,
+            )
+        }
+    }
+
+    ObsidianSectionCard(accentBarColor = Obsidian.Cyan) {
+        ObsidianChipSelector(
+            label = "Driving Mode",
+            options = listOf(
+                DrivingMode.RADAR_ONLY to "Radar Only",
+                DrivingMode.NAVIGATION to "Turn-by-Turn",
+                DrivingMode.RALLY_COPILOT to "Rally Co-Pilot",
+                DrivingMode.NAV_AND_RALLY to "Nav + Rally",
+            ),
+            selected = nav.drivingMode,
+            accent = Obsidian.Cyan,
+        ) { mode ->
+            controller.setDrivingMode(mode)
+        }
+
+        val activeRoute = navState.route
+        if (navState.isActive && activeRoute != null) {
+            HorizontalDivider(color = Obsidian.Border)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(activeRoute.destinationName, color = Obsidian.TextPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        "${NavigationGuidanceEngine.formatDisplayDistance(navState.remainingRouteMeters, metric)} · ${NavigationGuidanceEngine.formatDurationShort(navState.remainingDurationSeconds)}",
+                        color = Obsidian.Emerald,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+                OutlinedButton(onClick = controller::cancelNavigation) {
+                    Text("End Route", color = Obsidian.Crimson, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+    }
+
+    var osrmDraft by remember(nav.osrmBaseUrl) { mutableStateOf(nav.osrmBaseUrl) }
+    ObsidianCollapsibleCard(
+        title = "Turn-by-Turn & CarPlay HUD Bridge",
+        subtitle = "Emits CATEGORY_NAVIGATION HUD notification, Tbox TBT broadcast & Android Auto Trip",
+        accent = Obsidian.Cyan,
+    ) {
+        ObsidianToggleRow(
+            title = "Voice Turn-by-Turn Guidance",
+            subtitle = "Spoken distance milestones & turn calls (yields to critical Ka/Laser alerts)",
+            checked = nav.voiceGuidanceEnabled,
+            accent = Obsidian.Cyan,
+        ) { on -> controller.updateSettings { it.copy(navigation = it.navigation.copy(voiceGuidanceEnabled = on)) } }
+
+        ObsidianToggleRow(
+            title = "CarPlay / Cluster HUD Bridge",
+            subtitle = "Mirrors live turn arrows, distances & ETA to CarPlay HUD notification listeners & Android Auto clusters",
+            checked = nav.carPlayHudBridgeEnabled,
+            accent = Obsidian.Emerald,
+        ) { on -> controller.updateSettings { it.copy(navigation = it.navigation.copy(carPlayHudBridgeEnabled = on)) } }
+
+        ObsidianToggleRow(
+            title = "Tbox Automotive TBT Broadcast",
+            subtitle = "Sends AUTONAVI_STANDARD_BROADCAST_SEND (KEY_TYPE=10001) for Carlinkit/Lito CarPlay HUD daemons",
+            checked = nav.autoNaviBroadcastEnabled,
+            accent = Obsidian.Emerald,
+        ) { on -> controller.updateSettings { it.copy(navigation = it.navigation.copy(autoNaviBroadcastEnabled = on)) } }
+
+        ObsidianToggleRow(
+            title = "Automatic Off-Route Recalculation",
+            subtitle = "Recalculates via OSRM if > 65 m off route for 4 seconds",
+            checked = nav.autoRerouteEnabled,
+            accent = Obsidian.Cyan,
+        ) { on -> controller.updateSettings { it.copy(navigation = it.navigation.copy(autoRerouteEnabled = on)) } }
+
+        HorizontalDivider(color = Obsidian.Border)
+        OutlinedTextField(
+            value = osrmDraft,
+            onValueChange = { osrmDraft = it },
+            label = { Text("OSRM Router Base URL", fontSize = 11.sp) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedButton(
+            onClick = {
+                val cleaned = osrmDraft.trim().ifBlank { "https://router.project-osrm.org" }
+                controller.updateSettings { it.copy(navigation = it.navigation.copy(osrmBaseUrl = cleaned)) }
+            },
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text("Save Router URL", color = Obsidian.Cyan, fontSize = 12.sp) }
+    }
+
+    ObsidianCollapsibleCard(
+        title = "Rally Co-Pilot Pacenotes",
+        subtitle = "WRC 1–6 curve grading, live turn rate (°/s), stop signs & intersections",
+        accent = Obsidian.Amber,
+    ) {
+        ObsidianToggleRow(
+            title = "Enable Rally Co-Pilot",
+            subtitle = "Analyzes road curvature ahead from offline packs, live OSM corridors, or active route",
+            checked = rally.enabled,
+            accent = Obsidian.Amber,
+        ) { on ->
+            val hasNav = navState.isActive
+            val nextMode = when {
+                on && hasNav -> DrivingMode.NAV_AND_RALLY
+                on -> DrivingMode.RALLY_COPILOT
+                hasNav -> DrivingMode.NAVIGATION
+                else -> DrivingMode.RADAR_ONLY
+            }
+            controller.setDrivingMode(nextMode)
+        }
+
+        ObsidianToggleRow(
+            title = "Spoken WRC Co-Driver Callouts",
+            subtitle = "Calls curves, modifiers (Tightens/Opens/Long), and chained 'into' corners",
+            checked = rally.voiceCalloutsEnabled,
+            accent = Obsidian.Amber,
+        ) { on -> controller.updateSettings { it.copy(rally = it.rally.copy(voiceCalloutsEnabled = on)) } }
+
+        ObsidianToggleRow(
+            title = "Call Out Live Turn Rate (°/s)",
+            subtitle = "Speaks corner yaw rate at current speed (e.g. 'Left 3 tightens, 19 degrees per second')",
+            checked = rally.speakTurnRateDegPerSec,
+            accent = Obsidian.Amber,
+        ) { on -> controller.updateSettings { it.copy(rally = it.rally.copy(speakTurnRateDegPerSec = on)) } }
+
+        ObsidianToggleRow(
+            title = "Call Advisory Corner Entry Speed",
+            subtitle = "Announces target entry speed based on curve radius & lateral-G setting",
+            checked = rally.speakAdvisorySpeed,
+            accent = Obsidian.Cyan,
+        ) { on -> controller.updateSettings { it.copy(rally = it.rally.copy(speakAdvisorySpeed = on)) } }
+
+        ObsidianToggleRow(
+            title = "Call Stop Signs Ahead",
+            subtitle = "High-priority caution callout + closer reminder for upcoming stop signs",
+            checked = rally.callStopSigns,
+            accent = Obsidian.Crimson,
+        ) { on -> controller.updateSettings { it.copy(rally = it.rally.copy(callStopSigns = on)) } }
+
+        ObsidianToggleRow(
+            title = "Call Yield Signs, Signals & Rail Crossings",
+            subtitle = "Announces yield signs, traffic lights, and railroad crossings ahead",
+            checked = rally.callYieldAndSignals,
+            accent = Obsidian.Orange,
+        ) { on -> controller.updateSettings { it.copy(rally = it.rally.copy(callYieldAndSignals = on)) } }
+
+        ObsidianToggleRow(
+            title = "Call Intersections, T-Junctions & Roundabouts",
+            subtitle = "Detects crossing roads & junctions along your road ahead",
+            checked = rally.callIntersections,
+            accent = Obsidian.Amber,
+        ) { on -> controller.updateSettings { it.copy(rally = it.rally.copy(callIntersections = on)) } }
+
+        ObsidianSliderRow(
+            title = "Speed-Adaptive Lead Time",
+            subtitle = "How many seconds ahead the co-driver calls upcoming corners & signs",
+            valueLabel = String.format(Locale.US, "%.1f s", rally.lookaheadSeconds),
+            value = rally.lookaheadSeconds,
+            range = 4f..12f,
+            accent = Obsidian.Amber,
+        ) { v -> controller.updateSettings { it.copy(rally = it.rally.copy(lookaheadSeconds = v)) } }
+
+        ObsidianSliderRow(
+            title = "Curve Sensitivity (Max WRC Grade)",
+            subtitle = "1 = Hairpins/Acute only · 5 = Fast sweepers · 6 = All gentle bends",
+            valueLabel = "Grade 1–${rally.maxCalloutGrade}",
+            value = rally.maxCalloutGrade.toFloat(),
+            range = 1f..6f,
+            steps = 4,
+            accent = Obsidian.Amber,
+        ) { v -> controller.updateSettings { it.copy(rally = it.rally.copy(maxCalloutGrade = v.roundToInt().coerceIn(1, 6))) } }
+
+        ObsidianSliderRow(
+            title = "Target Cornering Lateral G",
+            subtitle = "Calibrates advisory corner speeds (0.30g Touring ↔ 0.55g Sport)",
+            valueLabel = String.format(Locale.US, "%.2fg", rally.targetLateralG),
+            value = rally.targetLateralG,
+            range = 0.30f..0.55f,
+            accent = Obsidian.Cyan,
+        ) { v -> controller.updateSettings { it.copy(rally = it.rally.copy(targetLateralG = v)) } }
+    }
+}
+
+@Composable
+private fun OfflineRegionsPane(
+    controller: RadarEngineController,
+    engineState: com.openradar.core.engine.model.EngineState,
+    navState: ActiveNavigationState,
+    regions: List<OfflineRegionPackMeta>,
+    progress: OfflineDownloadProgress,
+) {
+    val totalBytes = regions.sumOf { it.totalSizeBytes }
+    val totalRoads = regions.sumOf { it.roadCount }
+
+    ObsidianHeroStrip(
+        title = "Offline Regions & Map Preloader",
+        subtitle = "Preload MapLibre vector tiles, 3D buildings, Posted Speed Limits & Rally road/sign packs for zero-signal areas",
+        accent = Obsidian.Emerald,
+        trailing = {
+            ObsidianStatusPill(
+                label = if (progress.active) "DOWNLOADING" else "${regions.size} PACKS",
+                color = if (progress.active) Obsidian.Amber else Obsidian.Emerald,
+            )
+        },
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            ObsidianMetricTile("Saved Regions", "${regions.size}", Modifier.weight(1f), Obsidian.Emerald)
+            ObsidianMetricTile("Storage Used", OfflineMapRegionManager.formatBytes(totalBytes), Modifier.weight(1f), Obsidian.Cyan)
+            ObsidianMetricTile("Offline Roads", "$totalRoads", Modifier.weight(1f), Obsidian.Amber)
+        }
+    }
+
+    var regionName by remember { mutableStateOf("Local Area") }
+    var centerMode by remember { mutableStateOf("GPS") } // GPS, DEST, CUSTOM
+    var customLat by remember { mutableStateOf("39.4614") } // Default Hocking Hills OH example
+    var customLon by remember { mutableStateOf("-82.5356") }
+    var radiusMiles by remember { mutableStateOf(20.0) }
+    var maxZoom by remember { mutableStateOf(14) }
+    var includeRallyPack by remember { mutableStateOf(true) }
+
+    val resolvedCenter: GeoPoint? = when (centerMode) {
+        "GPS" -> engineState.pose?.position?.takeIf { it.isValid() }
+        "DEST" -> navState.route?.destination?.takeIf { it.isValid() }
+        else -> {
+            val la = customLat.trim().toDoubleOrNull()
+            val lo = customLon.trim().toDoubleOrNull()
+            if (la != null && lo != null) GeoPoint(la, lo).takeIf { it.isValid() } else null
+        }
+    }
+
+    ObsidianSectionCard(accentBarColor = Obsidian.Emerald) {
+        Text("Preload New Offline Region", color = Obsidian.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
+
+        OutlinedTextField(
+            value = regionName,
+            onValueChange = { regionName = it },
+            label = { Text("Region Name (e.g. Hocking Hills, Tail of the Dragon)", fontSize = 11.sp) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+
+        ObsidianChipSelector(
+            label = "Region Center",
+            options = listOf(
+                "GPS" to "Current GPS",
+                "DEST" to "Active Destination",
+                "CUSTOM" to "Custom Lat/Lon",
+            ),
+            selected = centerMode,
+            accent = Obsidian.Emerald,
+        ) { centerMode = it }
+
+        if (centerMode == "CUSTOM") {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = customLat,
+                    onValueChange = { customLat = it },
+                    label = { Text("Latitude", fontSize = 11.sp) },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+                OutlinedTextField(
+                    value = customLon,
+                    onValueChange = { customLon = it },
+                    label = { Text("Longitude", fontSize = 11.sp) },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        } else {
+            val coordNote = resolvedCenter?.let {
+                String.format(Locale.US, "Center: %.4f, %.4f", it.lat, it.lon)
+            } ?: if (centerMode == "DEST") "No active navigation destination — switch to Current GPS or Custom." else "Waiting for GPS lock — switch to Custom Lat/Lon or enable Demo Mode."
+            Text(coordNote, color = if (resolvedCenter != null) Obsidian.Emerald else Obsidian.Amber, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+        }
+
+        ObsidianChipSelector(
+            label = "Coverage Radius",
+            options = listOf(10.0 to "10 mi", 20.0 to "20 mi", 35.0 to "35 mi", 50.0 to "50 mi"),
+            selected = radiusMiles,
+            accent = Obsidian.Cyan,
+        ) { radiusMiles = it }
+
+        ObsidianChipSelector(
+            label = "Vector Map Detail",
+            options = listOf(14 to "z8–z14 (Standard)", 15 to "z8–z15 (+ 3D Detail)"),
+            selected = maxZoom,
+            accent = Obsidian.Cyan,
+        ) { maxZoom = it }
+
+        ObsidianToggleRow(
+            title = "Include Offline Roads, Speed Limits & Stop Signs Pack",
+            subtitle = "Caches OSM road polylines, maxspeed signs, stop/yield signs & intersections for zero-signal Rally Co-Pilot",
+            checked = includeRallyPack,
+            accent = Obsidian.Emerald,
+        ) { includeRallyPack = it }
+
+        if (progress.active) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(progress.stageLabel, color = Obsidian.Cyan, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                LinearProgressIndicator(
+                    progress = { progress.fraction.coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth(),
+                    color = Obsidian.Emerald,
+                )
+                OutlinedButton(onClick = controller::cancelOfflineDownload, modifier = Modifier.fillMaxWidth()) {
+                    Text("Cancel Download", color = Obsidian.Crimson, fontSize = 11.5.sp)
+                }
+            }
+        } else {
+            progress.errorMessage?.let { err ->
+                Text(err, color = Obsidian.Crimson, fontSize = 11.5.sp)
+            }
+            progress.finishedMessage?.let { ok ->
+                Text(ok, color = Obsidian.Emerald, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+            }
+            Button(
+                onClick = {
+                    val ctr = resolvedCenter ?: return@Button
+                    controller.preloadOfflineRegion(
+                        name = regionName,
+                        center = ctr,
+                        radiusMiles = radiusMiles,
+                        maxZoom = maxZoom,
+                        includeRallyAndPslPack = includeRallyPack,
+                    )
+                },
+                enabled = resolvedCenter != null,
+                colors = ButtonDefaults.buttonColors(containerColor = Obsidian.Emerald, contentColor = Color(0xFF031A0D)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Icon(Icons.Default.Download, null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Preload Offline Region Now", fontWeight = FontWeight.Bold)
+            }
+        }
+
+        Text(
+            "Tip: You can also long-press any point on the live map and tap 'Preload Offline Map + Rally Pack'.",
+            color = Obsidian.TextSecondary,
+            fontSize = 10.5.sp,
+        )
+    }
+
+    ObsidianCollapsibleCard(
+        title = "Saved Offline Regions (${regions.size})",
+        subtitle = "Cached MapLibre SQLite tiles + local road/PSL/stop-sign packs",
+        accent = Obsidian.Emerald,
+    ) {
+        if (regions.isEmpty()) {
+            Text("No offline regions downloaded yet. Preload a region above before driving into zero-signal areas.", color = Obsidian.TextSecondary, fontSize = 11.5.sp)
+        } else {
+            regions.forEach { reg ->
+                Surface(
+                    color = Obsidian.Tile,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, Obsidian.Border),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(reg.name, color = Obsidian.TextPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+                            Text(
+                                "${reg.radiusMiles.roundToInt()} mi · z${reg.minZoom}–z${reg.maxZoom} · ${OfflineMapRegionManager.formatBytes(reg.totalSizeBytes)}",
+                                color = Obsidian.Cyan,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.5.sp,
+                            )
+                            Text(
+                                "${reg.mapTileCount} map tiles · ${if (reg.hasRallyPack) "${reg.roadCount} roads, ${reg.signCount} signs/stops" else "map tiles only"}",
+                                color = Obsidian.TextSecondary,
+                                fontSize = 10.sp,
+                            )
+                        }
+                        IconButton(onClick = { controller.deleteOfflineRegion(reg.id) }, modifier = Modifier.size(32.dp)) {
+                            Icon(Icons.Default.Delete, "Delete region", tint = Obsidian.Crimson, modifier = Modifier.size(18.dp))
+                        }
                     }
                 }
             }

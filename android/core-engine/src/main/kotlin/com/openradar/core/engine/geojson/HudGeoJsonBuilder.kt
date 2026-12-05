@@ -3,6 +3,8 @@ package com.openradar.core.engine.geojson
 import com.openradar.core.engine.model.GeoPoint
 import com.openradar.core.engine.model.KinematicPose
 import com.openradar.core.engine.model.MapThreat
+import com.openradar.core.engine.rally.RallyCallout
+import com.openradar.core.engine.rally.RallyCalloutCategory
 import java.util.Locale
 
 /**
@@ -74,6 +76,56 @@ object HudGeoJsonBuilder {
             sb.append(jsonQuote(threat.severity.name))
             sb.append(""","title":""")
             sb.append(jsonQuote(threat.title))
+            sb.append("}}")
+        }
+        sb.append("]}")
+        return sb.toString()
+    }
+
+    fun buildLineStringGeoJson(points: List<GeoPoint>): String {
+        if (points.size < 2) return """{"type":"FeatureCollection","features":[]}"""
+        val sb = StringBuilder(points.size * 24 + 96)
+        sb.append("""{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"LineString","coordinates":[""")
+        points.forEachIndexed { idx, pt ->
+            if (idx > 0) sb.append(',')
+            sb.append('[')
+            sb.append(String.format(Locale.US, "%.6f,%.6f", pt.lon, pt.lat))
+            sb.append(']')
+        }
+        sb.append("]}}]}")
+        return sb.toString()
+    }
+
+    fun buildDestinationPinGeoJson(dest: GeoPoint?, label: String = ""): String {
+        if (dest == null || !dest.isValid()) return """{"type":"FeatureCollection","features":[]}"""
+        return String.format(
+            Locale.US,
+            """{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[%.6f,%.6f]},"properties":{"label":%s}}]}""",
+            dest.lon,
+            dest.lat,
+            jsonQuote(label),
+        )
+    }
+
+    fun buildRallyCalloutsGeoJson(callouts: List<RallyCallout>): String {
+        if (callouts.isEmpty()) return """{"type":"FeatureCollection","features":[]}"""
+        val sb = StringBuilder(callouts.size * 140 + 64)
+        sb.append("""{"type":"FeatureCollection","features":[""")
+        callouts.forEachIndexed { idx, c ->
+            if (idx > 0) sb.append(',')
+            val tier = when {
+                c.category == RallyCalloutCategory.SIGN_OR_JUNCTION && c.severityRank >= 5 -> "STOP"
+                c.severityRank >= 5 -> "CRITICAL"
+                c.severityRank >= 4 -> "HIGH"
+                c.severityRank >= 3 -> "MEDIUM"
+                else -> "LOW"
+            }
+            sb.append("""{"type":"Feature","geometry":{"type":"Point","coordinates":[""")
+            sb.append(String.format(Locale.US, "%.6f,%.6f", c.position.lon, c.position.lat))
+            sb.append("""]},"properties":{"badge":""")
+            sb.append(jsonQuote(c.badgeCode))
+            sb.append(""","tier":""")
+            sb.append(jsonQuote(tier))
             sb.append("}}")
         }
         sb.append("]}")

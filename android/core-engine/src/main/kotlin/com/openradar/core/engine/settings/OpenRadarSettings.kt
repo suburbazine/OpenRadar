@@ -235,6 +235,49 @@ data class WeatherSettings(
 )
 
 @Serializable
+enum class DrivingMode {
+    RADAR_ONLY,
+    NAVIGATION,
+    RALLY_COPILOT,
+    NAV_AND_RALLY,
+}
+
+@Serializable
+data class SavedDestination(
+    val id: String,
+    val name: String,
+    val subtitle: String = "",
+    val lat: Double,
+    val lon: Double,
+    val lastUsedMs: Long = 0L,
+)
+
+@Serializable
+data class NavigationSettings(
+    val drivingMode: DrivingMode = DrivingMode.RADAR_ONLY,
+    val voiceGuidanceEnabled: Boolean = true,
+    val carPlayHudBridgeEnabled: Boolean = true,
+    val autoNaviBroadcastEnabled: Boolean = true,
+    val autoRerouteEnabled: Boolean = true,
+    val osrmBaseUrl: String = "https://router.project-osrm.org",
+    val savedDestinations: List<SavedDestination> = emptyList(),
+)
+
+@Serializable
+data class RallyCopilotSettings(
+    val enabled: Boolean = false,
+    val voiceCalloutsEnabled: Boolean = true,
+    val speakTurnRateDegPerSec: Boolean = true,
+    val speakAdvisorySpeed: Boolean = false,
+    val callStopSigns: Boolean = true,
+    val callYieldAndSignals: Boolean = true,
+    val callIntersections: Boolean = true,
+    val lookaheadSeconds: Float = 7.5f, // Scales callout lead distance with vehicle speed
+    val maxCalloutGrade: Int = 5, // 1=only sharpest, 6=all gentle sweeps
+    val targetLateralG: Float = 0.40f, // Used for corner advisory speed calculation
+)
+
+@Serializable
 data class AutomationSettings(
     val directRaceBoxBleEnabled: Boolean = true,
     val autoStartOnBluetooth: Boolean = false,
@@ -290,6 +333,8 @@ data class OpenRadarSettings(
     val detector: DetectorSettings = DetectorSettings(),
     val audio: AudioSettings = AudioSettings(),
     val weather: WeatherSettings = WeatherSettings(),
+    val navigation: NavigationSettings = NavigationSettings(),
+    val rally: RallyCopilotSettings = RallyCopilotSettings(),
     val automation: AutomationSettings = AutomationSettings(),
     val profiles: List<SettingsProfile> = defaultProfiles(),
 ) {
