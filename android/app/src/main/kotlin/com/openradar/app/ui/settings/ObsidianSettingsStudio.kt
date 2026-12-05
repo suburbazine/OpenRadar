@@ -1647,7 +1647,12 @@ private fun AudioAndHapticsPane(
         ObsidianToggleRow("Dynamic Proximity / Signal Beeper", "Continuous pulsing tone accelerating with RD signal strength 1–8", au.dynamicBeeperEnabled, Obsidian.Crimson) { on ->
             controller.updateSettings { it.copy(audio = it.audio.copy(dynamicBeeperEnabled = on)) }
         }
-        ObsidianToggleRow("Duck Music on Critical Alerts", "Transiently lower Spotify/radio during Laser, Ka, close Police & Patrol Aircraft", au.duckMusicOnCritical, Obsidian.Violet) { on ->
+        ObsidianToggleRow(
+            "Duck Music via Android AudioFocus",
+            "Lower Spotify/media during alerts & Co-Pilot (turn OFF if using CarPlay AltAudio hardware ducking)",
+            au.duckMusicOnCritical,
+            Obsidian.Violet,
+        ) { on ->
             controller.updateSettings { it.copy(audio = it.audio.copy(duckMusicOnCritical = on)) }
         }
         ObsidianToggleRow("Voice Announcements (TTS)", "Spoken threat alerts via Android Text-to-Speech", au.ttsEnabled, Obsidian.Violet) { on ->

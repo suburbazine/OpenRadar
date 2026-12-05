@@ -346,7 +346,7 @@ class PriorityAudioRouter(context: Context) {
                 if (speechGeneration.get() != gen || muted || audioSettings.masterMuted) return@withLock
                 val liveCfg = audioSettings
                 val liveAttrs = buildAudioAttributes(liveCfg.streamMode)
-                val needFocus = liveCfg.streamMode == AudioStreamMode.NAVIGATION || liveCfg.duckMusicOnCritical
+                val needFocus = liveCfg.duckMusicOnCritical
                 if (needFocus) {
                     val newlyAcquired = acquireDuckFocus(liveAttrs, liveCfg.streamMode)
                     if (newlyAcquired && liveCfg.streamMode == AudioStreamMode.NAVIGATION) {
@@ -384,7 +384,7 @@ class PriorityAudioRouter(context: Context) {
         )
         val attrs = buildAudioAttributes(cfg.streamMode)
         scope.launch {
-            val needFocus = cfg.streamMode == AudioStreamMode.NAVIGATION
+            val needFocus = cfg.streamMode == AudioStreamMode.NAVIGATION && cfg.duckMusicOnCritical
             if (needFocus) {
                 val newlyAcquired = acquireDuckFocus(attrs, cfg.streamMode)
                 if (newlyAcquired) delay(NAV_CHANNEL_WARMUP_MS)
@@ -418,7 +418,7 @@ class PriorityAudioRouter(context: Context) {
         val seg = policy.planDynamicBeep(maxUnmutedStrength, isCriticalBand, nowMs, cfg) ?: return
         val attrs = buildAudioAttributes(cfg.streamMode)
         scope.launch {
-            val needFocus = cfg.streamMode == AudioStreamMode.NAVIGATION
+            val needFocus = cfg.streamMode == AudioStreamMode.NAVIGATION && cfg.duckMusicOnCritical
             if (needFocus) {
                 val newlyAcquired = acquireDuckFocus(attrs, cfg.streamMode)
                 if (newlyAcquired) delay(NAV_CHANNEL_WARMUP_MS)
@@ -477,8 +477,8 @@ class PriorityAudioRouter(context: Context) {
                 }
                 val liveCfg = audioSettings
                 val liveAttrs = buildAudioAttributes(liveCfg.streamMode)
-                val needFocus = liveCfg.streamMode == AudioStreamMode.NAVIGATION ||
-                    plan.priority == AlertAudioPriority.CRITICAL_DUCK
+                val needFocus = liveCfg.duckMusicOnCritical &&
+                    (liveCfg.streamMode == AudioStreamMode.NAVIGATION || plan.priority == AlertAudioPriority.CRITICAL_DUCK)
                 if (needFocus) {
                     val newlyAcquired = acquireDuckFocus(liveAttrs, liveCfg.streamMode)
                     if (newlyAcquired && liveCfg.streamMode == AudioStreamMode.NAVIGATION) {
