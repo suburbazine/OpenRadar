@@ -279,6 +279,13 @@ data class RallyCopilotSettings(
 )
 
 @Serializable
+data class VoiceSettings(
+    val handsFreeWakeWordEnabled: Boolean = false,
+    val wakePhrase: String = "Hey Radar",
+    val preferOfflineRecognition: Boolean = true,
+)
+
+@Serializable
 data class SabreSettings(
     val enabled: Boolean = true,
     val selectedPackageName: String = "",
@@ -356,6 +363,7 @@ data class OpenRadarSettings(
     val navigation: NavigationSettings = NavigationSettings(),
     val rally: RallyCopilotSettings = RallyCopilotSettings(),
     val sabre: SabreSettings = SabreSettings(),
+    val voice: VoiceSettings = VoiceSettings(),
     val automation: AutomationSettings = AutomationSettings(),
     val profiles: List<SettingsProfile> = defaultProfiles(),
 ) {

@@ -108,6 +108,10 @@ fun LockstepMapSurface(
     var loadedStyleUri by remember { mutableStateOf<String?>(null) }
     var styleReadyNonce by remember { mutableStateOf(0) }
     var lastThreatsSig by remember { mutableStateOf("") }
+    var activeWeatherSourceId by remember { mutableStateOf<String?>(null) }
+    var lastPuckSig by remember { mutableStateOf("") }
+    var lastRingsSig by remember { mutableStateOf("") }
+    var lastCamSig by remember { mutableStateOf("") }
 
     val mapView = remember {
         MapView(context).apply {
@@ -164,7 +168,7 @@ fun LockstepMapSurface(
             style.getLayer(LAYER_BUILDINGS_3D)?.setProperties(
                 PropertyFactory.visibility(if (latestState.buildings3dEnabled) Property.VISIBLE else Property.NONE),
             )
-            installHudLayers(
+            activeWeatherSourceId = installHudLayers(
                 style = style,
                 darkTheme = latestState.darkTheme,
                 terrainEnabled = latestState.terrainOverlayEnabled,
@@ -185,11 +189,15 @@ fun LockstepMapSurface(
             style.getSourceAs<GeoJsonSource>(SRC_RALLY_CALLOUTS)
                 ?.setGeoJson(HudGeoJsonBuilder.buildRallyCalloutsGeoJson(latestRallyCallouts))
             lastThreatsSig = ""
+            lastPuckSig = ""
+            lastRingsSig = ""
+            lastCamSig = ""
             styleReadyNonce++
         }
     }
 
-    // Hot-swap Weather Radar source & layer in-place whenever snapshot, provider, zoom, or toggle changes
+    // Hot-swap Weather Radar source & layer in-place with a fresh source ID so MapLibre
+    // always fetches & repaints updated radar frames even while completely parked!
     LaunchedEffect(
         mapLibreMap,
         styleReadyNonce,
@@ -197,15 +205,18 @@ fun LockstepMapSurface(
         weatherTileUrl,
         weatherMaxZoom,
     ) {
-        val st = mapLibreMap?.style ?: return@LaunchedEffect
+        val map = mapLibreMap ?: return@LaunchedEffect
+        val st = map.style ?: return@LaunchedEffect
         if (!st.isFullyLoaded) return@LaunchedEffect
-        syncWeatherLayer(
+        activeWeatherSourceId = syncWeatherLayer(
             style = st,
+            previousSourceId = activeWeatherSourceId,
             weatherEnabled = engineState.weatherOverlayEnabled,
             weatherUrl = weatherTileUrl,
             weatherMaxZoom = weatherMaxZoom,
             weatherOpacity = latestWeatherOpacity,
         )
+        map.triggerRepaint()
     }
 
     // Update Navigation route polyline & destination pin live on GPU
@@ -265,21 +276,33 @@ fun LockstepMapSurface(
                         onFreePanChanged(false)
                     }
 
-                    // 1. Update GPU Driver Car Puck
-                    style.getSourceAs<GeoJsonSource>(SRC_DRIVER_PUCK)
-                        ?.setGeoJson(HudGeoJsonBuilder.buildDriverPuckFeature(pose))
-
-                    // 2. Update GPU Concentric Range Rings in-place
-                    val ringsGeoJson = if (state.showRangeRings) {
-                        HudGeoJsonBuilder.buildRangeRingsGeoJson(
-                            center = pose.position,
-                            radiiMeters = state.rangeRingDistancesMeters,
-                            segments = 64,
-                        )
-                    } else {
-                        """{"type":"FeatureCollection","features":[]}"""
+                    // 1. Update GPU Driver Car Puck only when pose moves or rotates (avoids parked GL thrash)
+                    val puckSig = "${(pose.position.lat * 1e6).toLong()}|${(pose.position.lon * 1e6).toLong()}|${(pose.bearingDeg * 10).toInt()}"
+                    if (puckSig != lastPuckSig) {
+                        lastPuckSig = puckSig
+                        style.getSourceAs<GeoJsonSource>(SRC_DRIVER_PUCK)
+                            ?.setGeoJson(HudGeoJsonBuilder.buildDriverPuckFeature(pose))
                     }
-                    style.getSourceAs<GeoJsonSource>(SRC_RANGE_RINGS)?.setGeoJson(ringsGeoJson)
+
+                    // 2. Update GPU Concentric Range Rings only when position or ring config changes
+                    val ringsSig = if (state.showRangeRings) {
+                        "${(pose.position.lat * 1e5).toLong()}|${(pose.position.lon * 1e5).toLong()}|${state.rangeRingDistancesMeters}"
+                    } else {
+                        "OFF"
+                    }
+                    if (ringsSig != lastRingsSig) {
+                        lastRingsSig = ringsSig
+                        val ringsGeoJson = if (state.showRangeRings) {
+                            HudGeoJsonBuilder.buildRangeRingsGeoJson(
+                                center = pose.position,
+                                radiiMeters = state.rangeRingDistancesMeters,
+                                segments = 64,
+                            )
+                        } else {
+                            """{"type":"FeatureCollection","features":[]}"""
+                        }
+                        style.getSourceAs<GeoJsonSource>(SRC_RANGE_RINGS)?.setGeoJson(ringsGeoJson)
+                    }
 
                     // 3. Update GPU Threats layer only when threat list changes
                     val sig = state.activeThreats.joinToString("|") {
@@ -291,7 +314,8 @@ fun LockstepMapSurface(
                             ?.setGeoJson(HudGeoJsonBuilder.buildThreatsGeoJson(state.activeThreats))
                     }
 
-                    // 4. Solve True Visible-Viewport Camera & apply in a SINGLE GPU call
+                    // 4. Solve True Visible-Viewport Camera & apply ONLY when camera actually changed
+                    // (Prevents 60 FPS jumpTo() spam while parked, which stalls MapLibre raster weather tile fetches!)
                     if (!freePanMode && mapView.width > 0 && mapView.height > 0) {
                         val insetsPx = SafeInsetsPx(
                             left = layout.leftInsetDp * density,
@@ -314,18 +338,22 @@ fun LockstepMapSurface(
                             ),
                         )
 
-                        map.cameraPosition = CameraPosition.Builder()
-                            .target(LatLng(solved.target.lat, solved.target.lon))
-                            .zoom(solved.zoom)
-                            .bearing(solved.bearingDeg)
-                            .tilt(solved.tiltDeg)
-                            .padding(
-                                solved.paddingLeftPx,
-                                solved.paddingTopPx,
-                                solved.paddingRightPx,
-                                solved.paddingBottomPx,
-                            )
-                            .build()
+                        val camSig = "${(solved.target.lat * 1e6).toLong()}|${(solved.target.lon * 1e6).toLong()}|${(solved.zoom * 200).toInt()}|${(solved.bearingDeg * 10).toInt()}|${(solved.tiltDeg * 10).toInt()}|${solved.paddingLeftPx.toInt()}|${solved.paddingTopPx.toInt()}|${solved.paddingRightPx.toInt()}|${solved.paddingBottomPx.toInt()}"
+                        if (camSig != lastCamSig) {
+                            lastCamSig = camSig
+                            map.cameraPosition = CameraPosition.Builder()
+                                .target(LatLng(solved.target.lat, solved.target.lon))
+                                .zoom(solved.zoom)
+                                .bearing(solved.bearingDeg)
+                                .tilt(solved.tiltDeg)
+                                .padding(
+                                    solved.paddingLeftPx,
+                                    solved.paddingTopPx,
+                                    solved.paddingRightPx,
+                                    solved.paddingBottomPx,
+                                )
+                                .build()
+                        }
                     }
                 }
             }
@@ -382,7 +410,7 @@ private fun installHudLayers(
     weatherOpacity: Float,
     heatmapUrl: String?,
     heatmapOpacity: Float,
-) {
+): String? {
     // 1. Optional 3D Terrain Hillshade (AWS Terrarium DEM) placed beneath roads
     if (terrainEnabled && !terrainUrl.isNullOrBlank()) {
         runCatching {
@@ -405,8 +433,9 @@ private fun installHudLayers(
     }
 
     // 2. Optional Weather Radar Raster Overlay (Rainbow.ai / RainViewer / IEM NEXRAD / custom XYZ)
-    syncWeatherLayer(
+    val weatherSourceId = syncWeatherLayer(
         style = style,
+        previousSourceId = null,
         weatherEnabled = weatherEnabled,
         weatherUrl = weatherUrl,
         weatherMaxZoom = weatherMaxZoom,
@@ -534,21 +563,27 @@ private fun installHudLayers(
             PropertyFactory.iconRotate(Expression.get("bearing")),
         ),
     )
+    return weatherSourceId
 }
 
 private fun syncWeatherLayer(
     style: Style,
+    previousSourceId: String?,
     weatherEnabled: Boolean,
     weatherUrl: String?,
     weatherMaxZoom: Int,
     weatherOpacity: Float,
-) {
+): String? {
     runCatching { style.removeLayer(LAYER_WEATHER) }
+    previousSourceId?.let { runCatching { style.removeSource(it) } }
     runCatching { style.removeSource(SRC_WEATHER) }
 
-    if (!weatherEnabled || weatherUrl.isNullOrBlank()) return
+    if (!weatherEnabled || weatherUrl.isNullOrBlank()) return null
 
-    runCatching {
+    val freshSourceId = "${SRC_WEATHER}_${weatherUrl.hashCode().toUInt()}_z$weatherMaxZoom"
+    runCatching { style.removeSource(freshSourceId) }
+
+    return runCatching {
         val lowerUrl = weatherUrl.lowercase()
         val safeMaxZoom = when {
             lowerUrl.contains("rainviewer.com") -> weatherMaxZoom.coerceIn(1, 7)
@@ -562,8 +597,8 @@ private fun syncWeatherLayer(
             minZoom = 1f
             maxZoom = safeMaxZoom.toFloat()
         }
-        style.addSource(RasterSource(SRC_WEATHER, wxTileSet, 256))
-        val wxLayer = RasterLayer(LAYER_WEATHER, SRC_WEATHER).withProperties(
+        style.addSource(RasterSource(freshSourceId, wxTileSet, 256))
+        val wxLayer = RasterLayer(LAYER_WEATHER, freshSourceId).withProperties(
             PropertyFactory.rasterOpacity(weatherOpacity.coerceIn(0.15f, 0.95f)),
             PropertyFactory.rasterFadeDuration(0f),
         )
@@ -572,7 +607,8 @@ private fun syncWeatherLayer(
         } else {
             style.addLayer(wxLayer)
         }
-    }
+        freshSourceId
+    }.getOrNull()
 }
 
 private fun createDriverArrowBitmap(): Bitmap {

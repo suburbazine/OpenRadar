@@ -25,6 +25,7 @@ class SystemLocationSource(
 
     private val gpsListener = LocationListener { loc -> dispatch(loc) }
     private val fallbackListener = LocationListener { loc -> dispatch(loc) }
+    private val networkListener = LocationListener { loc -> dispatch(loc) }
 
     @SuppressLint("MissingPermission")
     fun start(): Boolean {
@@ -32,18 +33,27 @@ class SystemLocationSource(
         val lm = locationManager ?: return false
         var anyRegistered = false
 
-        // Warm-seed from best last-known fix if recent (< 2 min)
-        val bestLast = listOfNotNull(
+        // Warm-seed from best last-known fix (up to 24h old) across GPS, Fused, Network & Passive
+        // so parked/indoor startups immediately populate weather, ADS-B, WzSabre, roads & map center.
+        val candidates = listOfNotNull(
             runCatching { lm.getLastKnownLocation(LocationManager.GPS_PROVIDER) }.getOrNull(),
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 runCatching { lm.getLastKnownLocation(LocationManager.FUSED_PROVIDER) }.getOrNull()
             } else null,
-        ).maxByOrNull { it.elapsedRealtimeNanos }
-        if (bestLast != null) {
-            val ageMs = (SystemClock.elapsedRealtimeNanos() - bestLast.elapsedRealtimeNanos) / 1_000_000L
-            if (ageMs in 0L..120_000L) {
-                dispatch(bestLast)
+            runCatching { lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER) }.getOrNull(),
+            runCatching { lm.getLastKnownLocation(LocationManager.PASSIVE_PROVIDER) }.getOrNull(),
+        )
+        val nowNanos = SystemClock.elapsedRealtimeNanos()
+        val bestLast = candidates
+            .filter { loc ->
+                val ageMs = if (loc.elapsedRealtimeNanos > 0L) (nowNanos - loc.elapsedRealtimeNanos) / 1_000_000L else 0L
+                ageMs in 0L..LAST_KNOWN_MAX_AGE_MS
             }
+            .maxByOrNull { it.elapsedRealtimeNanos }
+        if (bestLast != null) {
+            // Stamp seed with current monotonic clock so HybridGpsArbitrator accepts it immediately
+            // while subsequent live fixes still supersede it cleanly.
+            dispatch(bestLast, overrideTimestampNanos = nowNanos)
         }
 
         runCatching {
@@ -74,6 +84,20 @@ class SystemLocationSource(
             }
         }
 
+        // Low-rate Network provider fallback keeps parked/indoor vehicles positioned until GPS locks
+        runCatching {
+            if (lm.allProviders.contains(LocationManager.NETWORK_PROVIDER)) {
+                lm.requestLocationUpdates(
+                    LocationManager.NETWORK_PROVIDER,
+                    5_000L,
+                    0f,
+                    networkListener,
+                    Looper.getMainLooper(),
+                )
+                anyRegistered = true
+            }
+        }
+
         started = anyRegistered
         return anyRegistered
     }
@@ -84,10 +108,11 @@ class SystemLocationSource(
         val lm = locationManager ?: return
         runCatching { lm.removeUpdates(gpsListener) }
         runCatching { lm.removeUpdates(fallbackListener) }
+        runCatching { lm.removeUpdates(networkListener) }
     }
 
-    private fun dispatch(loc: Location) {
-        val tsNanos = if (loc.elapsedRealtimeNanos > 0L) {
+    private fun dispatch(loc: Location, overrideTimestampNanos: Long? = null) {
+        val tsNanos = overrideTimestampNanos ?: if (loc.elapsedRealtimeNanos > 0L) {
             loc.elapsedRealtimeNanos
         } else {
             SystemClock.elapsedRealtimeNanos()
@@ -108,5 +133,9 @@ class SystemLocationSource(
                 fixValid = true,
             ),
         )
+    }
+
+    companion object {
+        private const val LAST_KNOWN_MAX_AGE_MS = 24L * 3_600_000L
     }
 }

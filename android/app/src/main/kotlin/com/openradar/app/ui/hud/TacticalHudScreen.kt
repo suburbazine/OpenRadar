@@ -50,6 +50,7 @@ import androidx.compose.material.icons.filled.ForkRight
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Merge
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Navigation
 import androidx.compose.material.icons.filled.Place
@@ -108,6 +109,7 @@ import com.openradar.app.overlay.FloatingHudService
 import com.openradar.app.ui.map.LockstepMapSurface
 import com.openradar.app.ui.obsidian.Obsidian
 import com.openradar.app.ui.settings.ObsidianSettingsStudio
+import com.openradar.app.voice.VoiceListenMode
 import com.openradar.core.data.sabre.SabrePluginState
 import com.openradar.core.data.sabre.SabreReportType
 import com.openradar.core.data.update.UpdateState
@@ -160,6 +162,8 @@ fun TacticalHudScreen(
     onEnterPip: () -> Unit = {},
     onShutdownApp: () -> Unit = {},
     onLaunchWaze: () -> Unit = {},
+    onTriggerVoiceCommand: () -> Unit = {},
+    onRequestAudioPermission: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -178,6 +182,7 @@ fun TacticalHudScreen(
     val searchError by controller.searchError.collectAsState()
     val sabreState by controller.sabreState.collectAsState()
     val sabreFeedback by controller.sabreFeedback.collectAsState()
+    val voiceState by controller.voiceState.collectAsState()
 
     var manualZoomDelta by remember { mutableFloatStateOf(0f) }
     var recenterNonce by remember { mutableIntStateOf(0) }
@@ -483,6 +488,50 @@ fun TacticalHudScreen(
                         }
                     }
                 }
+                // Voice Command / Custom Wake Word Mic Pill
+                val voiceAwaiting = voiceState.mode == VoiceListenMode.AWAITING_COMMAND
+                val voiceStandby = voiceState.mode == VoiceListenMode.WAKE_STANDBY
+                val micAccent = when {
+                    voiceAwaiting -> AccentCyan
+                    voiceStandby -> AccentGreen
+                    else -> TextMuted
+                }
+                Surface(
+                    onClick = onTriggerVoiceCommand,
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (voiceAwaiting) Color(0xEE072433) else PanelBg,
+                    border = BorderStroke(1.1.dp, if (voiceAwaiting) AccentCyan else if (voiceStandby) AccentGreen.copy(alpha = 0.75f) else PanelBorder),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            Icons.Default.Mic,
+                            contentDescription = "Voice Command",
+                            tint = micAccent,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        if (voiceAwaiting) {
+                            Text(
+                                text = "LISTENING...",
+                                color = AccentCyan,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Black,
+                                letterSpacing = 0.5.sp,
+                            )
+                        } else if (voiceStandby) {
+                            Text(
+                                text = voiceState.wakePhrase.uppercase(Locale.US),
+                                color = AccentGreen,
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
                 activeSabreToast?.let { msg ->
                     Surface(
                         shape = RoundedCornerShape(10.dp),
@@ -540,6 +589,7 @@ fun TacticalHudScreen(
                 controller = controller,
                 onToggleFloatingHud = toggleFloatingHud,
                 onLaunchWaze = onLaunchWaze,
+                onRequestAudioPermission = onRequestAudioPermission,
                 onEnterPip = {
                     showSettingsStudio = false
                     onEnterPip()

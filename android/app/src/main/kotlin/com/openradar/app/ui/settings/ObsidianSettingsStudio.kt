@@ -83,6 +83,8 @@ import com.openradar.app.BuildConfig
 import com.openradar.app.engine.RadarEngineController
 import com.openradar.app.offline.OfflineDownloadProgress
 import com.openradar.app.offline.OfflineMapRegionManager
+import com.openradar.app.voice.VoiceListenMode
+import com.openradar.app.voice.VoiceListenerState
 import com.openradar.app.ui.obsidian.AnchoredVerticalScrollColumn
 import com.openradar.app.ui.obsidian.Obsidian
 import com.openradar.app.ui.obsidian.ObsidianChipSelector
@@ -157,6 +159,7 @@ fun ObsidianSettingsStudio(
     controller: RadarEngineController,
     onToggleFloatingHud: () -> Unit,
     onLaunchWaze: () -> Unit,
+    onRequestAudioPermission: () -> Unit = {},
     onEnterPip: () -> Unit,
     onClose: () -> Unit,
 ) {
@@ -181,6 +184,7 @@ fun ObsidianSettingsStudio(
     val offlineRegions by controller.offlineRegions.collectAsState()
     val offlineProgress by controller.offlineDownloadProgress.collectAsState()
     val sabreState by controller.sabreState.collectAsState()
+    val voiceState by controller.voiceState.collectAsState()
 
     var activeCategory by rememberSaveable { mutableStateOf(SettingsCategory.DISPLAY) }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
@@ -385,7 +389,7 @@ fun ObsidianSettingsStudio(
                     SettingsCategory.LOCKOUTS -> GpsLockoutsPane(controller, settings, lockoutEntries)
                     SettingsCategory.SOURCES -> ManifestAndCamerasPane(controller, settings, manifestState, exCamCount, sabreState)
                     SettingsCategory.GPS -> GpsAndSensorsPane(controller, settings, engineState, externalBridgeDetected, simulationEnabled)
-                    SettingsCategory.AUDIO -> AudioAndHapticsPane(controller, settings)
+                    SettingsCategory.AUDIO -> AudioAndHapticsPane(controller, settings, voiceState, onRequestAudioPermission)
                     SettingsCategory.AUTOMATION -> ProfilesAndAutomationPane(
                         context = context,
                         controller = controller,
@@ -1442,13 +1446,106 @@ private fun GpsAndSensorsPane(
 private fun AudioAndHapticsPane(
     controller: RadarEngineController,
     settings: com.openradar.core.engine.settings.OpenRadarSettings,
+    voiceState: VoiceListenerState,
+    onRequestAudioPermission: () -> Unit,
 ) {
     val au = settings.audio
+    val vc = settings.voice
+    var customWakeInput by remember(vc.wakePhrase) { mutableStateOf(vc.wakePhrase) }
+
     ObsidianHeroStrip(
-        title = "Priority Audio, Beeper & Haptics",
-        subtitle = "${au.streamMode.name} stream · ${au.toneProfile.name.replace('_', ' ')} · ${(au.volumeGain * 100).roundToInt()}%",
+        title = "Priority Audio, Voice & Haptics",
+        subtitle = "${au.streamMode.name} stream · ${au.toneProfile.name.replace('_', ' ')} · Wake: ${if (vc.handsFreeWakeWordEnabled) "\"${vc.wakePhrase}\"" else "Tap Mic / Assistant"}",
         accent = Obsidian.Violet,
     )
+
+    ObsidianSectionCard(accentBarColor = Obsidian.Cyan) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Hands-Free Voice & Custom Wake Word", color = Obsidian.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
+            ObsidianStatusPill(
+                label = when (voiceState.mode) {
+                    VoiceListenMode.AWAITING_COMMAND -> "LISTENING"
+                    VoiceListenMode.WAKE_STANDBY -> "ARMED"
+                    VoiceListenMode.UNAVAILABLE -> "NO ASR"
+                    VoiceListenMode.OFF -> "TAP MIC"
+                },
+                color = when (voiceState.mode) {
+                    VoiceListenMode.AWAITING_COMMAND -> Obsidian.Cyan
+                    VoiceListenMode.WAKE_STANDBY -> Obsidian.Emerald
+                    VoiceListenMode.UNAVAILABLE -> Obsidian.Crimson
+                    VoiceListenMode.OFF -> Obsidian.TextSecondary
+                },
+            )
+        }
+        Text(
+            "Use a dedicated wake word so OpenRadar responds without waking your other Android devices via \"Hey Google\" (Google Assistant shortcuts & geo: navigation intents also work).",
+            color = Obsidian.TextSecondary,
+            fontSize = 11.sp,
+        )
+        ObsidianToggleRow(
+            title = "Hands-Free Wake Word Listening",
+            subtitle = "Say \"${vc.wakePhrase}, report hidden police\" in one breath or pause after wake word",
+            checked = vc.handsFreeWakeWordEnabled,
+            accent = Obsidian.Cyan,
+        ) { on ->
+            controller.updateSettings { it.copy(voice = it.voice.copy(handsFreeWakeWordEnabled = on)) }
+            if (on) onRequestAudioPermission()
+        }
+        ObsidianChipSelector(
+            label = "Wake Phrase Preset",
+            options = listOf(
+                "Hey Radar" to "Hey Radar",
+                "Co-Pilot" to "Co-Pilot",
+                "Open Radar" to "Open Radar",
+                "Scout" to "Scout",
+            ),
+            selected = vc.wakePhrase,
+            accent = Obsidian.Cyan,
+        ) { preset ->
+            customWakeInput = preset
+            controller.updateSettings { it.copy(voice = it.voice.copy(wakePhrase = preset)) }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                value = customWakeInput,
+                onValueChange = { customWakeInput = it },
+                label = { Text("Custom Wake Phrase", fontSize = 11.sp) },
+                placeholder = { Text("Hey Radar", fontSize = 11.sp) },
+                singleLine = true,
+                modifier = Modifier.weight(1f),
+            )
+            Button(
+                onClick = {
+                    val clean = customWakeInput.trim().ifBlank { "Hey Radar" }
+                    controller.updateSettings { it.copy(voice = it.voice.copy(wakePhrase = clean)) }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = Obsidian.Cyan, contentColor = Color.Black),
+            ) { Text("Set", fontWeight = FontWeight.Bold) }
+        }
+        ObsidianToggleRow(
+            title = "Prefer On-Device Offline Speech Recognition",
+            subtitle = "Lower latency & works in zero-signal mountain/canyon areas when supported",
+            checked = vc.preferOfflineRecognition,
+            accent = Obsidian.Emerald,
+        ) { on ->
+            controller.updateSettings { it.copy(voice = it.voice.copy(preferOfflineRecognition = on)) }
+        }
+        voiceState.statusNote?.let { note ->
+            Text(note, color = Obsidian.Amber, fontSize = 10.5.sp)
+        }
+        voiceState.lastHeardText?.let { heard ->
+            Text("Last heard: \"$heard\"", color = Obsidian.TextSecondary, fontSize = 10.5.sp, fontFamily = FontFamily.Monospace)
+        }
+        Text(
+            "Commands: \"report police / hidden police / opposite side / accident / pothole / debris\", \"still there / confirm\", \"not there / gone\", \"navigate to <place>\", \"cancel navigation\", \"rally on/off\", \"mute\", \"lockout\", \"weather on/off\".",
+            color = Obsidian.TextSecondary,
+            fontSize = 10.5.sp,
+        )
+    }
 
     ObsidianSectionCard(accentBarColor = Obsidian.Violet) {
         ObsidianToggleRow("Master Audio Mute", "Silence all alert tones, beeper, and voice callouts", au.masterMuted, Obsidian.Amber) { on ->

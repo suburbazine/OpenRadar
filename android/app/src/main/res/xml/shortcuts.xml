@@ -1,0 +1,117 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <capability android:name="actions.intent.OPEN_APP_FEATURE">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetClass="com.openradar.app.MainActivity"
+            android:targetPackage="com.openradar.app">
+            <url-template android:value="openradar://voice{?feature}" />
+            <parameter
+                android:name="feature"
+                android:key="feature" />
+        </intent>
+    </capability>
+
+    <capability android:name="actions.intent.GET_THING">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetClass="com.openradar.app.MainActivity"
+            android:targetPackage="com.openradar.app">
+            <url-template android:value="openradar://voice{?q}" />
+            <parameter
+                android:name="thing.name"
+                android:key="q" />
+        </intent>
+    </capability>
+
+    <shortcut
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutId="openradar_report_police"
+        android:shortcutLongLabel="@string/shortcut_report_police_long"
+        android:shortcutShortLabel="@string/shortcut_report_police_short">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="openradar://report?type=POLICE_VISIBLE"
+            android:targetClass="com.openradar.app.MainActivity"
+            android:targetPackage="com.openradar.app" />
+        <capability-binding android:key="actions.intent.OPEN_APP_FEATURE">
+            <parameter-binding
+                android:key="feature"
+                android:value="report police" />
+        </capability-binding>
+    </shortcut>
+
+    <shortcut
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutId="openradar_report_hidden_police"
+        android:shortcutLongLabel="@string/shortcut_report_hidden_long"
+        android:shortcutShortLabel="@string/shortcut_report_hidden_short">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="openradar://report?type=POLICE_HIDING"
+            android:targetClass="com.openradar.app.MainActivity"
+            android:targetPackage="com.openradar.app" />
+        <capability-binding android:key="actions.intent.OPEN_APP_FEATURE">
+            <parameter-binding
+                android:key="feature"
+                android:value="report hidden police" />
+        </capability-binding>
+    </shortcut>
+
+    <shortcut
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutId="openradar_confirm_alert"
+        android:shortcutLongLabel="@string/shortcut_confirm_long"
+        android:shortcutShortLabel="@string/shortcut_confirm_short">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="openradar://confirm"
+            android:targetClass="com.openradar.app.MainActivity"
+            android:targetPackage="com.openradar.app" />
+        <capability-binding android:key="actions.intent.OPEN_APP_FEATURE">
+            <parameter-binding
+                android:key="feature"
+                android:value="confirm police" />
+        </capability-binding>
+    </shortcut>
+
+    <shortcut
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutId="openradar_discard_alert"
+        android:shortcutLongLabel="@string/shortcut_discard_long"
+        android:shortcutShortLabel="@string/shortcut_discard_short">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="openradar://discard"
+            android:targetClass="com.openradar.app.MainActivity"
+            android:targetPackage="com.openradar.app" />
+        <capability-binding android:key="actions.intent.OPEN_APP_FEATURE">
+            <parameter-binding
+                android:key="feature"
+                android:value="not there" />
+        </capability-binding>
+    </shortcut>
+
+    <shortcut
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutId="openradar_rally_mode"
+        android:shortcutLongLabel="@string/shortcut_rally_long"
+        android:shortcutShortLabel="@string/shortcut_rally_short">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="openradar://rally?enabled=true"
+            android:targetClass="com.openradar.app.MainActivity"
+            android:targetPackage="com.openradar.app" />
+        <capability-binding android:key="actions.intent.OPEN_APP_FEATURE">
+            <parameter-binding
+                android:key="feature"
+                android:value="rally mode" />
+        </capability-binding>
+    </shortcut>
+</shortcuts>

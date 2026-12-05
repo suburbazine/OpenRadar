@@ -204,7 +204,8 @@ object ThreatFusionEngine {
             if (dist > effPoliceRange) continue
             val bearingTo = driverPos.bearingDegreesTo(cs.position)
             val relBearing = normalizeSignedDeltaDeg(driverBearingDeg, bearingTo)
-            val ahead = abs(relBearing) <= aheadCone
+            val parked = driverSpeedMph < 3.0
+            val ahead = parked || abs(relBearing) <= aheadCone
             if (!ahead && dist > 1.0 * MILE_TO_METERS) continue
 
             val id = "cs_${cs.id}"
@@ -260,7 +261,8 @@ object ThreatFusionEngine {
             if (dist > effCameraRange) continue
             val bearingTo = driverPos.bearingDegreesTo(cam.position)
             val relBearing = normalizeSignedDeltaDeg(driverBearingDeg, bearingTo)
-            val ahead = abs(relBearing) <= aheadCone.coerceAtMost(55.0)
+            val parked = driverSpeedMph < 3.0
+            val ahead = parked || abs(relBearing) <= aheadCone.coerceAtMost(55.0)
             if (!ahead && dist > 400.0) continue
 
             val id = "cam_${cam.id}"

@@ -8,6 +8,8 @@ import com.openradar.app.navigation.CarPlayHudBridge
 import com.openradar.app.offline.OfflineDownloadProgress
 import com.openradar.app.offline.OfflineMapRegionManager
 import com.openradar.app.update.ApkUpdateManager
+import com.openradar.app.voice.HandsFreeVoiceListener
+import com.openradar.app.voice.VoiceListenerState
 import com.openradar.core.audio.PriorityAudioRouter
 import com.openradar.core.data.ManifestLoadState
 import com.openradar.core.data.ManifestRepository
@@ -65,6 +67,8 @@ import com.openradar.core.engine.threat.DetectorBogeyInput
 import com.openradar.core.engine.threat.FixedCameraRecord
 import com.openradar.core.engine.threat.ThreatFusionEngine
 import com.openradar.core.engine.time.AstronomicalThemeSolver
+import com.openradar.core.engine.voice.VoiceCommand
+import com.openradar.core.engine.voice.VoiceCommandParser
 import com.openradar.core.gps.HybridGpsArbitrator
 import com.openradar.core.gps.RaceBoxBleClient
 import com.openradar.core.gps.RawGpsFix
@@ -128,6 +132,16 @@ class RadarEngineController(private val appContext: Context) {
     private val sabreClient = SabrePluginClient(appContext) { alerts ->
         onSabreAlertsReceived(alerts)
     }
+    private val voiceListener = HandsFreeVoiceListener(
+        context = appContext,
+        onWakeTriggered = {
+            audioRouter.playTestAlert(critical = false)
+            emitSabreFeedback("Listening...")
+        },
+        onCommandText = { spoken, fromManualMic ->
+            executeVoiceQuery(spoken, fallbackToNavigation = fromManualMic)
+        },
+    )
     private val weatherTileResolver = WeatherTileResolver()
     private val releaseUpdater = GitHubReleaseUpdater()
     private val navigationRepository = NavigationDataRepository(File(appContext.filesDir, "active_route_cache.json"))
@@ -216,6 +230,7 @@ class RadarEngineController(private val appContext: Context) {
     val offlineDownloadProgress: StateFlow<OfflineDownloadProgress> = offlineMapManager.progress
 
     val sabreState: StateFlow<SabrePluginState> = sabreClient.state
+    val voiceState: StateFlow<VoiceListenerState> = voiceListener.state
     private val _sabreFeedback = MutableStateFlow<Pair<Long, String>?>(null)
     val sabreFeedback: StateFlow<Pair<Long, String>?> = _sabreFeedback.asStateFlow()
 
@@ -244,6 +259,10 @@ class RadarEngineController(private val appContext: Context) {
     private var started = false
     private var watchdogJob: Job? = null
     private var dataLoopJob: Job? = null
+    private var roadsFetchJob: Job? = null
+    private var adsbFetchJob: Job? = null
+    private var crowdFetchJob: Job? = null
+    private var rallyFetchJob: Job? = null
     private var beeperJob: Job? = null
     private var simJob: Job? = null
 
@@ -439,6 +458,8 @@ class RadarEngineController(private val appContext: Context) {
                 triggerSabreAltStartup()
             }
         }
+        val vc = settings.value.voice
+        voiceListener.configure(vc.handsFreeWakeWordEnabled, vc.wakePhrase, vc.preferOfflineRecognition)
         startHealthWatchdog()
         startLiveDataLoop()
         startWeatherRefreshLoop()
@@ -473,6 +494,7 @@ class RadarEngineController(private val appContext: Context) {
         adsbProvider.disconnectWebSocket()
         crowdsourcedProvider.unregisterExternalPluginReceiver()
         sabreClient.stop(sendShutdownBroadcast = true)
+        voiceListener.stop()
         carPlayHudBridge.clear(settings.value.navigation.autoNaviBroadcastEnabled)
     }
 
@@ -763,6 +785,172 @@ class RadarEngineController(private val appContext: Context) {
 
     private fun emitSabreFeedback(message: String) {
         _sabreFeedback.value = System.currentTimeMillis() to message
+    }
+
+    // =========================================================================
+    // Voice Commands & "Hey Google" Assistant / Deep-Link Execution
+    // =========================================================================
+
+    fun startManualVoiceCommand(): Boolean = voiceListener.startManualListening()
+
+    fun refreshVoiceListener() {
+        val vc = settings.value.voice
+        voiceListener.configure(vc.handsFreeWakeWordEnabled, vc.wakePhrase, vc.preferOfflineRecognition)
+    }
+
+    fun executeVoiceQuery(rawSpeech: String, fallbackToNavigation: Boolean = false): Boolean {
+        val parsed = VoiceCommandParser.parse(rawSpeech)
+            ?: if (fallbackToNavigation && rawSpeech.trim().length >= 2) {
+                VoiceCommand.NavigateTo(rawSpeech.trim())
+            } else {
+                emitSabreFeedback("Didn't catch command: \"$rawSpeech\"")
+                return false
+            }
+        return executeVoiceCommand(parsed)
+    }
+
+    fun executeDeepLinkUri(uriString: String?): Boolean {
+        val cmd = VoiceCommandParser.parseDeepLink(uriString) ?: return false
+        return executeVoiceCommand(cmd)
+    }
+
+    fun executeVoiceCommand(cmd: VoiceCommand): Boolean {
+        val nowMs = System.currentTimeMillis()
+        return when (cmd) {
+            is VoiceCommand.Report -> {
+                val rType = SabreReportType.entries.firstOrNull { it.name == cmd.reportTypeName }
+                    ?: SabreReportType.POLICE_VISIBLE
+                val ok = submitSabreReport(rType, isOpposite = cmd.isOpposite)
+                if (ok) {
+                    val oppTxt = if (cmd.isOpposite) " opposite side" else ""
+                    voiceListener.pauseForTts(2_400L)
+                    audioRouter.speakGuidance("Reported ${rType.label}$oppTxt", urgent = false, nowMs = nowMs)
+                }
+                ok
+            }
+
+            VoiceCommand.ConfirmNearestAlert -> confirmNearestSabreAlert()
+
+            VoiceCommand.DiscardNearestAlert -> discardNearestSabreAlert()
+
+            is VoiceCommand.NavigateTo -> {
+                navigateByVoiceQuery(cmd.query)
+                true
+            }
+
+            is VoiceCommand.NavigateToPoint -> {
+                startNavigationTo(cmd.destination, cmd.label, "Voice Destination")
+                emitSabreFeedback("Navigating to ${cmd.label}")
+                audioRouter.speakGuidance("Navigating to ${cmd.label}", urgent = false, nowMs = nowMs)
+                true
+            }
+
+            VoiceCommand.CancelNavigation -> {
+                cancelNavigation()
+                emitSabreFeedback("Navigation cancelled")
+                audioRouter.speakGuidance("Navigation cancelled", urgent = false, nowMs = nowMs)
+                true
+            }
+
+            is VoiceCommand.SetRallyMode -> {
+                val hasNav = _navigationState.value.isActive
+                val nextMode = when {
+                    cmd.enabled && hasNav -> DrivingMode.NAV_AND_RALLY
+                    cmd.enabled -> DrivingMode.RALLY_COPILOT
+                    hasNav -> DrivingMode.NAVIGATION
+                    else -> DrivingMode.RADAR_ONLY
+                }
+                setDrivingMode(nextMode)
+                val status = if (cmd.enabled) "Rally Co-Pilot enabled" else "Rally Co-Pilot disabled"
+                emitSabreFeedback(status)
+                audioRouter.speakGuidance(status, urgent = false, nowMs = nowMs)
+                true
+            }
+
+            is VoiceCommand.SetMute -> {
+                updateSettings { it.copy(audio = it.audio.copy(masterMuted = cmd.muted)) }
+                if (cmd.muted) muteDetector()
+                emitSabreFeedback(if (cmd.muted) "Audio & radar muted" else "Audio unmuted")
+                if (!cmd.muted) audioRouter.speakGuidance("Audio unmuted", urgent = false, nowMs = nowMs)
+                true
+            }
+
+            VoiceCommand.LockoutBogey -> {
+                val locked = lockoutPrimaryBogey()
+                val msg = if (locked) "Bogey locked out" else "No active bogey to lock out"
+                emitSabreFeedback(msg)
+                audioRouter.speakGuidance(msg, urgent = false, nowMs = nowMs)
+                locked
+            }
+
+            is VoiceCommand.SetWeatherOverlay -> {
+                updateSettings { it.copy(display = it.display.copy(weatherOverlayEnabled = cmd.enabled)) }
+                if (cmd.enabled) refreshWeatherUrlAsync(forceRefresh = true, verifyTile = false)
+                val msg = if (cmd.enabled) "Weather radar enabled" else "Weather radar hidden"
+                emitSabreFeedback(msg)
+                audioRouter.speakGuidance(msg, urgent = false, nowMs = nowMs)
+                true
+            }
+
+            VoiceCommand.RecenterMap -> {
+                emitSabreFeedback("Map recentered")
+                true
+            }
+        }
+    }
+
+    fun confirmNearestSabreAlert(): Boolean {
+        val target = findNearestVotableThreat()
+        if (target == null || target.sabreAlertId == null) {
+            emitSabreFeedback("No nearby WzSabre alert to confirm")
+            audioRouter.speakGuidance("No nearby alert to confirm", urgent = false, nowMs = System.currentTimeMillis())
+            return false
+        }
+        val ok = confirmSabreAlert(target.id, target.sabreAlertId!!)
+        if (ok) {
+            audioRouter.speakGuidance("Confirmed ${target.title}", urgent = false, nowMs = System.currentTimeMillis())
+        }
+        return ok
+    }
+
+    fun discardNearestSabreAlert(): Boolean {
+        val target = findNearestVotableThreat()
+        if (target == null || target.sabreAlertId == null) {
+            emitSabreFeedback("No nearby WzSabre alert to clear")
+            audioRouter.speakGuidance("No nearby alert to clear", urgent = false, nowMs = System.currentTimeMillis())
+            return false
+        }
+        val ok = discardSabreAlert(target.id, target.sabreAlertId!!)
+        if (ok) {
+            audioRouter.speakGuidance("Marked not there", urgent = false, nowMs = System.currentTimeMillis())
+        }
+        return ok
+    }
+
+    private fun findNearestVotableThreat() = _engineState.value.activeThreats
+        .filter { it.canVote && !it.sabreAlertId.isNullOrBlank() && !it.acknowledged && it.distanceMeters <= 2.5 * MILE_TO_METERS }
+        .sortedWith(compareByDescending<com.openradar.core.engine.model.MapThreat> { it.kind == ThreatKind.POLICE }.thenBy { it.distanceMeters })
+        .firstOrNull()
+
+    private fun navigateByVoiceQuery(query: String) {
+        val trimmed = query.trim()
+        if (trimmed.isBlank()) return
+        emitSabreFeedback("Searching \"$trimmed\"...")
+        searchJob?.cancel()
+        searchJob = scope.launch(Dispatchers.IO) {
+            val bias = _engineState.value.pose?.position
+            val best = navigationRepository.searchPlaces(trimmed, bias).getOrNull()?.firstOrNull()
+            if (best == null) {
+                emitSabreFeedback("No destination found for \"$trimmed\"")
+                voiceListener.pauseForTts(2_200L)
+                audioRouter.speakGuidance("No destination found for $trimmed", urgent = false, nowMs = System.currentTimeMillis())
+            } else {
+                startNavigationTo(GeoPoint(best.lat, best.lon), best.name, best.subtitle)
+                emitSabreFeedback("Navigating to ${best.name}")
+                voiceListener.pauseForTts(2_200L)
+                audioRouter.speakGuidance("Navigating to ${best.name}", urgent = false, nowMs = System.currentTimeMillis())
+            }
+        }
     }
 
     private fun refreshRallyCorridorAsync(forceRefresh: Boolean = true) {
@@ -1129,6 +1317,15 @@ class RadarEngineController(private val appContext: Context) {
             }
         }
 
+        // 5d. Hands-Free Custom Wake-Word Listener sync
+        if (!initial && started) {
+            voiceListener.configure(
+                handsFreeEnabled = cfg.voice.handsFreeWakeWordEnabled,
+                phrase = cfg.voice.wakePhrase,
+                offlinePreferred = cfg.voice.preferOfflineRecognition,
+            )
+        }
+
         // 6. Resolve Theme (Manual or Astronomical Sunrise/Sunset)
         val pose = _engineState.value.pose
         val dark = resolveIsDarkTheme(cfg.display.themeMode, pose?.position)
@@ -1451,16 +1648,21 @@ class RadarEngineController(private val appContext: Context) {
                     val pose = _engineState.value.pose
                     val manifest = manifestRepository.state.value.manifest
                     if (pose != null && pose.position.isValid()) {
-                        if (tick % 2 == 0) {
-                            val road = roadsAndCamerasProvider.queryRoadContext(pose.position)
-                            livePmTilesCameras = roadsAndCamerasProvider.queryNearbyCameras(pose.position)
-                            if (road != null) {
-                                _engineState.update {
-                                    it.copy(
-                                        currentStreetName = road.streetName ?: it.currentStreetName,
-                                        postedSpeedLimitMps = road.postedSpeedLimitMps ?: it.postedSpeedLimitMps,
-                                    )
+                        // Run each data feed independently so a slow Overpass or Rally call
+                        // NEVER blocks ADS-B, WzSabre, Cameras, or Roads while parked or driving!
+                        if (tick % 2 == 0 && roadsFetchJob?.isActive != true) {
+                            roadsFetchJob = launch(Dispatchers.IO) {
+                                val road = roadsAndCamerasProvider.queryRoadContext(pose.position)
+                                livePmTilesCameras = roadsAndCamerasProvider.queryNearbyCameras(pose.position)
+                                if (road != null) {
+                                    _engineState.update {
+                                        it.copy(
+                                            currentStreetName = road.streetName ?: it.currentStreetName,
+                                            postedSpeedLimitMps = road.postedSpeedLimitMps ?: it.postedSpeedLimitMps,
+                                        )
+                                    }
                                 }
+                                recomputeThreatFusion(pose.position, pose.bearingDeg, force = true)
                             }
                         }
 
@@ -1477,14 +1679,20 @@ class RadarEngineController(private val appContext: Context) {
                             }
                         } else {
                             adsbProvider.disconnectWebSocket()
-                            if (tick % adsbPeriodTicks == 0) {
-                                liveAircraft = adsbProvider.fetchSnapshot(manifest.aircraft, pose.position)
+                            if (tick % adsbPeriodTicks == 0 && adsbFetchJob?.isActive != true) {
+                                adsbFetchJob = launch(Dispatchers.IO) {
+                                    liveAircraft = adsbProvider.fetchSnapshot(manifest.aircraft, pose.position)
+                                    recomputeThreatFusion(pose.position, pose.bearingDeg, force = true)
+                                }
                             }
                         }
 
-                        if (tick % 4 == 0) {
-                            liveHttpCrowdsourced = crowdsourcedProvider.fetchAlerts(manifest.crowdsourced, pose.position)
-                            rebuildMergedCrowdsourced()
+                        if (tick % 4 == 0 && crowdFetchJob?.isActive != true) {
+                            crowdFetchJob = launch(Dispatchers.IO) {
+                                liveHttpCrowdsourced = crowdsourcedProvider.fetchAlerts(manifest.crowdsourced, pose.position)
+                                rebuildMergedCrowdsourced()
+                                recomputeThreatFusion(pose.position, pose.bearingDeg, force = true)
+                            }
                         }
 
                         val sabreCfg = settings.value.sabre
@@ -1502,12 +1710,14 @@ class RadarEngineController(private val appContext: Context) {
                             }
                         }
 
-                        if (tick % 3 == 0 && settings.value.rally.enabled) {
-                            liveRallyCorridor = rallyCorridorProvider.fetchCorridor(pose.position)
-                            evaluateNavigationAndRally(pose, force = true)
+                        if (tick % 3 == 0 && settings.value.rally.enabled && rallyFetchJob?.isActive != true) {
+                            rallyFetchJob = launch(Dispatchers.IO) {
+                                liveRallyCorridor = rallyCorridorProvider.fetchCorridor(pose.position)
+                                evaluateNavigationAndRally(pose, force = true)
+                            }
                         }
 
-                        recomputeThreatFusion(pose.position, pose.bearingDeg, force = true)
+                        recomputeThreatFusion(pose.position, pose.bearingDeg, force = false)
                     }
                 }
                 tick++

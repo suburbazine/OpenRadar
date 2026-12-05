@@ -2,11 +2,13 @@ package com.openradar.app
 
 import android.Manifest
 import android.app.PictureInPictureParams
+import android.app.SearchManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.speech.RecognizerIntent
 import android.util.Rational
 import android.view.WindowManager
 import android.widget.Toast
@@ -24,13 +26,44 @@ import com.openradar.app.engine.RadarEngineService
 import com.openradar.app.overlay.FloatingHudService
 import com.openradar.app.ui.hud.TacticalHudScreen
 import com.openradar.app.ui.obsidian.Obsidian
+import com.openradar.app.voice.VoiceCommandReceiver
 
 class MainActivity : ComponentActivity() {
+
+    private var pendingVoiceTriggerAfterGrant = false
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) { _ ->
         startEngineIfPermitted()
+    }
+
+    private val audioPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        val controller = (application as OpenRadarApp).engineController
+        if (granted) {
+            controller.refreshVoiceListener()
+            if (pendingVoiceTriggerAfterGrant) {
+                pendingVoiceTriggerAfterGrant = false
+                if (!controller.startManualVoiceCommand()) {
+                    launchSystemSpeechDialog()
+                }
+            }
+        } else {
+            pendingVoiceTriggerAfterGrant = false
+            Toast.makeText(this, "Microphone permission denied", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private val speechRecognizerLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { res ->
+        val matches = res.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS).orEmpty()
+        val spoken = matches.firstOrNull()?.trim().orEmpty()
+        if (spoken.isNotBlank()) {
+            (application as OpenRadarApp).engineController.executeVoiceQuery(spoken, fallbackToNavigation = true)
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -39,6 +72,7 @@ class MainActivity : ComponentActivity() {
 
         val controller = (application as OpenRadarApp).engineController
         requestMissingPermissions()
+        handleIncomingIntent(intent)
 
         val obsidianScheme = darkColorScheme(
             primary = Obsidian.Cyan,
@@ -83,9 +117,65 @@ class MainActivity : ComponentActivity() {
                         finishAndRemoveTask()
                     },
                     onLaunchWaze = { launchWazeApp() },
+                    onTriggerVoiceCommand = { triggerVoiceInput() },
+                    onRequestAudioPermission = {
+                        pendingVoiceTriggerAfterGrant = false
+                        audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    },
                 )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        val controller = (application as OpenRadarApp).engineController
+        val action = intent.action.orEmpty()
+        val dataUri = intent.dataString
+
+        if (!dataUri.isNullOrBlank() && controller.executeDeepLinkUri(dataUri)) {
+            return
+        }
+
+        if (action == "com.google.android.gms.actions.SEARCH_ACTION" ||
+            action == Intent.ACTION_SEARCH ||
+            action == VoiceCommandReceiver.ACTION_VOICE_COMMAND
+        ) {
+            val query = intent.getStringExtra(SearchManager.QUERY)
+                ?: intent.getStringExtra(VoiceCommandReceiver.EXTRA_COMMAND)
+                ?: intent.getStringExtra(VoiceCommandReceiver.EXTRA_QUERY)
+            if (!query.isNullOrBlank()) {
+                controller.executeVoiceQuery(query, fallbackToNavigation = true)
+            }
+        }
+    }
+
+    private fun triggerVoiceInput() {
+        val controller = (application as OpenRadarApp).engineController
+        val hasAudio = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (hasAudio) {
+            if (!controller.startManualVoiceCommand()) {
+                launchSystemSpeechDialog()
+            }
+        } else {
+            pendingVoiceTriggerAfterGrant = true
+            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    private fun launchSystemSpeechDialog() {
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "Report police, still there, not there, or navigate to...")
+        }
+        runCatching { speechRecognizerLauncher.launch(intent) }
+            .onFailure { Toast.makeText(this, "No speech recognizer available", Toast.LENGTH_SHORT).show() }
     }
 
     private fun enterOpenRadarPip() {

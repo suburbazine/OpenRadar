@@ -1,4 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">OpenRadar</string>
+    <string name="shortcut_report_police_short">Report Police</string>
+    <string name="shortcut_report_police_long">Report Police via WzSabre</string>
+    <string name="shortcut_report_hidden_short">Hidden Police</string>
+    <string name="shortcut_report_hidden_long">Report Hidden Police via WzSabre</string>
+    <string name="shortcut_confirm_short">Still There</string>
+    <string name="shortcut_confirm_long">Confirm Nearest Alert</string>
+    <string name="shortcut_discard_short">Not There</string>
+    <string name="shortcut_discard_long">Mark Nearest Alert Not There</string>
+    <string name="shortcut_rally_short">Rally Mode</string>
+    <string name="shortcut_rally_long">Toggle Rally Co-Pilot</string>
 </resources>

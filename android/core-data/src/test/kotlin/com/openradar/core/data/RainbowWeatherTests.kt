@@ -275,14 +275,22 @@ class RainbowWeatherTests {
     }
 
     @Test
-    fun providerModeIemNexrad_returnsHighZoomUsDopplerImmediately() {
+    fun providerModeIemNexrad_returnsHighZoomUsDopplerWithRotating5MinCacheBuster() {
         val resolver = WeatherTileResolver()
-        val res = resolver.resolve(
+        val t0 = 1_760_000_000_000L
+        val res1 = resolver.resolve(
             manifestSource = null,
             weatherSettings = WeatherSettings(provider = WeatherProviderMode.IEM_NEXRAD),
+            nowMs = t0,
         )
-        assertTrue(res.isReady)
-        assertEquals(12, res.maxZoom)
-        assertEquals(WeatherTileResolver.IEM_NEXRAD_URL, res.tileUrl)
+        val res2 = resolver.resolve(
+            manifestSource = null,
+            weatherSettings = WeatherSettings(provider = WeatherProviderMode.IEM_NEXRAD),
+            nowMs = t0 + 300_000L,
+        )
+        assertTrue(res1.isReady)
+        assertEquals(12, res1.maxZoom)
+        assertTrue(res1.tileUrl!!.startsWith("${WeatherTileResolver.IEM_NEXRAD_URL}?t="))
+        assertTrue("NEXRAD tile URL must rotate every 5 min so parked tiles refresh", res1.tileUrl != res2.tileUrl)
     }
 }

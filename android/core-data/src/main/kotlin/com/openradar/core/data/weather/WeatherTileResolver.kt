@@ -82,12 +82,16 @@ class WeatherTileResolver(
                 verifyTile = verifyTile,
             )
 
-            WeatherProviderMode.IEM_NEXRAD -> ResolvedWeatherTiles(
-                tileUrl = IEM_NEXRAD_URL,
-                maxZoom = 12,
-                providerLabel = "IEM NEXRAD (US)",
-                lastCheckedMs = nowMs,
-            )
+            WeatherProviderMode.IEM_NEXRAD -> {
+                val bucket5m = nowMs / 300_000L
+                ResolvedWeatherTiles(
+                    tileUrl = "$IEM_NEXRAD_URL?t=$bucket5m",
+                    maxZoom = 12,
+                    providerLabel = "IEM NEXRAD (US)",
+                    snapshotEpochSec = bucket5m * 300L,
+                    lastCheckedMs = nowMs,
+                )
+            }
 
             WeatherProviderMode.RAINVIEWER -> resolveStandardSource(
                 source = WeatherSource(
@@ -349,10 +353,19 @@ class WeatherTileResolver(
 
         val metaUrl = source.metadataUrl?.takeIf { it.isNotBlank() }
         if (metaUrl == null || (!source.urlTemplate.contains("{ts}") && !source.urlTemplate.contains("{path}"))) {
+            val bucket5m = nowMs / 300_000L
+            val sep = if (source.urlTemplate.contains("?")) "&" else "?"
+            val freshUrl = if (source.urlTemplate.contains("mesonet.agron.iastate.edu", ignoreCase = true)) {
+                "${source.urlTemplate}${sep}t=$bucket5m"
+            } else {
+                source.urlTemplate
+            }
             return ResolvedWeatherTiles(
-                tileUrl = source.urlTemplate,
+                tileUrl = freshUrl,
                 maxZoom = safeMaxZoom,
                 providerLabel = label,
+                snapshotEpochSec = bucket5m * 300L,
+                lastCheckedMs = nowMs,
             )
         }
 
@@ -361,6 +374,7 @@ class WeatherTileResolver(
                 tileUrl = cachedRvResolvedUrl,
                 maxZoom = safeMaxZoom,
                 providerLabel = label,
+                lastCheckedMs = nowMs,
             )
         }
 
@@ -384,6 +398,7 @@ class WeatherTileResolver(
                 tileUrl = resolved,
                 maxZoom = safeMaxZoom,
                 providerLabel = label,
+                lastCheckedMs = nowMs,
             )
         }
 
@@ -392,11 +407,13 @@ class WeatherTileResolver(
                 tileUrl = cachedRvResolvedUrl,
                 maxZoom = safeMaxZoom,
                 providerLabel = label,
+                lastCheckedMs = nowMs,
             )
         } else {
             ResolvedWeatherTiles(
                 maxZoom = safeMaxZoom,
                 providerLabel = label,
+                lastCheckedMs = nowMs,
                 errorMessage = "Weather radar metadata unavailable",
             )
         }
