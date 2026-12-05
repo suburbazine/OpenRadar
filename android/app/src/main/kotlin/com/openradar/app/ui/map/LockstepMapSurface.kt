@@ -108,6 +108,7 @@ fun LockstepMapSurface(
     var loadedStyleUri by remember { mutableStateOf<String?>(null) }
     var styleReadyNonce by remember { mutableStateOf(0) }
     var lastThreatsSig by remember { mutableStateOf("") }
+    var lastRallySig by remember { mutableStateOf("") }
     var activeWeatherSourceId by remember { mutableStateOf<String?>(null) }
     var lastPuckSig by remember { mutableStateOf("") }
     var lastRingsSig by remember { mutableStateOf("") }
@@ -229,14 +230,16 @@ fun LockstepMapSurface(
             ?.setGeoJson(HudGeoJsonBuilder.buildDestinationPinGeoJson(navDestination, navDestinationName))
     }
 
-    // Update Rally Co-Pilot forward corridor & curve/sign markers live on GPU
-    LaunchedEffect(mapLibreMap, rallyPathPoints, rallyCallouts, navRoutePoints.isEmpty()) {
+    // Update Rally Co-Pilot forward corridor & pure speed-colored turn-angle arrows live on GPU
+    LaunchedEffect(mapLibreMap, styleReadyNonce, rallyPathPoints, rallyCallouts, navRoutePoints.isEmpty()) {
         val st = mapLibreMap?.style ?: return@LaunchedEffect
         if (!st.isFullyLoaded) return@LaunchedEffect
         st.getSourceAs<GeoJsonSource>(SRC_RALLY_PATH)
             ?.setGeoJson(HudGeoJsonBuilder.buildLineStringGeoJson(if (navRoutePoints.isEmpty()) rallyPathPoints else emptyList()))
+        val curSpeedMph = latestState.pose?.speedMph ?: 0.0
+        lastRallySig = ""
         st.getSourceAs<GeoJsonSource>(SRC_RALLY_CALLOUTS)
-            ?.setGeoJson(HudGeoJsonBuilder.buildRallyCalloutsGeoJson(rallyCallouts))
+            ?.setGeoJson(HudGeoJsonBuilder.buildRallyCalloutsGeoJson(rallyCallouts, curSpeedMph))
     }
 
     // Toggle 3D buildings visibility live without reloading the entire GL style
@@ -312,6 +315,22 @@ fun LockstepMapSurface(
                         lastThreatsSig = sig
                         style.getSourceAs<GeoJsonSource>(SRC_THREATS)
                             ?.setGeoJson(HudGeoJsonBuilder.buildThreatsGeoJson(state.activeThreats))
+                    }
+
+                    // 3b. Recolor Rally Co-Pilot turn arrows live as vehicle speed changes vs corner entry speed
+                    val rallyCalloutsNow = latestRallyCallouts
+                    val speedBucketMph = pose.speedMph.toInt()
+                    val rallySig = if (rallyCalloutsNow.isEmpty()) {
+                        "EMPTY"
+                    } else {
+                        "$speedBucketMph|" + rallyCalloutsNow.joinToString("|") {
+                            "${it.id}:${it.advisorySpeedMph}:${it.entryBearingDeg.toInt()}"
+                        }
+                    }
+                    if (rallySig != lastRallySig) {
+                        lastRallySig = rallySig
+                        style.getSourceAs<GeoJsonSource>(SRC_RALLY_CALLOUTS)
+                            ?.setGeoJson(HudGeoJsonBuilder.buildRallyCalloutsGeoJson(rallyCalloutsNow, pose.speedMph))
                     }
 
                     // 4. Solve True Visible-Viewport Camera & apply ONLY when camera actually changed
@@ -500,34 +519,48 @@ private fun installHudLayers(
         ),
     )
 
-    // 4c. Rally Co-Pilot Forward Road Preview & Color-Coded Corner / Stop-Sign Markers
+    // 4c. Rally Co-Pilot Forward Road Preview & Pure Turn-Angle Arrows (no text, speed-vs-entry colored)
+    RallyTurnArrowRenderer.registerMapIcons(style)
     style.addSource(GeoJsonSource(SRC_RALLY_PATH))
     style.addLayer(
         LineLayer(LAYER_RALLY_PATH, SRC_RALLY_PATH).withProperties(
             PropertyFactory.lineColor("#F59E0B"),
-            PropertyFactory.lineWidth(4.5f),
+            PropertyFactory.lineWidth(3.6f),
             PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
             PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
-            PropertyFactory.lineOpacity(0.78f),
+            PropertyFactory.lineOpacity(0.50f),
         ),
     )
     style.addSource(GeoJsonSource(SRC_RALLY_CALLOUTS))
     style.addLayer(
-        CircleLayer(LAYER_RALLY_CALLOUTS, SRC_RALLY_CALLOUTS).withProperties(
-            PropertyFactory.circleRadius(8.0f),
-            PropertyFactory.circleColor(
-                Expression.match(
-                    Expression.get("tier"),
-                    Expression.literal("STOP"), Expression.color(Color.parseColor("#EF4444")),
-                    Expression.literal("CRITICAL"), Expression.color(Color.parseColor("#EF4444")),
-                    Expression.literal("HIGH"), Expression.color(Color.parseColor("#F97316")),
-                    Expression.literal("MEDIUM"), Expression.color(Color.parseColor("#FACC15")),
-                    Expression.color(Color.parseColor("#38BDF8")),
+        CircleLayer(LAYER_RALLY_SIGNS, SRC_RALLY_CALLOUTS)
+            .withFilter(Expression.eq(Expression.get("kind"), Expression.literal("SIGN")))
+            .withProperties(
+                PropertyFactory.circleRadius(6.5f),
+                PropertyFactory.circleColor(
+                    Expression.match(
+                        Expression.get("tier"),
+                        Expression.literal("STOP"), Expression.color(Color.parseColor("#EF4444")),
+                        Expression.literal("HIGH"), Expression.color(Color.parseColor("#F97316")),
+                        Expression.color(Color.parseColor("#FACC15")),
+                    ),
                 ),
+                PropertyFactory.circleStrokeWidth(1.8f),
+                PropertyFactory.circleStrokeColor("#FFFFFF"),
             ),
-            PropertyFactory.circleStrokeWidth(2.0f),
-            PropertyFactory.circleStrokeColor("#FFFFFF"),
-        ),
+    )
+    style.addLayer(
+        SymbolLayer(LAYER_RALLY_CALLOUTS, SRC_RALLY_CALLOUTS)
+            .withFilter(Expression.eq(Expression.get("kind"), Expression.literal("CURVE")))
+            .withProperties(
+                PropertyFactory.iconImage(Expression.get("icon")),
+                PropertyFactory.iconRotate(Expression.get("bearing")),
+                PropertyFactory.iconRotationAlignment(Property.ICON_ROTATION_ALIGNMENT_MAP),
+                PropertyFactory.iconPitchAlignment(Property.ICON_PITCH_ALIGNMENT_MAP),
+                PropertyFactory.iconSize(0.46f),
+                PropertyFactory.iconAllowOverlap(true),
+                PropertyFactory.iconIgnorePlacement(true),
+            ),
     )
 
     // 5. Threats / Alerts GPU Layer (color-coded by severity)
@@ -661,6 +694,7 @@ private const val SRC_RALLY_PATH = "openradar-rally-path-src"
 private const val LAYER_RALLY_PATH = "openradar-rally-path-layer"
 private const val SRC_RALLY_CALLOUTS = "openradar-rally-callouts-src"
 private const val LAYER_RALLY_CALLOUTS = "openradar-rally-callouts-layer"
+private const val LAYER_RALLY_SIGNS = "openradar-rally-signs-layer"
 private const val SRC_THREATS = "openradar-threats-src"
 private const val LAYER_THREATS_CIRCLE = "openradar-threats-circle"
 private const val SRC_DRIVER_PUCK = "openradar-driver-puck-src"

@@ -14,6 +14,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -96,6 +97,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -107,6 +110,7 @@ import androidx.compose.ui.window.Dialog
 import com.openradar.app.engine.RadarEngineController
 import com.openradar.app.overlay.FloatingHudService
 import com.openradar.app.ui.map.LockstepMapSurface
+import com.openradar.app.ui.map.RallyTurnArrowRenderer
 import com.openradar.app.ui.obsidian.Obsidian
 import com.openradar.app.ui.settings.ObsidianSettingsStudio
 import com.openradar.app.voice.VoiceListenMode
@@ -125,10 +129,9 @@ import com.openradar.core.engine.navigation.ActiveNavigationState
 import com.openradar.core.engine.navigation.NavManeuverType
 import com.openradar.core.engine.navigation.NavigationGuidanceEngine
 import com.openradar.core.engine.navigation.SearchPlaceResult
-import com.openradar.core.engine.rally.RallyCallout
 import com.openradar.core.engine.rally.RallyCalloutCategory
 import com.openradar.core.engine.rally.RallyCopilotState
-import com.openradar.core.engine.rally.RallyCurveModifier
+import com.openradar.core.engine.rally.RallyPacenoteEngine
 import com.openradar.core.engine.settings.BackButtonAction
 import com.openradar.core.engine.settings.SavedDestination
 import com.openradar.core.engine.settings.SpeedLimitPosition
@@ -279,6 +282,8 @@ fun TacticalHudScreen(
             HudLayoutMode.SIDE_RAIL_LEFT -> {
                 LeftTacticalSideRail(
                     state = engineState,
+                    rallyState = rallyState,
+                    rallyEnabled = settings.rally.enabled,
                     railWidthDp = layoutSpec.railWidthDp,
                     dense = layoutSpec.denseTypography,
                     topClearanceDp = settings.display.topLeftOverlayClearanceDp,
@@ -287,6 +292,7 @@ fun TacticalHudScreen(
                     speedLimitPosition = settings.display.speedLimitPosition,
                     showStreet = settings.display.showStreetName,
                     onToggleMute = controller::toggleMute,
+                    onToggleRally = controller::toggleRallyCopilot,
                     onToggleTheme = controller::toggleDarkTheme,
                     onOpenSettings = { showSettingsStudio = true },
                     modifier = Modifier
@@ -300,7 +306,6 @@ fun TacticalHudScreen(
                     weatherEnabled = engineState.weatherOverlayEnabled,
                     floatingHudRunning = floatingHudRunning,
                     navActive = navigationState.isActive,
-                    rallyEnabled = settings.rally.enabled,
                     compact = layoutSpec.denseTypography,
                     onZoomIn = { manualZoomDelta = (manualZoomDelta + 0.7f).coerceAtMost(3.5f) },
                     onZoomOut = { manualZoomDelta = (manualZoomDelta - 0.7f).coerceAtLeast(-3.0f) },
@@ -312,7 +317,6 @@ fun TacticalHudScreen(
                     onToggleWeather = controller::toggleWeatherOverlay,
                     onToggleFloatingHud = toggleFloatingHud,
                     onOpenNavSearch = { showNavSearchDialog = true },
-                    onToggleRally = controller::toggleRallyCopilot,
                     modifier = Modifier
                         .align(Alignment.CenterEnd)
                         .padding(end = 6.dp),
@@ -346,7 +350,6 @@ fun TacticalHudScreen(
                     weatherEnabled = engineState.weatherOverlayEnabled,
                     floatingHudRunning = floatingHudRunning,
                     navActive = navigationState.isActive,
-                    rallyEnabled = settings.rally.enabled,
                     compact = false,
                     onZoomIn = { manualZoomDelta = (manualZoomDelta + 0.7f).coerceAtMost(3.5f) },
                     onZoomOut = { manualZoomDelta = (manualZoomDelta - 0.7f).coerceAtLeast(-3.0f) },
@@ -358,17 +361,19 @@ fun TacticalHudScreen(
                     onToggleWeather = controller::toggleWeatherOverlay,
                     onToggleFloatingHud = toggleFloatingHud,
                     onOpenNavSearch = { showNavSearchDialog = true },
-                    onToggleRally = controller::toggleRallyCopilot,
                     modifier = Modifier
                         .align(Alignment.CenterEnd)
                         .padding(end = 8.dp),
                 )
                 BottomTacticalCard(
                     state = engineState,
+                    rallyState = rallyState,
+                    rallyEnabled = settings.rally.enabled,
                     cardHeightDp = layoutSpec.bottomCardHeightDp,
                     cautionOffset = settings.display.speedingCautionOffsetMph,
                     severeOffset = settings.display.speedingAlertOffsetMph,
                     onToggleMute = controller::toggleMute,
+                    onToggleRally = controller::toggleRallyCopilot,
                     onToggleTheme = controller::toggleDarkTheme,
                     onOpenSettings = { showSettingsStudio = true },
                     modifier = Modifier
@@ -409,15 +414,8 @@ fun TacticalHudScreen(
                 )
             }
 
-            if (rallyState.active) {
-                RallyPacenoteRibbon(
-                    rally = rallyState,
-                    unitMetric = engineState.unitMetric,
-                )
-            }
-
-            // Active spatial alert badges with 1-5 severity dots (trim when nav+rally active)
-            val maxThreatBadges = if (navigationState.isActive && rallyState.active) 1 else if (navigationState.isActive || rallyState.active) 2 else 3
+            // Active spatial alert badges with 1-5 severity dots (Rally Co-Pilot now lives in the left tactical rail)
+            val maxThreatBadges = if (navigationState.isActive) 2 else 3
             val spatialThreats = engineState.activeThreats
                 .filter { it.kind != ThreatKind.RADAR && it.kind != ThreatKind.LASER && !it.acknowledged }
                 .take(maxThreatBadges)
@@ -1168,6 +1166,8 @@ private fun rememberSpeedingBorderStyle(tier: SpeedingTier): SpeedingBorderStyle
 @Composable
 private fun LeftTacticalSideRail(
     state: EngineState,
+    rallyState: RallyCopilotState,
+    rallyEnabled: Boolean,
     railWidthDp: Float,
     dense: Boolean,
     topClearanceDp: Int,
@@ -1176,6 +1176,7 @@ private fun LeftTacticalSideRail(
     speedLimitPosition: SpeedLimitPosition,
     showStreet: Boolean,
     onToggleMute: () -> Unit,
+    onToggleRally: () -> Unit,
     onToggleTheme: () -> Unit,
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier,
@@ -1319,7 +1320,7 @@ private fun LeftTacticalSideRail(
                 }
 
                 if (showStreet && !state.currentStreetName.isNullOrBlank()) {
-                    Spacer(Modifier.height(6.dp))
+                    Spacer(Modifier.height(5.dp))
                     Text(
                         text = state.currentStreetName!!,
                         color = TextMuted,
@@ -1331,16 +1332,27 @@ private fun LeftTacticalSideRail(
                         lineHeight = 13.sp,
                     )
                 }
+
+                if (rallyState.active) {
+                    Spacer(Modifier.height(6.dp))
+                    RallyTurnArrowStrip(
+                        rally = rallyState,
+                        currentSpeedMph = state.pose?.speedMph ?: 0.0,
+                        compact = dense,
+                    )
+                }
             }
 
-            // Bottom Quick Controls
+            // Bottom Quick Controls (Mute · Rally Co-Pilot · Theme · Settings)
             Column {
                 HorizontalDivider(color = PanelBorder.copy(alpha = 0.7f), modifier = Modifier.padding(bottom = 3.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceEvenly,
                 ) {
-                    IconButton(onClick = onToggleMute, modifier = Modifier.size(34.dp)) {
+                    val iconBtnDp = if (dense) 30.dp else 32.dp
+                    val iconSz = if (dense) 16.dp else 18.dp
+                    IconButton(onClick = onToggleMute, modifier = Modifier.size(iconBtnDp)) {
                         Icon(
                             imageVector = if (state.audioMuted) {
                                 Icons.AutoMirrored.Filled.VolumeOff
@@ -1349,23 +1361,42 @@ private fun LeftTacticalSideRail(
                             },
                             contentDescription = "Mute",
                             tint = if (state.audioMuted) AccentAmber else TextPrimary,
-                            modifier = Modifier.size(18.dp),
+                            modifier = Modifier.size(iconSz),
                         )
                     }
-                    IconButton(onClick = onToggleTheme, modifier = Modifier.size(34.dp)) {
+                    IconButton(
+                        onClick = onToggleRally,
+                        modifier = Modifier
+                            .size(iconBtnDp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (rallyEnabled) AccentAmber.copy(alpha = 0.22f) else Color.Transparent)
+                            .border(
+                                width = if (rallyEnabled) 1.dp else 0.dp,
+                                color = if (rallyEnabled) AccentAmber.copy(alpha = 0.85f) else Color.Transparent,
+                                shape = RoundedCornerShape(8.dp),
+                            ),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Route,
+                            contentDescription = "Rally Co-Pilot",
+                            tint = if (rallyEnabled) AccentAmber else TextMuted,
+                            modifier = Modifier.size(iconSz),
+                        )
+                    }
+                    IconButton(onClick = onToggleTheme, modifier = Modifier.size(iconBtnDp)) {
                         Icon(
                             imageVector = if (state.darkTheme) Icons.Default.LightMode else Icons.Default.DarkMode,
                             contentDescription = "Theme",
                             tint = TextPrimary,
-                            modifier = Modifier.size(18.dp),
+                            modifier = Modifier.size(iconSz),
                         )
                     }
-                    IconButton(onClick = onOpenSettings, modifier = Modifier.size(34.dp)) {
+                    IconButton(onClick = onOpenSettings, modifier = Modifier.size(iconBtnDp)) {
                         Icon(
                             imageVector = Icons.Default.Settings,
                             contentDescription = "Settings Studio",
                             tint = AccentCyan,
-                            modifier = Modifier.size(18.dp),
+                            modifier = Modifier.size(iconSz),
                         )
                     }
                 }
@@ -1453,10 +1484,13 @@ private fun TopStatusBanner(state: EngineState, modifier: Modifier = Modifier) {
 @Composable
 private fun BottomTacticalCard(
     state: EngineState,
+    rallyState: RallyCopilotState,
+    rallyEnabled: Boolean,
     cardHeightDp: Float,
     cautionOffset: Int,
     severeOffset: Int,
     onToggleMute: () -> Unit,
+    onToggleRally: () -> Unit,
     onToggleTheme: () -> Unit,
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier,
@@ -1523,6 +1557,14 @@ private fun BottomTacticalCard(
                 }
             }
 
+            if (rallyState.active) {
+                RallyTurnArrowStrip(
+                    rally = rallyState,
+                    currentSpeedMph = state.pose?.speedMph ?: 0.0,
+                    compact = true,
+                )
+            }
+
             Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
                     state.detectorLabel,
@@ -1530,21 +1572,34 @@ private fun BottomTacticalCard(
                     fontSize = 11.sp,
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    IconButton(onClick = onToggleMute, modifier = Modifier.size(38.dp)) {
+                    IconButton(onClick = onToggleMute, modifier = Modifier.size(36.dp)) {
                         Icon(
                             if (state.audioMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
                             "Mute",
                             tint = if (state.audioMuted) AccentAmber else TextPrimary,
                         )
                     }
-                    IconButton(onClick = onToggleTheme, modifier = Modifier.size(38.dp)) {
+                    IconButton(
+                        onClick = onToggleRally,
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (rallyEnabled) AccentAmber.copy(alpha = 0.22f) else Color.Transparent),
+                    ) {
+                        Icon(
+                            Icons.Default.Route,
+                            "Rally Co-Pilot",
+                            tint = if (rallyEnabled) AccentAmber else TextMuted,
+                        )
+                    }
+                    IconButton(onClick = onToggleTheme, modifier = Modifier.size(36.dp)) {
                         Icon(
                             if (state.darkTheme) Icons.Default.LightMode else Icons.Default.DarkMode,
                             "Theme",
                             tint = TextPrimary,
                         )
                     }
-                    IconButton(onClick = onOpenSettings, modifier = Modifier.size(38.dp)) {
+                    IconButton(onClick = onOpenSettings, modifier = Modifier.size(36.dp)) {
                         Icon(Icons.Default.Settings, "Settings Studio", tint = AccentCyan)
                     }
                 }
@@ -1688,119 +1743,79 @@ private fun TurnByTurnBanner(
     }
 }
 
+/**
+ * Pure-arrow (zero text) Rally Co-Pilot preview strip inside the left tactical rail.
+ * Draws up to 3 upcoming turns as vector turn-angle arrows colored live by
+ * current vehicle speed relative to each corner's target entry speed.
+ */
 @Composable
-private fun RallyPacenoteRibbon(
+private fun RallyTurnArrowStrip(
     rally: RallyCopilotState,
-    unitMetric: Boolean,
+    currentSpeedMph: Double,
+    compact: Boolean,
 ) {
-    Surface(
-        shape = RoundedCornerShape(11.dp),
-        color = Color(0xE813120B),
-        border = BorderStroke(1.2.dp, AccentAmber.copy(alpha = 0.78f)),
-    ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text(
-                    text = "RALLY CO-PILOT",
-                    color = AccentAmber,
-                    fontSize = 9.5.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    letterSpacing = 0.7.sp,
-                )
-                Text(
-                    text = "· ${rally.dataSourceLabel}",
-                    color = TextMuted,
-                    fontSize = 9.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
+    val upcomingTurns = rally.upcomingCallouts
+        .filter { it.category == RallyCalloutCategory.CURVE }
+        .take(3)
+    val tileSize = if (compact) 32.dp else 36.dp
 
-            if (rally.upcomingCallouts.isEmpty()) {
-                Text(
-                    text = "Clear straight ahead — scanning curves, stop signs & intersections",
-                    color = TextMuted,
-                    fontSize = 10.sp,
-                )
-            } else {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    rally.upcomingCallouts.take(3).forEach { call ->
-                        RallyCalloutChip(call, unitMetric)
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun RallyCalloutChip(call: RallyCallout, unitMetric: Boolean) {
-    val badgeColor = when {
-        call.severityRank >= 5 -> AccentRed
-        call.severityRank >= 4 -> Color(0xFFF97316)
-        call.severityRank >= 3 -> AccentYellow
-        else -> AccentCyan
-    }
-    val distText = NavigationGuidanceEngine.formatDisplayDistance(call.distanceMeters, unitMetric)
     Surface(
-        shape = RoundedCornerShape(8.dp),
-        color = Color(0xFF0E1624),
-        border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.75f)),
+        shape = RoundedCornerShape(10.dp),
+        color = Color(0xCC0A111D),
+        border = BorderStroke(1.dp, AccentAmber.copy(alpha = 0.55f)),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+            modifier = Modifier.padding(horizontal = 5.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(5.dp))
-                    .background(badgeColor.copy(alpha = 0.22f))
-                    .border(1.dp, badgeColor, RoundedCornerShape(5.dp))
-                    .padding(horizontal = 5.dp, vertical = 2.dp),
-            ) {
-                Text(
-                    text = call.badgeCode,
-                    color = badgeColor,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Black,
-                    fontFamily = FontFamily.Monospace,
-                )
-            }
-            Column {
-                Text(
-                    text = distText,
-                    color = TextPrimary,
-                    fontSize = 10.5.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = FontFamily.Monospace,
-                )
-                val detail = if (call.category == RallyCalloutCategory.CURVE) {
-                    val rateStr = if (call.turnRateDegPerSec >= 5.0) "${call.turnRateDegPerSec.roundToInt()}°/s" else ""
-                    val modStr = when (call.modifier) {
-                        RallyCurveModifier.TIGHTENS -> "TIGHT"
-                        RallyCurveModifier.OPENS -> "OPEN"
-                        RallyCurveModifier.LONG -> "LONG"
-                        RallyCurveModifier.NONE -> call.radiusMeters?.let { "R${it.roundToInt()}m" }.orEmpty()
-                    }
-                    listOf(rateStr, modStr).filter { it.isNotBlank() }.joinToString(" · ")
-                } else {
-                    call.title.take(14)
-                }
-                if (detail.isNotBlank()) {
-                    Text(
-                        text = detail,
-                        color = if (call.modifier == RallyCurveModifier.TIGHTENS) AccentRed else TextMuted,
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
+            if (upcomingTurns.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .size(tileSize)
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(Color(0xFF0E1726)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Straight,
+                        contentDescription = "Straight ahead",
+                        tint = AccentGreen.copy(alpha = 0.72f),
+                        modifier = Modifier.size(if (compact) 19.dp else 21.dp),
                     )
+                }
+            } else {
+                upcomingTurns.forEachIndexed { idx, turn ->
+                    val angleBucket = RallyPacenoteEngine.classifyTurnAngleBucket(turn)
+                    val speedTier = RallyPacenoteEngine.evaluateTurnSpeedTier(currentSpeedMph, turn)
+                    val androidColor = RallyTurnArrowRenderer.androidColorFor(speedTier)
+                    val composeColor = RallyTurnArrowRenderer.composeColorFor(speedTier)
+                    Box(
+                        modifier = Modifier
+                            .size(tileSize)
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(Color(0xFF0B1320))
+                            .border(
+                                width = if (idx == 0) 1.4.dp else 0.8.dp,
+                                color = composeColor.copy(alpha = if (idx == 0) 0.92f else 0.45f),
+                                shape = RoundedCornerShape(7.dp),
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Canvas(modifier = Modifier.fillMaxSize().padding(3.dp)) {
+                            val side = size.minDimension
+                            drawIntoCanvas { canvas ->
+                                RallyTurnArrowRenderer.drawArrowOnCanvas(
+                                    canvas = canvas.nativeCanvas,
+                                    size = side,
+                                    direction = turn.direction,
+                                    angleBucket = angleBucket,
+                                    fillColor = androidColor,
+                                    drawHalo = false,
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1980,7 +1995,6 @@ private fun RightMapControlStrip(
     weatherEnabled: Boolean,
     floatingHudRunning: Boolean,
     navActive: Boolean,
-    rallyEnabled: Boolean,
     compact: Boolean,
     onZoomIn: () -> Unit,
     onZoomOut: () -> Unit,
@@ -1989,7 +2003,6 @@ private fun RightMapControlStrip(
     onToggleWeather: () -> Unit,
     onToggleFloatingHud: () -> Unit,
     onOpenNavSearch: () -> Unit,
-    onToggleRally: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val btnSize = if (compact) 33.dp else 37.dp
@@ -2000,14 +2013,6 @@ private fun RightMapControlStrip(
                 Icons.Default.Navigation,
                 "Navigation",
                 tint = if (navActive) AccentCyan else TextPrimary,
-                modifier = Modifier.size(iconSize),
-            )
-        }
-        SmallMapButton(onClick = onToggleRally, highlight = rallyEnabled, accent = AccentAmber, sizeDp = btnSize) {
-            Icon(
-                Icons.Default.Route,
-                "Rally Co-Pilot",
-                tint = if (rallyEnabled) AccentAmber else TextMuted,
                 modifier = Modifier.size(iconSize),
             )
         }

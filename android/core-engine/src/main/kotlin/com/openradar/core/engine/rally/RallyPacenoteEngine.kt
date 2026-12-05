@@ -61,6 +61,28 @@ enum class RallyCurveModifier {
     LONG,
 }
 
+/**
+ * Speed-vs-target-entry-speed severity bucket for coloring Rally Co-Pilot turn arrows.
+ */
+enum class RallyTurnSpeedTier {
+    SAFE,      // Comfortably below target entry speed (<= entry - 5 mph)
+    OPTIMAL,   // Right at target corner entry speed (<= entry + 3 mph)
+    CAUTION,   // Slightly fast for entry (<= entry + 10 mph)
+    HOT,       // Fast — firm braking needed (<= entry + 18 mph)
+    CRITICAL,  // Way over entry speed (> entry + 18 mph)
+}
+
+/**
+ * Quantized curve deflection angle used to select the matching curved turn arrow shape.
+ */
+enum class RallyTurnAngleBucket(val key: String, val angleDeg: Float) {
+    GENTLE("25", 25f),
+    MODERATE("50", 50f),
+    SHARP("85", 85f),
+    ACUTE("125", 125f),
+    HAIRPIN("165", 165f),
+}
+
 data class RallyCallout(
     val id: String,
     val category: RallyCalloutCategory,
@@ -78,6 +100,7 @@ data class RallyCallout(
     val advisorySpeedMph: Int? = null,
     val modifier: RallyCurveModifier = RallyCurveModifier.NONE,
     val severityRank: Int = 3,       // 5=Hairpin/Stop/Grade1, 4=Grade2/3/T-Jct, 3=Grade4/X-Rd, 2=Grade5, 1=Grade6
+    val entryBearingDeg: Double = 0.0, // Compass approach bearing (0..360) entering the turn
 )
 
 data class RallyVoiceCallout(
@@ -457,6 +480,9 @@ class RallyPacenoteEngine {
                         }
 
                         val distAhead = startIdx * RESAMPLE_STEP_METERS
+                        val approachFrom = pts[(startIdx - 1).coerceAtLeast(0)]
+                        val approachTo = pts[(startIdx + 1).coerceAtMost(n - 1)]
+                        val entryBearing = approachFrom.bearingDegreesTo(approachTo)
                         val turnRateDegPerSec = (speedMps / minRadiusM) * (180.0 / PI)
                         val latAccel = settings.targetLateralG.coerceIn(0.25f, 0.65f) * 9.81
                         val advMph = (sqrt(latAccel * minRadiusM) * MPS_TO_MPH).roundToInt().coerceIn(10, 95)
@@ -495,6 +521,7 @@ class RallyPacenoteEngine {
                             advisorySpeedMph = advMph,
                             modifier = modifier,
                             severityRank = rank,
+                            entryBearingDeg = entryBearing,
                         )
                     }
                 }
@@ -512,6 +539,48 @@ class RallyPacenoteEngine {
             minRadiusMeters < 190.0 -> 4
             minRadiusMeters < 300.0 -> 5
             else -> 6
+        }
+
+        /** Maps curve sweep angle & grade to a discrete visual arrow deflection angle. */
+        fun classifyTurnAngleBucket(callout: RallyCallout): RallyTurnAngleBucket = when {
+            callout.grade == 0 || callout.sweepAngleDeg >= 145.0 -> RallyTurnAngleBucket.HAIRPIN
+            callout.sweepAngleDeg >= 110.0 -> RallyTurnAngleBucket.ACUTE
+            callout.sweepAngleDeg >= 70.0 -> RallyTurnAngleBucket.SHARP
+            callout.sweepAngleDeg >= 35.0 -> RallyTurnAngleBucket.MODERATE
+            else -> RallyTurnAngleBucket.GENTLE
+        }
+
+        /**
+         * Evaluates turn color tier by comparing live vehicle speed against target corner entry speed.
+         */
+        fun evaluateTurnSpeedTier(currentSpeedMph: Double, callout: RallyCallout): RallyTurnSpeedTier {
+            val entryMph = (callout.advisorySpeedMph ?: when (callout.grade) {
+                0 -> 15
+                1 -> 22
+                2 -> 32
+                3 -> 42
+                4 -> 52
+                5 -> 62
+                else -> 72
+            }).toDouble()
+            val delta = currentSpeedMph - entryMph
+            return when {
+                delta <= -5.0 -> RallyTurnSpeedTier.SAFE
+                delta <= 3.0 -> RallyTurnSpeedTier.OPTIMAL
+                delta <= 10.0 -> RallyTurnSpeedTier.CAUTION
+                delta <= 18.0 -> RallyTurnSpeedTier.HOT
+                else -> RallyTurnSpeedTier.CRITICAL
+            }
+        }
+
+        /** Stable icon ID used by MapLibre SymbolLayer for pure speed-colored turn-angle arrows. */
+        fun buildTurnArrowIconId(
+            direction: RallyTurnDirection,
+            angleBucket: RallyTurnAngleBucket,
+            speedTier: RallyTurnSpeedTier,
+        ): String {
+            val dir = if (direction == RallyTurnDirection.LEFT) "L" else "R"
+            return "rally_arrow_${dir}_${angleBucket.key}_${speedTier.name}"
         }
 
         /**

@@ -1,5 +1,6 @@
 package com.openradar.core.engine
 
+import com.openradar.core.engine.geojson.HudGeoJsonBuilder
 import com.openradar.core.engine.model.GeoPoint
 import com.openradar.core.engine.navigation.NavManeuverType
 import com.openradar.core.engine.navigation.NavRoute
@@ -11,7 +12,9 @@ import com.openradar.core.engine.rally.RallyPacenoteEngine
 import com.openradar.core.engine.rally.RallyRoadSegment
 import com.openradar.core.engine.rally.RallyRoadSign
 import com.openradar.core.engine.rally.RallySignKind
+import com.openradar.core.engine.rally.RallyTurnAngleBucket
 import com.openradar.core.engine.rally.RallyTurnDirection
+import com.openradar.core.engine.rally.RallyTurnSpeedTier
 import com.openradar.core.engine.settings.DrivingMode
 import com.openradar.core.engine.settings.NavigationSettings
 import com.openradar.core.engine.settings.OpenRadarSettings
@@ -234,5 +237,44 @@ class NavigationAndRallyEngineTests {
         assertTrue(parsed.rally.enabled)
         assertEquals(4, parsed.rally.maxCalloutGrade)
         assertEquals(9.0f, parsed.rally.lookaheadSeconds, 0.01f)
+    }
+
+    @Test
+    fun rallyTurnArrows_classifyAnglesAndRecolorByCurrentSpeedVsEntrySpeed() {
+        val curve = com.openradar.core.engine.rally.RallyCallout(
+            id = "c1",
+            category = RallyCalloutCategory.CURVE,
+            position = GeoPoint(39.5, -82.5),
+            distanceMeters = 120.0,
+            badgeCode = "L2",
+            title = "Left 2",
+            direction = RallyTurnDirection.LEFT,
+            grade = 2,
+            sweepAngleDeg = 88.0,
+            advisorySpeedMph = 35,
+            entryBearingDeg = 42.5,
+        )
+
+        assertEquals(RallyTurnAngleBucket.SHARP, RallyPacenoteEngine.classifyTurnAngleBucket(curve))
+        assertEquals(RallyTurnAngleBucket.GENTLE, RallyPacenoteEngine.classifyTurnAngleBucket(curve.copy(grade = 5, sweepAngleDeg = 24.0)))
+        assertEquals(RallyTurnAngleBucket.MODERATE, RallyPacenoteEngine.classifyTurnAngleBucket(curve.copy(grade = 4, sweepAngleDeg = 52.0)))
+        assertEquals(RallyTurnAngleBucket.ACUTE, RallyPacenoteEngine.classifyTurnAngleBucket(curve.copy(grade = 1, sweepAngleDeg = 122.0)))
+        assertEquals(RallyTurnAngleBucket.HAIRPIN, RallyPacenoteEngine.classifyTurnAngleBucket(curve.copy(grade = 0, sweepAngleDeg = 165.0)))
+
+        // Speed vs 35 mph target entry speed across all 5 thermal tiers
+        assertEquals(RallyTurnSpeedTier.SAFE, RallyPacenoteEngine.evaluateTurnSpeedTier(28.0, curve))
+        assertEquals(RallyTurnSpeedTier.OPTIMAL, RallyPacenoteEngine.evaluateTurnSpeedTier(35.0, curve))
+        assertEquals(RallyTurnSpeedTier.CAUTION, RallyPacenoteEngine.evaluateTurnSpeedTier(43.0, curve))
+        assertEquals(RallyTurnSpeedTier.HOT, RallyPacenoteEngine.evaluateTurnSpeedTier(51.0, curve))
+        assertEquals(RallyTurnSpeedTier.CRITICAL, RallyPacenoteEngine.evaluateTurnSpeedTier(62.0, curve))
+
+        // GeoJSON emits pure arrow icon + approach bearing (no text badge)
+        val geoSafe = HudGeoJsonBuilder.buildRallyCalloutsGeoJson(listOf(curve), currentSpeedMph = 25.0)
+        assertTrue(geoSafe.contains("\"icon\":\"rally_arrow_L_85_SAFE\""))
+        assertTrue(geoSafe.contains("\"bearing\":42.5"))
+        assertFalse(geoSafe.contains("\"badge\""))
+
+        val geoHot = HudGeoJsonBuilder.buildRallyCalloutsGeoJson(listOf(curve), currentSpeedMph = 60.0)
+        assertTrue(geoHot.contains("\"icon\":\"rally_arrow_L_85_CRITICAL\""))
     }
 }

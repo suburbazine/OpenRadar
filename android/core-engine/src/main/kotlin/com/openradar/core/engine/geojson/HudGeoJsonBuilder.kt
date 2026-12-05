@@ -5,6 +5,7 @@ import com.openradar.core.engine.model.KinematicPose
 import com.openradar.core.engine.model.MapThreat
 import com.openradar.core.engine.rally.RallyCallout
 import com.openradar.core.engine.rally.RallyCalloutCategory
+import com.openradar.core.engine.rally.RallyPacenoteEngine
 import java.util.Locale
 
 /**
@@ -107,23 +108,41 @@ object HudGeoJsonBuilder {
         )
     }
 
-    fun buildRallyCalloutsGeoJson(callouts: List<RallyCallout>): String {
+    fun buildRallyCalloutsGeoJson(
+        callouts: List<RallyCallout>,
+        currentSpeedMph: Double = 0.0,
+    ): String {
         if (callouts.isEmpty()) return """{"type":"FeatureCollection","features":[]}"""
-        val sb = StringBuilder(callouts.size * 140 + 64)
+        val sb = StringBuilder(callouts.size * 180 + 64)
         sb.append("""{"type":"FeatureCollection","features":[""")
         callouts.forEachIndexed { idx, c ->
             if (idx > 0) sb.append(',')
+            val isCurve = c.category == RallyCalloutCategory.CURVE
+            val kind = if (isCurve) "CURVE" else "SIGN"
+            val speedTier = if (isCurve) {
+                RallyPacenoteEngine.evaluateTurnSpeedTier(currentSpeedMph, c)
+            } else null
+            val angleBucket = if (isCurve) {
+                RallyPacenoteEngine.classifyTurnAngleBucket(c)
+            } else null
+            val iconId = if (isCurve && speedTier != null && angleBucket != null) {
+                RallyPacenoteEngine.buildTurnArrowIconId(c.direction, angleBucket, speedTier)
+            } else ""
             val tier = when {
-                c.category == RallyCalloutCategory.SIGN_OR_JUNCTION && c.severityRank >= 5 -> "STOP"
-                c.severityRank >= 5 -> "CRITICAL"
+                !isCurve && c.severityRank >= 5 -> "STOP"
+                speedTier != null -> speedTier.name
                 c.severityRank >= 4 -> "HIGH"
                 c.severityRank >= 3 -> "MEDIUM"
                 else -> "LOW"
             }
             sb.append("""{"type":"Feature","geometry":{"type":"Point","coordinates":[""")
             sb.append(String.format(Locale.US, "%.6f,%.6f", c.position.lon, c.position.lat))
-            sb.append("""]},"properties":{"badge":""")
-            sb.append(jsonQuote(c.badgeCode))
+            sb.append("""]},"properties":{"kind":""")
+            sb.append(jsonQuote(kind))
+            sb.append(""","icon":""")
+            sb.append(jsonQuote(iconId))
+            sb.append(""","bearing":""")
+            sb.append(String.format(Locale.US, "%.1f", c.entryBearingDeg))
             sb.append(""","tier":""")
             sb.append(jsonQuote(tier))
             sb.append("}}")
