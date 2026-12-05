@@ -1913,10 +1913,21 @@ private fun OfflineRegionsPane(
 
         ObsidianChipSelector(
             label = "Vector Map Detail",
-            options = listOf(14 to "z8–z14 (Standard)", 15 to "z8–z15 (+ 3D Detail)"),
+            options = listOf(13 to "z8–z13 (Fast / Wide)", 14 to "z8–z14 (Full + 3D Buildings)"),
             selected = maxZoom,
             accent = Obsidian.Cyan,
         ) { maxZoom = it }
+
+        resolvedCenter?.let { ctr ->
+            val safeZ = OfflineMapRegionManager.clampSafeMaxZoom(ctr, radiusMiles, maxZoom)
+            val estTiles = OfflineMapRegionManager.estimateTileCount(ctr, radiusMiles, 8, safeZ)
+            val note = if (safeZ < maxZoom) {
+                "Estimated: ~$estTiles tiles (auto-capped to z8–z$safeZ for ${radiusMiles.roundToInt()} mi radius)"
+            } else {
+                "Estimated: ~$estTiles vector tiles (z8–z$safeZ, covers both Day & Night modes)"
+            }
+            Text(note, color = Obsidian.Cyan, fontSize = 10.5.sp, fontFamily = FontFamily.Monospace)
+        }
 
         ObsidianToggleRow(
             title = "Include Offline Roads, Speed Limits & Stop Signs Pack",

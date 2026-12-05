@@ -19,7 +19,14 @@ import org.maplibre.android.offline.OfflineRegion
 import org.maplibre.android.offline.OfflineRegionError
 import org.maplibre.android.offline.OfflineRegionStatus
 import org.maplibre.android.offline.OfflineTilePyramidRegionDefinition
+import org.maplibre.android.storage.FileSource
+import java.util.Locale
 import java.util.UUID
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.floor
+import kotlin.math.ln
+import kotlin.math.tan
 
 data class OfflineDownloadProgress(
     val active: Boolean = false,
@@ -74,20 +81,47 @@ class OfflineMapRegionManager(
 
         val cleanName = name.trim().ifBlank { "Offline Region" }
         val clampedRadius = radiusMiles.coerceIn(3.0, 50.0)
-        val clampedMaxZoom = maxZoom.coerceIn(11, 15)
+        // OpenFreeMap native tiles peak at z14 (MapLibre GPU-overzooms z15+). Auto-cap huge radii to stay within tile limits.
+        val effectiveMaxZoom = clampSafeMaxZoom(center, clampedRadius, maxZoom)
         val regionId = UUID.randomUUID().toString().take(8)
         val bounds = OfflineRegionPackStore.computeBoundingBox(center, clampedRadius)
+        val primaryStyleUrl = resolveOfflineStyleUrl(styleUri)
 
+        startMapLibreDownload(
+            regionId = regionId,
+            cleanName = cleanName,
+            center = center,
+            clampedRadius = clampedRadius,
+            bounds = bounds,
+            effectiveMaxZoom = effectiveMaxZoom,
+            includeRallyAndPslPack = includeRallyAndPslPack,
+            resolvedStyleUrl = primaryStyleUrl,
+            allowFallbackStyle = primaryStyleUrl == DEFAULT_OFFLINE_HTTPS_STYLE_URL,
+        )
+    }
+
+    private fun startMapLibreDownload(
+        regionId: String,
+        cleanName: String,
+        center: GeoPoint,
+        clampedRadius: Double,
+        bounds: OfflineRegionPackStore.Companion.GeoBounds,
+        effectiveMaxZoom: Int,
+        includeRallyAndPslPack: Boolean,
+        resolvedStyleUrl: String,
+        allowFallbackStyle: Boolean,
+    ) {
         _progress.value = OfflineDownloadProgress(
             active = true,
             regionName = cleanName,
-            stageLabel = "Preparing MapLibre vector tiles...",
+            stageLabel = "Connecting to tile server (z8–z$effectiveMaxZoom)...",
             fraction = 0.02f,
         )
 
         scope.launch(Dispatchers.Main) {
             runCatching {
                 MapLibre.getInstance(appContext)
+                FileSource.getInstance(appContext).activate()
                 val manager = OfflineManager.getInstance(appContext)
                 manager.setOfflineMapboxTileCountLimit(250_000L)
 
@@ -96,12 +130,14 @@ class OfflineMapRegionManager(
                     .include(LatLng(bounds.minLat, bounds.minLon))
                     .build()
 
+                // Explicitly set includeIdeographs = false to avoid stalling on 200+ CJK glyph files
                 val definition = OfflineTilePyramidRegionDefinition(
-                    styleUri,
+                    resolvedStyleUrl,
                     latLngBounds,
                     8.0,
-                    clampedMaxZoom.toDouble(),
+                    effectiveMaxZoom.toDouble(),
                     appContext.resources.displayMetrics.density.coerceIn(1f, 2f),
+                    false,
                 )
                 val metadataBytes = "$regionId|$cleanName".toByteArray(Charsets.UTF_8)
 
@@ -111,16 +147,25 @@ class OfflineMapRegionManager(
                     object : OfflineManager.CreateOfflineRegionCallback {
                         override fun onCreate(offlineRegion: OfflineRegion) {
                             activeOfflineRegion = offlineRegion
+                            var fatalErrors = 0
+                            var completedHandled = false
+
                             offlineRegion.setObserver(object : OfflineRegion.OfflineRegionObserver {
                                 override fun onStatusChanged(status: OfflineRegionStatus) {
+                                    if (completedHandled) return
                                     val req = status.requiredResourceCount.coerceAtLeast(1L)
-                                    val rawFrac = (status.completedResourceCount.toFloat() / req.toFloat()).coerceIn(0f, 1f)
+                                    val rawFrac = if (status.isRequiredResourceCountPrecise) {
+                                        (status.completedResourceCount.toFloat() / req.toFloat()).coerceIn(0.02f, 1f)
+                                    } else {
+                                        0.05f
+                                    }
                                     val mappedFrac = if (includeRallyAndPslPack) rawFrac * 0.78f else rawFrac
+                                    val totalText = if (status.isRequiredResourceCountPrecise) "/$req" else ""
 
                                     _progress.value = OfflineDownloadProgress(
                                         active = true,
                                         regionName = cleanName,
-                                        stageLabel = "Map tiles: ${status.completedTileCount} (${formatBytes(status.completedResourceSize)})",
+                                        stageLabel = "Map tiles: ${status.completedTileCount} · Res ${status.completedResourceCount}$totalText (${formatBytes(status.completedResourceSize)})",
                                         fraction = mappedFrac,
                                         completedTiles = status.completedTileCount,
                                         totalTiles = status.requiredResourceCount,
@@ -128,6 +173,7 @@ class OfflineMapRegionManager(
                                     )
 
                                     if (status.isComplete) {
+                                        completedHandled = true
                                         offlineRegion.setDownloadState(OfflineRegion.STATE_INACTIVE)
                                         offlineRegion.setObserver(null)
                                         activeOfflineRegion = null
@@ -137,7 +183,7 @@ class OfflineMapRegionManager(
                                             center = center,
                                             radiusMiles = clampedRadius,
                                             bounds = bounds,
-                                            maxZoom = clampedMaxZoom,
+                                            maxZoom = effectiveMaxZoom,
                                             mapRegionId = offlineRegion.id,
                                             mapTiles = status.completedTileCount,
                                             mapBytes = status.completedResourceSize,
@@ -147,20 +193,49 @@ class OfflineMapRegionManager(
                                 }
 
                                 override fun onError(error: OfflineRegionError) {
-                                    // Non-fatal tile retries can emit transient errors; only abort if inactive
-                                    if (error.reason == OfflineRegionError.REASON_CONNECTION) {
+                                    if (completedHandled) return
+                                    val isTransient = error.reason == OfflineRegionError.REASON_CONNECTION
+                                    fatalErrors++
+                                    if (!isTransient || fatalErrors >= 4) {
+                                        completedHandled = true
+                                        offlineRegion.setDownloadState(OfflineRegion.STATE_INACTIVE)
+                                        offlineRegion.setObserver(null)
+                                        activeOfflineRegion = null
+                                        offlineRegion.delete(object : OfflineRegion.OfflineRegionDeleteCallback {
+                                            override fun onDelete() = Unit
+                                            override fun onError(e: String) = Unit
+                                        })
+                                        if (allowFallbackStyle) {
+                                            startMapLibreDownload(
+                                                regionId = regionId,
+                                                cleanName = cleanName,
+                                                center = center,
+                                                clampedRadius = clampedRadius,
+                                                bounds = bounds,
+                                                effectiveMaxZoom = effectiveMaxZoom,
+                                                includeRallyAndPslPack = includeRallyAndPslPack,
+                                                resolvedStyleUrl = FALLBACK_OFFLINE_HTTPS_STYLE_URL,
+                                                allowFallbackStyle = false,
+                                            )
+                                        } else {
+                                            _progress.value = OfflineDownloadProgress(
+                                                errorMessage = "Map tile download failed (${error.reason}): ${error.message}",
+                                            )
+                                        }
+                                    } else {
                                         _progress.value = _progress.value.copy(
-                                            stageLabel = "Retrying tile connection (${error.message})...",
+                                            stageLabel = "Retrying connection (${error.message})...",
                                         )
                                     }
                                 }
 
                                 override fun mapboxTileCountLimitExceeded(limit: Long) {
+                                    completedHandled = true
                                     offlineRegion.setDownloadState(OfflineRegion.STATE_INACTIVE)
                                     offlineRegion.setObserver(null)
                                     activeOfflineRegion = null
                                     _progress.value = OfflineDownloadProgress(
-                                        errorMessage = "Tile limit exceeded ($limit tiles). Try a smaller radius or max zoom z14.",
+                                        errorMessage = "Tile limit exceeded ($limit tiles). Try a smaller radius or z8–z13.",
                                     )
                                 }
                             })
@@ -300,18 +375,76 @@ class OfflineMapRegionManager(
                 completedTiles = mapTiles,
                 totalTiles = mapTiles,
                 downloadedBytes = mapBytes + rallyBytes,
-                finishedMessage = note ?: "Preloaded \"$name\" (${formatBytes(mapBytes + rallyBytes)}, $roadCount roads, $signCount signs)",
+                finishedMessage = note ?: "Preloaded \"$name\" (${formatBytes(mapBytes + rallyBytes)}, $mapTiles tiles, $roadCount roads, $signCount signs)",
             )
         }
     }
 
     companion object {
+        /**
+         * Minimal HTTPS style hosted on OpenRadar GitHub Pages referencing the exact OpenFreeMap
+         * vector source (`https://tiles.openfreemap.org/planet`) and `Noto Sans Bold` glyphs used by
+         * both built-in `asset://` Day & Night styles (MapLibre Native OfflineDownload requires HTTP/HTTPS).
+         */
+        const val DEFAULT_OFFLINE_HTTPS_STYLE_URL =
+            "https://suburbazine.github.io/OpenRadar/styles/openradar_offline_base.json"
+        const val FALLBACK_OFFLINE_HTTPS_STYLE_URL =
+            "https://tiles.openfreemap.org/styles/positron"
+        const val OPENFREEMAP_MAX_NATIVE_ZOOM = 14
+        const val OPENFREEMAP_SAFE_TILE_CAP = 2_800L
+
+        fun resolveOfflineStyleUrl(styleUri: String?): String {
+            val cleaned = styleUri?.trim().orEmpty()
+            return if (cleaned.startsWith("https://", ignoreCase = true) || cleaned.startsWith("http://", ignoreCase = true)) {
+                cleaned
+            } else {
+                DEFAULT_OFFLINE_HTTPS_STYLE_URL
+            }
+        }
+
+        /**
+         * Estimates total vector tiles across z=[minZoom..maxZoom] for a region bounding box.
+         */
+        fun estimateTileCount(center: GeoPoint, radiusMiles: Double, minZoom: Int = 8, maxZoom: Int = 14): Long {
+            val b = OfflineRegionPackStore.computeBoundingBox(center, radiusMiles)
+            var total = 0L
+            for (z in minZoom..maxZoom) {
+                val (xMin, yMin) = latLonToTile(b.maxLat, b.minLon, z)
+                val (xMax, yMax) = latLonToTile(b.minLat, b.maxLon, z)
+                val w = (xMax - xMin + 1).coerceAtLeast(1).toLong()
+                val h = (yMax - yMin + 1).coerceAtLeast(1).toLong()
+                total += w * h
+            }
+            return total
+        }
+
+        /**
+         * Caps maxZoom to OpenFreeMap's native z14 ceiling and ensures large radii stay safely
+         * within OpenFreeMap's polite offline tile limit (< 3,000 tiles per region).
+         */
+        fun clampSafeMaxZoom(center: GeoPoint, radiusMiles: Double, requestedMaxZoom: Int): Int {
+            var z = requestedMaxZoom.coerceIn(10, OPENFREEMAP_MAX_NATIVE_ZOOM)
+            while (z > 11 && estimateTileCount(center, radiusMiles, 8, z) > OPENFREEMAP_SAFE_TILE_CAP) {
+                z--
+            }
+            return z
+        }
+
+        private fun latLonToTile(lat: Double, lon: Double, z: Int): Pair<Int, Int> {
+            val n = 1 shl z
+            val clampedLat = lat.coerceIn(-85.0511, 85.0511)
+            val x = floor(((lon + 180.0) / 360.0) * n).toInt().coerceIn(0, n - 1)
+            val latRad = clampedLat * PI / 180.0
+            val y = floor((1.0 - ln(tan(latRad) + 1.0 / cos(latRad)) / PI) / 2.0 * n).toInt().coerceIn(0, n - 1)
+            return x to y
+        }
+
         fun formatBytes(bytes: Long): String {
             val kb = bytes / 1024.0
             val mb = kb / 1024.0
             return when {
-                mb >= 10.0 -> String.format(java.util.Locale.US, "%.1f MB", mb)
-                mb >= 1.0 -> String.format(java.util.Locale.US, "%.2f MB", mb)
+                mb >= 10.0 -> String.format(Locale.US, "%.1f MB", mb)
+                mb >= 1.0 -> String.format(Locale.US, "%.2f MB", mb)
                 else -> "${kb.toLong().coerceAtLeast(1)} KB"
             }
         }
