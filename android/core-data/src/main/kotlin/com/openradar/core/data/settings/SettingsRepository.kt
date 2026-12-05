@@ -1,6 +1,7 @@
 package com.openradar.core.data.settings
 
 import android.content.Context
+import android.content.SharedPreferences
 import com.openradar.core.engine.model.GeoPoint
 import com.openradar.core.engine.settings.AlertHistoryEntry
 import com.openradar.core.engine.settings.LocalSightingRecord
@@ -21,8 +22,12 @@ import java.util.UUID
  */
 class SettingsRepository(
     private val storageDir: File,
+    private val backupPrefs: SharedPreferences? = null,
 ) {
-    constructor(context: Context) : this(context.filesDir)
+    constructor(context: Context) : this(
+        storageDir = context.filesDir,
+        backupPrefs = context.applicationContext.getSharedPreferences(PREFS_BACKUP, Context.MODE_PRIVATE),
+    )
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -48,7 +53,7 @@ class SettingsRepository(
     fun update(transform: (OpenRadarSettings) -> OpenRadarSettings): OpenRadarSettings {
         val next = transform(_settings.value)
         _settings.value = next
-        writeAtomic(settingsFile, SettingsCodec.encode(next))
+        persistSettings(next)
         return next
     }
 
@@ -56,7 +61,7 @@ class SettingsRepository(
     fun resetToDefaults(): OpenRadarSettings {
         val def = OpenRadarSettings()
         _settings.value = def
-        writeAtomic(settingsFile, SettingsCodec.encode(def))
+        persistSettings(def)
         return def
     }
 
@@ -119,7 +124,7 @@ class SettingsRepository(
         val parsed = SettingsCodec.parse(rawJson)
         parsed.onSuccess { next ->
             _settings.value = next
-            writeAtomic(settingsFile, SettingsCodec.encode(next))
+            persistSettings(next)
         }
         return parsed
     }
@@ -173,10 +178,27 @@ class SettingsRepository(
 
     fun exportAlertLogJson(): String = json.encodeToString(_alertLog.value)
 
+    private fun persistSettings(settings: OpenRadarSettings) {
+        val encoded = SettingsCodec.encode(settings)
+        writeAtomic(settingsFile, encoded)
+        runCatching {
+            backupPrefs?.edit()?.putString(KEY_SETTINGS_JSON, encoded)?.commit()
+        }
+    }
+
     private fun loadSettingsFromDisk(): OpenRadarSettings {
-        if (!settingsFile.exists()) return OpenRadarSettings()
-        return runCatching { SettingsCodec.parse(settingsFile.readText(Charsets.UTF_8)).getOrThrow() }
-            .getOrElse { OpenRadarSettings() }
+        if (settingsFile.exists()) {
+            val parsed = runCatching {
+                SettingsCodec.parse(settingsFile.readText(Charsets.UTF_8)).getOrThrow()
+            }.getOrNull()
+            if (parsed != null) return parsed
+        }
+        val fromPrefs = runCatching { backupPrefs?.getString(KEY_SETTINGS_JSON, null) }.getOrNull()
+        if (!fromPrefs.isNullOrBlank()) {
+            val parsed = SettingsCodec.parse(fromPrefs).getOrNull()
+            if (parsed != null) return parsed
+        }
+        return OpenRadarSettings()
     }
 
     private fun loadSightingsFromDisk(): List<LocalSightingRecord> {
@@ -197,8 +219,24 @@ class SettingsRepository(
         runCatching {
             target.parentFile?.mkdirs()
             val tmp = File(target.parentFile, target.name + ".tmp")
-            tmp.writeText(content, Charsets.UTF_8)
-            tmp.renameTo(target)
+            tmp.outputStream().use { fos ->
+                fos.write(content.toByteArray(Charsets.UTF_8))
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
+            if (!tmp.renameTo(target)) {
+                target.outputStream().use { fos ->
+                    fos.write(content.toByteArray(Charsets.UTF_8))
+                    fos.flush()
+                    runCatching { fos.fd.sync() }
+                }
+                tmp.delete()
+            }
         }
+    }
+
+    companion object {
+        private const val PREFS_BACKUP = "openradar_settings_backup"
+        private const val KEY_SETTINGS_JSON = "settings_json"
     }
 }

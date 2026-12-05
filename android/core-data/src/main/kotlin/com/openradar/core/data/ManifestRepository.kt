@@ -95,7 +95,7 @@ class ManifestRepository(
                 prefs.edit()
                     .putString(KEY_MANIFEST_URL, trimmed)
                     .putString(KEY_MANIFEST_JSON, rawJson)
-                    .apply()
+                    .commit()
                 _state.value = ManifestLoadState(
                     manifest = merged,
                     sourceUrl = trimmed,
@@ -122,7 +122,7 @@ class ManifestRepository(
             prefs.edit()
                 .putString(KEY_MANIFEST_URL, labelUrl)
                 .putString(KEY_MANIFEST_JSON, rawJson)
-                .apply()
+                .commit()
             _state.value = ManifestLoadState(
                 manifest = merged,
                 sourceUrl = labelUrl,
@@ -140,7 +140,7 @@ class ManifestRepository(
         prefs.edit()
             .remove(KEY_MANIFEST_URL)
             .remove(KEY_MANIFEST_JSON)
-            .apply()
+            .commit()
         val def = OpenRadarManifest.defaultOpen()
         _state.value = ManifestLoadState(
             manifest = def,

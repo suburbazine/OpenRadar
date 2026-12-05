@@ -202,9 +202,21 @@ class GpsLockoutStore(
         val f = storageFile ?: return
         runCatching {
             f.parentFile?.mkdirs()
+            val payload = json.encodeToString(entries).toByteArray(Charsets.UTF_8)
             val tmp = File(f.parentFile, f.name + ".tmp")
-            tmp.writeText(json.encodeToString(entries), Charsets.UTF_8)
-            tmp.renameTo(f)
+            tmp.outputStream().use { fos ->
+                fos.write(payload)
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
+            if (!tmp.renameTo(f)) {
+                f.outputStream().use { fos ->
+                    fos.write(payload)
+                    fos.flush()
+                    runCatching { fos.fd.sync() }
+                }
+                tmp.delete()
+            }
         }
     }
 }
