@@ -34,15 +34,18 @@ class RallyCorridorProvider(
     @Volatile
     private var lastLiveFetchMs: Long = 0L
     @Volatile
+    private var lastFailureMs: Long = 0L
+    @Volatile
     private var cachedLive: RallyCorridorData? = null
 
     fun fetchCorridor(
         pos: GeoPoint,
         nowMs: Long = System.currentTimeMillis(),
+        forceRefresh: Boolean = false,
     ): RallyCorridorData {
         if (!pos.isValid()) return RallyCorridorData("Waiting GPS", emptyList(), emptyList())
 
-        // 1. Offline-first preloaded regional pack
+        // 1. Offline-first preloaded regional pack (0 ms, works with zero internet)
         offlineStore?.queryCorridor(pos, radiusMeters = 1_500.0)?.let { (regionName, roads, signs) ->
             if (roads.isNotEmpty()) {
                 return RallyCorridorData(
@@ -53,12 +56,15 @@ class RallyCorridorProvider(
             }
         }
 
-        // 2. Live Overpass corridor cache (polite 800 m / 45 s throttle)
+        // 2. Live Overpass corridor cache (polite 800 m / 45 s throttle, plus 20 s retry backoff on outage)
         val prev = lastLivePos
         val movedEnough = prev == null || prev.distanceMetersTo(pos) >= 800.0
         val expired = (nowMs - lastLiveFetchMs) >= 45_000L
-        if (!movedEnough && !expired && cachedLive != null) {
+        if (!forceRefresh && !movedEnough && !expired && cachedLive != null) {
             return cachedLive!!
+        }
+        if (!forceRefresh && cachedLive == null && lastFailureMs > 0L && (nowMs - lastFailureMs) < FAILURE_RETRY_MS) {
+            return RallyCorridorData("Offline (No Pack)", emptyList(), emptyList())
         }
 
         lastLivePos = pos
@@ -92,7 +98,14 @@ class RallyCorridorProvider(
 
         if (fetched != null) {
             cachedLive = fetched
+            lastFailureMs = 0L
+        } else {
+            lastFailureMs = nowMs
         }
         return cachedLive ?: RallyCorridorData("Offline (No Pack)", emptyList(), emptyList())
+    }
+
+    companion object {
+        private const val FAILURE_RETRY_MS = 20_000L
     }
 }

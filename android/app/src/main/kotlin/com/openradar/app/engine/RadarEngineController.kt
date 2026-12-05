@@ -283,6 +283,13 @@ class RadarEngineController(private val appContext: Context) {
             }
         }
         scope.launch {
+            offlineMapManager.regions.collect {
+                if (settings.value.rally.enabled) {
+                    refreshRallyCorridorAsync(forceRefresh = true)
+                }
+            }
+        }
+        scope.launch {
             unidenDriver.status.collect { ds ->
                 if (settings.value.detector.driverMode == DetectorDriverMode.UNIDEN_BLE && !_simulationEnabled.value) {
                     applyDetectorStatus(ds)
@@ -602,11 +609,16 @@ class RadarEngineController(private val appContext: Context) {
 
     fun deleteOfflineRegion(regionId: String) = offlineMapManager.deleteRegion(regionId)
 
-    private fun refreshRallyCorridorAsync() {
-        val pos = _engineState.value.pose?.position ?: return
+    private fun refreshRallyCorridorAsync(forceRefresh: Boolean = true) {
+        val pose = _engineState.value.pose ?: return
+        val pos = pose.position
         if (!pos.isValid()) return
+        if (liveRallyCorridor.segments.isEmpty()) {
+            liveRallyCorridor = RallyCorridorData("Loading OSM...", emptyList(), emptyList())
+            evaluateNavigationAndRally(pose, force = true)
+        }
         scope.launch(Dispatchers.IO) {
-            liveRallyCorridor = rallyCorridorProvider.fetchCorridor(pos)
+            liveRallyCorridor = rallyCorridorProvider.fetchCorridor(pos, forceRefresh = forceRefresh)
             _engineState.value.pose?.let { p ->
                 evaluateNavigationAndRally(p, force = true)
             }
@@ -1240,6 +1252,7 @@ class RadarEngineController(private val appContext: Context) {
 
                         if (tick % 3 == 0 && settings.value.rally.enabled) {
                             liveRallyCorridor = rallyCorridorProvider.fetchCorridor(pose.position)
+                            evaluateNavigationAndRally(pose, force = true)
                         }
 
                         recomputeThreatFusion(pose.position, pose.bearingDeg, force = true)
@@ -1292,6 +1305,11 @@ class RadarEngineController(private val appContext: Context) {
         // 2. Rally Co-Pilot curvature, turn rate, intersection & stop-sign evaluation
         if (cfg.rally.enabled) {
             val corridor = liveRallyCorridor
+            val effectiveSourceLabel = if (corridor.segments.isEmpty() && !routeAheadPts.isNullOrEmpty()) {
+                "Active Route"
+            } else {
+                corridor.sourceLabel
+            }
             val eval = rallyPacenoteEngine.evaluate(
                 driverPos = pose.position,
                 driverBearingDeg = pose.bearingDeg,
@@ -1301,7 +1319,7 @@ class RadarEngineController(private val appContext: Context) {
                 corridorSigns = corridor.signs,
                 settings = cfg.rally,
                 unitMetric = metric,
-                dataSourceLabel = corridor.sourceLabel,
+                dataSourceLabel = effectiveSourceLabel,
                 nowMs = nowMs,
             )
             _rallyState.value = eval.state

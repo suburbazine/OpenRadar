@@ -2,6 +2,7 @@ package com.openradar.core.data
 
 import com.openradar.core.data.offline.OfflineRegionPackStore
 import com.openradar.core.data.overpass.OverpassClient
+import com.openradar.core.data.rally.RallyCorridorProvider
 import com.openradar.core.engine.model.GeoPoint
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
@@ -212,5 +213,68 @@ class OverpassClientTests {
         } finally {
             tmpDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun rallyCorridorProviderFailsOverToLiveMirrorAndBacksOffOnOutageUnlessForced() {
+        val calls = AtomicInteger(0)
+        val liveJson = """
+            {
+              "elements": [
+                {
+                  "type": "way",
+                  "id": 202,
+                  "tags": { "highway": "secondary", "name": "SR 374" },
+                  "geometry": [
+                    { "lat": 39.461, "lon": -82.535 },
+                    { "lat": 39.462, "lon": -82.536 }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        var failAll = true
+        val fakeHttp = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                calls.incrementAndGet()
+                val req = chain.request()
+                if (failAll) {
+                    Response.Builder()
+                        .request(req).protocol(Protocol.HTTP_1_1).code(502).message("Bad Gateway")
+                        .body("at capacity".toResponseBody("text/plain".toMediaType()))
+                        .build()
+                } else {
+                    Response.Builder()
+                        .request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                        .body(liveJson.toResponseBody("application/json".toMediaType()))
+                        .build()
+                }
+            })
+            .build()
+
+        val overpass = OverpassClient(
+            baseClient = fakeHttp,
+            mirrorsOverride = listOf("https://m1.example/api/interpreter"),
+        )
+        val provider = RallyCorridorProvider(offlineStore = null, overpassClient = overpass)
+        val pos = GeoPoint(39.4614, -82.5356)
+
+        // First failed call returns Offline (No Pack)
+        val r1 = provider.fetchCorridor(pos, nowMs = 10_000L)
+        assertEquals("Offline (No Pack)", r1.sourceLabel)
+        assertEquals(1, calls.get())
+
+        // Second call 5s later respects 20s failure backoff (0 extra network calls)
+        val r2 = provider.fetchCorridor(pos, nowMs = 15_000L)
+        assertEquals("Offline (No Pack)", r2.sourceLabel)
+        assertEquals(1, calls.get())
+
+        // Forced refresh (e.g. user toggles Rally or retries) bypasses backoff and loads live OSM corridor
+        failAll = false
+        val r3 = provider.fetchCorridor(pos, nowMs = 16_000L, forceRefresh = true)
+        assertEquals("Live OSM Corridor", r3.sourceLabel)
+        assertEquals(1, r3.segments.size)
+        assertEquals(2, calls.get())
     }
 }
