@@ -1676,7 +1676,7 @@ private fun AudioAndHapticsPane(
             accent = Obsidian.Violet,
         ) { m -> controller.updateSettings { it.copy(audio = it.audio.copy(streamMode = m)) } }
         Text(
-            "Tip: If spoken Co-Pilot or alert voices are silent on a CarPlay Tbox/head-unit using Navigation stream, switch Audio Stream Routing to Media.",
+            "Navigation holds transient Navigation Guidance audio focus for Android Auto & CarPlay Tbox Navigation/GPS Mix channels (add OpenRadar to your Tbox's Navi Mix app list if your box filters by app). Use Notification or Alarm for a separate phone volume slider, or Media if your Tbox mutes the Navigation bus.",
             color = Obsidian.TextSecondary,
             fontSize = 10.5.sp,
         )

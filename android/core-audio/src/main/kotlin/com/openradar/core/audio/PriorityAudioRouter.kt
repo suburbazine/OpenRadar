@@ -21,6 +21,7 @@ import com.openradar.core.engine.settings.AudioStreamMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -42,8 +43,10 @@ data class TtsEngineState(
 /**
  * Priority-aware Audio Router featuring:
  * - Zero-asset cosine-enveloped 16-bit PCM tone synthesis & dynamic proximity/strength beeper
- * - Configurable audio stream usage (Navigation / Media / Alarm / Notification)
- * - Resilient Android TTS with automatic retry, locale fallback, volume/stream params & live state
+ * - Configurable audio stream usage (Navigation / Media / Alarm / Notification) with
+ *   proper `USAGE_ASSISTANCE_NAVIGATION_GUIDANCE` transient audio focus across all alerts,
+ *   beeper ticks, and TTS speech so Android Auto & CarPlay Tboxes route onto the Navigation channel
+ * - Resilient Android TTS with automatic retry, locale fallback, volume scaling & live state
  * - Safe music coexistence (transient ducking vs soft mix) & critical haptic vibration
  */
 class PriorityAudioRouter(context: Context) {
@@ -62,8 +65,12 @@ class PriorityAudioRouter(context: Context) {
     @Volatile
     var audioSettings: AudioSettings = AudioSettings()
         set(value) {
+            val streamChanged = field.streamMode != value.streamMode
             field = value
             muted = value.masterMuted
+            if (streamChanged) {
+                releaseDuckFocus()
+            }
             if (ttsReady) {
                 runCatching { tts?.setAudioAttributes(buildAudioAttributes(value.streamMode)) }
             }
@@ -82,8 +89,17 @@ class PriorityAudioRouter(context: Context) {
     private var lastCriticalAlertMs = 0L
     @Volatile
     private var pendingGuidanceSpeech: Pair<String, Boolean>? = null
+    @Volatile
+    private var activeUtteranceId: String? = null
     private var tts: TextToSpeech? = null
     private var activeDuckFocus: AudioFocusRequest? = null
+    private var activeFocusStreamMode: AudioStreamMode? = null
+
+    private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { change ->
+        if (change == AudioManager.AUDIOFOCUS_LOSS) {
+            releaseDuckFocus()
+        }
+    }
 
     private val releaseFocusFailsafe = Runnable {
         releaseDuckFocus()
@@ -94,15 +110,19 @@ class PriorityAudioRouter(context: Context) {
     }
 
     private fun buildAudioAttributes(mode: AudioStreamMode): AudioAttributes {
-        val usage = when (mode) {
-            AudioStreamMode.NAVIGATION -> AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE
-            AudioStreamMode.MEDIA -> AudioAttributes.USAGE_MEDIA
-            AudioStreamMode.ALARM -> AudioAttributes.USAGE_ALARM
-            AudioStreamMode.NOTIFICATION -> AudioAttributes.USAGE_NOTIFICATION_EVENT
+        val (usage, contentType) = when (mode) {
+            AudioStreamMode.NAVIGATION ->
+                AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE to AudioAttributes.CONTENT_TYPE_SPEECH
+            AudioStreamMode.MEDIA ->
+                AudioAttributes.USAGE_MEDIA to AudioAttributes.CONTENT_TYPE_SPEECH
+            AudioStreamMode.ALARM ->
+                AudioAttributes.USAGE_ALARM to AudioAttributes.CONTENT_TYPE_SONIFICATION
+            AudioStreamMode.NOTIFICATION ->
+                AudioAttributes.USAGE_NOTIFICATION_EVENT to AudioAttributes.CONTENT_TYPE_SONIFICATION
         }
         return AudioAttributes.Builder()
             .setUsage(usage)
-            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .setContentType(contentType)
             .build()
     }
 
@@ -150,14 +170,26 @@ class PriorityAudioRouter(context: Context) {
                         runCatching {
                             engine?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                                 override fun onStart(utteranceId: String?) = Unit
-                                override fun onDone(utteranceId: String?) = releaseDuckFocus()
+                                override fun onDone(utteranceId: String?) {
+                                    if (utteranceId == null || utteranceId == activeUtteranceId) {
+                                        activeUtteranceId = null
+                                        // Hold Navigation channel briefly so trailing syllables never clip over USB/BT
+                                        scheduleFocusRelease(260L)
+                                    }
+                                }
                                 @Deprecated("Deprecated in API 21")
                                 override fun onError(utteranceId: String?) {
-                                    releaseDuckFocus()
+                                    if (utteranceId == null || utteranceId == activeUtteranceId) {
+                                        activeUtteranceId = null
+                                        scheduleFocusRelease(200L)
+                                    }
                                     _ttsState.value = _ttsState.value.copy(lastError = "TTS utterance failed")
                                 }
                                 override fun onError(utteranceId: String?, errorCode: Int) {
-                                    releaseDuckFocus()
+                                    if (utteranceId == null || utteranceId == activeUtteranceId) {
+                                        activeUtteranceId = null
+                                        scheduleFocusRelease(200L)
+                                    }
                                     _ttsState.value = _ttsState.value.copy(lastError = "TTS error code $errorCode")
                                 }
                             })
@@ -243,7 +275,7 @@ class PriorityAudioRouter(context: Context) {
      * Does NOT require radar threat TTS (`audioSettings.ttsEnabled`) so users who mute radar voice
      * alerts still hear Co-Pilot pacenotes and turn-by-turn guidance.
      *
-     * @return `true` if queued for speech (or pending immediate TTS init completion), `false` if suppressed.
+     * @return `true` if queued for speech, `false` if suppressed or waiting for TTS init.
      */
     fun speakGuidance(
         text: String,
@@ -266,17 +298,22 @@ class PriorityAudioRouter(context: Context) {
         val attrs = buildAudioAttributes(cfg.streamMode)
         val params = buildTtsParams(cfg)
         scope.launch {
-            val shouldDuck = cfg.duckMusicOnCritical
-            if (shouldDuck) {
-                acquireDuckFocus(attrs)
+            val needFocus = cfg.streamMode == AudioStreamMode.NAVIGATION || cfg.duckMusicOnCritical
+            if (needFocus) {
+                val newlyAcquired = acquireDuckFocus(attrs, cfg.streamMode)
+                if (newlyAcquired && cfg.streamMode == AudioStreamMode.NAVIGATION) {
+                    delay(NAV_CHANNEL_WARMUP_MS)
+                }
             }
             val utteranceId = UUID.randomUUID().toString()
+            activeUtteranceId = utteranceId
             runCatching { tts?.setAudioAttributes(attrs) }
             val queueMode = if (urgent) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
             val speakResult = runCatching {
                 tts?.speak(text, queueMode, params, utteranceId) ?: TextToSpeech.ERROR
             }.getOrDefault(TextToSpeech.ERROR)
             if (speakResult == TextToSpeech.ERROR) {
+                activeUtteranceId = null
                 releaseDuckFocus()
                 ttsReady = false
                 _ttsState.value = _ttsState.value.copy(
@@ -286,9 +323,8 @@ class PriorityAudioRouter(context: Context) {
                 )
                 pendingGuidanceSpeech = text to urgent
                 ensureTtsInitialized(force = true)
-            } else if (shouldDuck) {
-                mainHandler.removeCallbacks(releaseFocusFailsafe)
-                mainHandler.postDelayed(releaseFocusFailsafe, 6_000L)
+            } else if (needFocus) {
+                scheduleFocusRelease(6_500L)
             }
         }
         return true
@@ -300,11 +336,20 @@ class PriorityAudioRouter(context: Context) {
         if (muted || cfg.masterMuted) return
         val g = cfg.volumeGain.coerceIn(0.2f, 1.0f)
         val segs = listOf(
-            ToneSegment(740.0, 55, 25, 0.50f * g),
-            ToneSegment(1046.5, 80, 10, 0.55f * g),
+            ToneSegment(740.0, 45, 15, 0.50f * g),
+            ToneSegment(1046.5, 65, 5, 0.55f * g),
         )
+        val attrs = buildAudioAttributes(cfg.streamMode)
         scope.launch {
-            playPcmTones(segs, buildAudioAttributes(cfg.streamMode))
+            val needFocus = cfg.streamMode == AudioStreamMode.NAVIGATION
+            if (needFocus) {
+                val newlyAcquired = acquireDuckFocus(attrs, cfg.streamMode)
+                if (newlyAcquired) delay(NAV_CHANNEL_WARMUP_MS)
+            }
+            playPcmTones(segs, attrs)
+            if (needFocus) {
+                releaseDuckFocus()
+            }
         }
     }
 
@@ -326,9 +371,18 @@ class PriorityAudioRouter(context: Context) {
         nowMs: Long = System.currentTimeMillis(),
     ) {
         if (muted || audioSettings.masterMuted) return
-        val seg = policy.planDynamicBeep(maxUnmutedStrength, isCriticalBand, nowMs, audioSettings) ?: return
+        val cfg = audioSettings
+        val seg = policy.planDynamicBeep(maxUnmutedStrength, isCriticalBand, nowMs, cfg) ?: return
+        val attrs = buildAudioAttributes(cfg.streamMode)
         scope.launch {
-            playPcmTones(listOf(seg), buildAudioAttributes(audioSettings.streamMode))
+            val needFocus = cfg.streamMode == AudioStreamMode.NAVIGATION
+            if (needFocus) {
+                val newlyAcquired = acquireDuckFocus(attrs, cfg.streamMode)
+                if (newlyAcquired) delay(NAV_CHANNEL_WARMUP_MS)
+                // Keep Navigation channel smoothly open across consecutive radar beeps
+                scheduleFocusRelease(950L)
+            }
+            playPcmTones(listOf(seg), attrs)
         }
     }
 
@@ -366,32 +420,41 @@ class PriorityAudioRouter(context: Context) {
         val params = buildTtsParams(cfg)
         if (plan.triggerVibrate) vibratePulse()
         scope.launch {
-            val needDuck = plan.priority == AlertAudioPriority.CRITICAL_DUCK
-            if (needDuck) acquireDuckFocus(attrs)
+            // In NAVIGATION mode, ALWAYS request transient Navigation Guidance focus so Android Auto
+            // and CarPlay AI boxes route alerts onto the Navigation (altAudio) channel instead of Media.
+            val needFocus = cfg.streamMode == AudioStreamMode.NAVIGATION ||
+                plan.priority == AlertAudioPriority.CRITICAL_DUCK
+            if (needFocus) {
+                val newlyAcquired = acquireDuckFocus(attrs, cfg.streamMode)
+                if (newlyAcquired && cfg.streamMode == AudioStreamMode.NAVIGATION) {
+                    delay(NAV_CHANNEL_WARMUP_MS)
+                }
+            }
             playPcmTones(plan.tones, attrs)
             val text = plan.spokenText
             if (!text.isNullOrBlank() && !muted && !audioSettings.masterMuted) {
                 if (ttsReady && tts != null) {
                     val utteranceId = UUID.randomUUID().toString()
+                    activeUtteranceId = utteranceId
                     runCatching { tts?.setAudioAttributes(attrs) }
                     val res = runCatching {
                         tts?.speak(text, TextToSpeech.QUEUE_FLUSH, params, utteranceId) ?: TextToSpeech.ERROR
                     }.getOrDefault(TextToSpeech.ERROR)
                     if (res == TextToSpeech.ERROR) {
-                        if (needDuck) releaseDuckFocus()
+                        activeUtteranceId = null
+                        if (needFocus) scheduleFocusRelease(350L)
                         ttsReady = false
                         ensureTtsInitialized()
-                    } else {
-                        mainHandler.removeCallbacks(releaseFocusFailsafe)
-                        mainHandler.postDelayed(releaseFocusFailsafe, 5_000L)
+                    } else if (needFocus) {
+                        scheduleFocusRelease(6_500L)
                     }
                 } else {
-                    if (needDuck) releaseDuckFocus()
-                    pendingGuidanceSpeech = text to needDuck
+                    if (needFocus) scheduleFocusRelease(450L)
+                    pendingGuidanceSpeech = text to needFocus
                     ensureTtsInitialized()
                 }
-            } else if (needDuck) {
-                releaseDuckFocus()
+            } else if (needFocus) {
+                scheduleFocusRelease(550L)
             }
         }
     }
@@ -407,6 +470,7 @@ class PriorityAudioRouter(context: Context) {
         ttsReady = false
         ttsInitInProgress = false
         pendingGuidanceSpeech = null
+        activeUtteranceId = null
     }
 
     private fun vibratePulse() {
@@ -421,17 +485,40 @@ class PriorityAudioRouter(context: Context) {
         }
     }
 
+    /**
+     * Acquires transient ducking audio focus with [attrs].
+     * @return `true` if a new focus session was just opened (caller may wait briefly for CarPlay/AA bus warmup).
+     */
     @Synchronized
-    private fun acquireDuckFocus(attrs: AudioAttributes) {
-        val am = audioManager ?: return
-        if (activeDuckFocus != null) return
+    private fun acquireDuckFocus(attrs: AudioAttributes, mode: AudioStreamMode): Boolean {
+        val am = audioManager ?: return false
+        mainHandler.removeCallbacks(releaseFocusFailsafe)
+        if (activeDuckFocus != null && activeFocusStreamMode == mode) {
+            return false
+        }
+        if (activeDuckFocus != null) {
+            runCatching { am.abandonAudioFocusRequest(activeDuckFocus!!) }
+            activeDuckFocus = null
+            activeFocusStreamMode = null
+        }
         val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
             .setAudioAttributes(attrs)
             .setWillPauseWhenDucked(false)
+            .setAcceptsDelayedFocusGain(false)
+            .setOnAudioFocusChangeListener(focusChangeListener, mainHandler)
             .build()
-        if (am.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+        return if (am.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
             activeDuckFocus = req
+            activeFocusStreamMode = mode
+            true
+        } else {
+            false
         }
+    }
+
+    private fun scheduleFocusRelease(delayMs: Long) {
+        mainHandler.removeCallbacks(releaseFocusFailsafe)
+        mainHandler.postDelayed(releaseFocusFailsafe, delayMs.coerceAtLeast(100L))
     }
 
     @Synchronized
@@ -439,6 +526,7 @@ class PriorityAudioRouter(context: Context) {
         mainHandler.removeCallbacks(releaseFocusFailsafe)
         val req = activeDuckFocus ?: return
         activeDuckFocus = null
+        activeFocusStreamMode = null
         runCatching { audioManager?.abandonAudioFocusRequest(req) }
     }
 
@@ -471,6 +559,8 @@ class PriorityAudioRouter(context: Context) {
     }
 
     companion object {
+        private const val NAV_CHANNEL_WARMUP_MS = 65L
+
         /** Synthesizes click-free cosine-enveloped 16-bit PCM tone sequence. */
         fun synthesizePcm(segments: List<ToneSegment>, sampleRate: Int = 22_050): ShortArray {
             val totalSamples = segments.sumOf { ((it.durationMs + it.pauseAfterMs) * sampleRate) / 1000 }

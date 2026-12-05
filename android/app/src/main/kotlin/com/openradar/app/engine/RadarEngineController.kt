@@ -807,7 +807,7 @@ class RadarEngineController(private val appContext: Context) {
         if (playReadyChime && !settings.value.audio.masterMuted) {
             audioRouter.playReadyChime()
         }
-        return voiceListener.startManualListening(startDelayMs = if (playReadyChime) 240L else 100L)
+        return voiceListener.startManualListening(startDelayMs = if (playReadyChime) 320L else 100L)
     }
 
     fun refreshVoiceListener() {
