@@ -9,6 +9,13 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 class AudioPolicyTests {
 
@@ -63,5 +70,124 @@ class AudioPolicyTests {
         val strong = policy.planDynamicBeep(strength = 8, isCriticalBand = true, nowMs = 1_250L, audioSettings = cfg)
         assertNotNull(strong)
         assertTrue(strong!!.freqHz > weak!!.freqHz)
+    }
+
+    @Test
+    fun wavParser_handlesMetadataChunks_andRejectsMalformed() {
+        val pcmSamples = shortArrayOf(0, 1200, -1200, 4096, -4096, 0)
+        val wavBytes = buildWav16(sampleRate = 24_000, channels = 1, samples = pcmSamples, includeListChunk = true)
+
+        val decoded = SpeechPcmProcessor.parseWavPcm16(wavBytes)
+        assertNotNull(decoded)
+        assertEquals(24_000, decoded!!.sampleRateHz)
+        assertEquals(1, decoded.channels)
+        assertEquals(pcmSamples.size, decoded.samples.size)
+        for (i in pcmSamples.indices) {
+            assertEquals(pcmSamples[i], decoded.samples[i])
+        }
+
+        assertNull(SpeechPcmProcessor.parseWavPcm16(ByteArray(12)))
+        assertNull(SpeechPcmProcessor.parseWavPcm16("NOT_A_WAV_FILE_AT_ALL_1234567890123456789012345".toByteArray()))
+    }
+
+    @Test
+    fun speechNormalizer_boostsQuietTtsToBroadcastLoudnessWithoutClipping() {
+        // Simulate typical quiet Google TTS speech (~ -26 dBFS RMS, peak ~0.07 FS) surrounded by leading/trailing silence
+        val sampleRate = 22_050
+        val quietSpeech = ShortArray(sampleRate) { idx ->
+            if (idx < 3_000 || idx > sampleRate - 3_000) {
+                0
+            } else {
+                val env = if (idx % 4_000 < 500) 0.1 else 1.0
+                (sin(2.0 * PI * 440.0 * idx / sampleRate) * 2_200.0 * env).toInt().toShort()
+            }
+        }
+        val rawRms = activeRms(quietSpeech)
+        assertTrue("Expected quiet raw TTS RMS < 0.08, got $rawRms", rawRms < 0.08)
+
+        val normalized100 = SpeechPcmProcessor.normalizeAndBoostSpeech(quietSpeech, volumeGain = 1.0f, sampleRateHz = sampleRate)
+        val rms100 = activeRms(normalized100)
+        val peak100 = normalized100.maxOf { abs(it.toInt()) }
+        assertTrue("Expected >= 3x loudness boost at 100%, got raw=$rawRms -> norm=$rms100", rms100 >= rawRms * 3.0)
+        assertTrue("Expected broadcast RMS >= 0.22 at 100%, got $rms100", rms100 >= 0.22)
+        assertTrue("Soft limiter must prevent hard digital clipping (peak=$peak100)", peak100 < Short.MAX_VALUE)
+
+        val boosted175 = SpeechPcmProcessor.normalizeAndBoostSpeech(quietSpeech, volumeGain = 1.75f, sampleRateHz = sampleRate)
+        val rms175 = activeRms(boosted175)
+        val peak175 = boosted175.maxOf { abs(it.toInt()) }
+        assertTrue("Expected 175% boost RMS ($rms175) > 100% RMS ($rms100)", rms175 > rms100)
+        assertTrue("Soft limiter must cap peak below hard clip at 175% (peak=$peak175)", peak175 < Short.MAX_VALUE)
+    }
+
+    @Test
+    fun speechNormalizer_preservesSilenceWithoutAmplifyingNoise() {
+        val silence = ShortArray(2_000) { 0 }
+        val out = SpeechPcmProcessor.normalizeAndBoostSpeech(silence, volumeGain = 2.0f)
+        assertEquals(silence.size, out.size)
+        assertTrue(out.all { it == 0.toShort() })
+    }
+
+    @Test
+    fun alertPolicy_supportsBoostGainAbove100PercentSafely() {
+        val policy = AlertAudioPolicy()
+        val boostedCfg = com.openradar.core.engine.settings.AudioSettings(volumeGain = 1.8f)
+        val cam = MapThreat("c2", ThreatKind.CAMERA, ThreatSeverity.ADVISORY, GeoPoint(40.01, -83.0), "Speed Camera", distanceMeters = 600.0)
+        val plan = policy.planForThreat(cam, muted = false, nowMs = 5_000L, audioSettings = boostedCfg)
+        assertNotNull(plan)
+        assertTrue(plan!!.tones.all { it.gain in 0.08f..0.95f })
+    }
+
+    private fun activeRms(samples: ShortArray): Double {
+        var sumSq = 0.0
+        var count = 0
+        for (s in samples) {
+            val f = s / 32768.0
+            if (abs(f) >= 0.015) {
+                sumSq += f * f
+                count++
+            }
+        }
+        return if (count == 0) 0.0 else sqrt(sumSq / count)
+    }
+
+    private fun buildWav16(
+        sampleRate: Int,
+        channels: Int,
+        samples: ShortArray,
+        includeListChunk: Boolean = false,
+    ): ByteArray {
+        val body = ByteArrayOutputStream()
+        fun writeFourCC(s: String) = body.write(s.toByteArray(Charsets.US_ASCII))
+        fun writeIntLE(v: Int) = body.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(v).array())
+        fun writeShortLE(v: Int) = body.write(ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN).putShort(v.toShort()).array())
+
+        writeFourCC("WAVE")
+        writeFourCC("fmt ")
+        writeIntLE(16)
+        writeShortLE(1) // PCM
+        writeShortLE(channels)
+        writeIntLE(sampleRate)
+        writeIntLE(sampleRate * channels * 2)
+        writeShortLE(channels * 2)
+        writeShortLE(16)
+
+        if (includeListChunk) {
+            writeFourCC("JUNK")
+            writeIntLE(4)
+            writeIntLE(0)
+        }
+
+        writeFourCC("data")
+        writeIntLE(samples.size * 2)
+        for (s in samples) {
+            writeShortLE(s.toInt())
+        }
+
+        val payload = body.toByteArray()
+        val out = ByteArrayOutputStream()
+        out.write("RIFF".toByteArray(Charsets.US_ASCII))
+        out.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(payload.size).array())
+        out.write(payload)
+        return out.toByteArray()
     }
 }

@@ -1604,7 +1604,14 @@ private fun AudioAndHapticsPane(
         ObsidianToggleRow("Master Audio Mute", "Silence all alert tones, beeper, and voice callouts", au.masterMuted, Obsidian.Amber) { on ->
             controller.updateSettings { it.copy(audio = it.audio.copy(masterMuted = on)) }
         }
-        ObsidianSliderRow("Alert Volume Gain", "${(au.volumeGain * 100).roundToInt()}%", au.volumeGain, 0.15f..1.0f, accent = Obsidian.Violet) { v ->
+        val gainPct = (au.volumeGain * 100).roundToInt()
+        ObsidianSliderRow(
+            title = "Alert & Co-Pilot Gain",
+            valueLabel = if (gainPct > 105) "$gainPct% (Boost)" else "$gainPct%",
+            value = au.volumeGain.coerceIn(0.25f, 2.0f),
+            range = 0.25f..2.0f,
+            accent = Obsidian.Violet,
+        ) { v ->
             controller.updateSettings { it.copy(audio = it.audio.copy(volumeGain = v)) }
         }
         ObsidianChipSelector(
@@ -1619,7 +1626,7 @@ private fun AudioAndHapticsPane(
             accent = Obsidian.Violet,
         ) { m -> controller.updateSettings { it.copy(audio = it.audio.copy(streamMode = m)) } }
         Text(
-            "Navigation holds transient Navigation Guidance audio focus for Android Auto & CarPlay Tbox Navigation/GPS Mix channels (add OpenRadar to your Tbox's Navi Mix app list if your box filters by app). Use Notification or Alarm for a separate phone volume slider, or Media if your Tbox mutes the Navigation bus.",
+            "Navigation requests transient Navigation Guidance focus for Android Auto & AAOS Navigation channels. On single-loopback CarPlay AI boxes (e.g. Carlinkit Tbox), concurrent media + alerts share CarPlay Media, so OpenRadar normalizes speech to broadcast loudness and supports up to 200% Boost above ducked music.",
             color = Obsidian.TextSecondary,
             fontSize = 10.5.sp,
         )

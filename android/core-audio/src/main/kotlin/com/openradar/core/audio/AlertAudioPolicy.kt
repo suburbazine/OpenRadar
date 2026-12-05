@@ -75,7 +75,7 @@ class AlertAudioPolicy(
         }
         lastAnnouncedMs[threat.id] = nowMs
 
-        val g = audioSettings.volumeGain.coerceIn(0.15f, 1.0f)
+        val g = audioSettings.volumeGain.coerceIn(0.15f, 2.0f)
         val tones = buildTonesForProfile(threat.kind, isCritical, audioSettings.toneProfile, g)
 
         val spoken = if (audioSettings.ttsEnabled && (isCritical || threat.kind == ThreatKind.CAMERA || threat.kind == ThreatKind.POLICE)) {
@@ -119,7 +119,7 @@ class AlertAudioPolicy(
             freqHz = freq,
             durationMs = if (clamped >= 6) 55 else 70,
             pauseAfterMs = 15,
-            gain = (0.55f * audioSettings.volumeGain).coerceIn(0.1f, 0.9f),
+            gain = (0.65f * audioSettings.volumeGain.coerceIn(0.15f, 2.0f)).coerceIn(0.1f, 0.95f),
         )
     }
 
@@ -170,8 +170,8 @@ class AlertAudioPolicy(
                     ToneSegment(660.0, 100, 35, 0.65f),
                     ToneSegment(880.0, 120, 40, 0.65f),
                 )
-                ThreatKind.CAMERA, ThreatKind.ALPR -> listOf(ToneSegment(880.0, 80, 40, 0.45f))
-                else -> listOf(ToneSegment(620.0, 80, 40, 0.40f))
+                ThreatKind.CAMERA, ThreatKind.ALPR -> listOf(ToneSegment(880.0, 80, 40, 0.60f))
+                else -> listOf(ToneSegment(620.0, 80, 40, 0.52f))
             }
         }
         return raw.map { it.copy(gain = (it.gain * gainScale).coerceIn(0.08f, 0.95f)) }

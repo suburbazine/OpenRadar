@@ -184,7 +184,7 @@ data class DetectorSettings(
 @Serializable
 data class AudioSettings(
     val masterMuted: Boolean = false,
-    val volumeGain: Float = 0.85f,
+    val volumeGain: Float = 1.0f,
     val streamMode: AudioStreamMode = AudioStreamMode.NAVIGATION,
     val toneProfile: ToneProfile = ToneProfile.TACTICAL,
     val duckMusicOnCritical: Boolean = true,
@@ -408,7 +408,7 @@ data class OpenRadarSettings(
                     alertPotholes = true,
                 ),
                 detector = DetectorSettings(quietRideSpeedMph = 0),
-                audio = AudioSettings(volumeGain = 0.95f, dynamicBeeperEnabled = true),
+                audio = AudioSettings(volumeGain = 1.35f, dynamicBeeperEnabled = true),
             ),
         )
     }

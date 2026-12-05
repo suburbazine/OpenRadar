@@ -18,16 +18,24 @@ import android.speech.tts.UtteranceProgressListener
 import com.openradar.core.engine.model.MapThreat
 import com.openradar.core.engine.settings.AudioSettings
 import com.openradar.core.engine.settings.AudioStreamMode
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.PI
 import kotlin.math.min
 import kotlin.math.sin
@@ -91,6 +99,16 @@ class PriorityAudioRouter(context: Context) {
     private var pendingGuidanceSpeech: Pair<String, Boolean>? = null
     @Volatile
     private var activeUtteranceId: String? = null
+    @Volatile
+    private var activeSpeechTrack: AudioTrack? = null
+    private val speechGeneration = AtomicLong(0L)
+    private val playbackMutex = Mutex()
+    private val pendingSyntheses = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+    private val wavCacheLock = Any()
+    private val wavCache = object : LinkedHashMap<String, DecodedWavPcm>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, DecodedWavPcm>?): Boolean =
+            size > MAX_CACHED_PHRASES
+    }
     private var tts: TextToSpeech? = null
     private var activeDuckFocus: AudioFocusRequest? = null
     private var activeFocusStreamMode: AudioStreamMode? = null
@@ -153,6 +171,8 @@ class PriorityAudioRouter(context: Context) {
 
         val oldTts = tts
         tts = null
+        synchronized(wavCacheLock) { wavCache.clear() }
+        failAllPendingSyntheses()
         if (oldTts != null) {
             runCatching { oldTts.shutdown() }
         }
@@ -171,6 +191,11 @@ class PriorityAudioRouter(context: Context) {
                             engine?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                                 override fun onStart(utteranceId: String?) = Unit
                                 override fun onDone(utteranceId: String?) {
+                                    val synth = utteranceId?.let { pendingSyntheses.remove(it) }
+                                    if (synth != null) {
+                                        synth.complete(true)
+                                        return
+                                    }
                                     if (utteranceId == null || utteranceId == activeUtteranceId) {
                                         activeUtteranceId = null
                                         // Hold Navigation channel briefly so trailing syllables never clip over USB/BT
@@ -179,6 +204,11 @@ class PriorityAudioRouter(context: Context) {
                                 }
                                 @Deprecated("Deprecated in API 21")
                                 override fun onError(utteranceId: String?) {
+                                    val synth = utteranceId?.let { pendingSyntheses.remove(it) }
+                                    if (synth != null) {
+                                        synth.complete(false)
+                                        return
+                                    }
                                     if (utteranceId == null || utteranceId == activeUtteranceId) {
                                         activeUtteranceId = null
                                         scheduleFocusRelease(200L)
@@ -186,6 +216,11 @@ class PriorityAudioRouter(context: Context) {
                                     _ttsState.value = _ttsState.value.copy(lastError = "TTS utterance failed")
                                 }
                                 override fun onError(utteranceId: String?, errorCode: Int) {
+                                    val synth = utteranceId?.let { pendingSyntheses.remove(it) }
+                                    if (synth != null) {
+                                        synth.complete(false)
+                                        return
+                                    }
                                     if (utteranceId == null || utteranceId == activeUtteranceId) {
                                         activeUtteranceId = null
                                         scheduleFocusRelease(200L)
@@ -297,35 +332,42 @@ class PriorityAudioRouter(context: Context) {
 
         val cfg = audioSettings
         val attrs = buildAudioAttributes(cfg.streamMode)
-        val params = buildTtsParams(cfg)
+        val gen = if (flushQueue) {
+            interruptActiveSpeech()
+        } else {
+            speechGeneration.get()
+        }
         scope.launch {
-            val needFocus = cfg.streamMode == AudioStreamMode.NAVIGATION || cfg.duckMusicOnCritical
-            if (needFocus) {
-                val newlyAcquired = acquireDuckFocus(attrs, cfg.streamMode)
-                if (newlyAcquired && cfg.streamMode == AudioStreamMode.NAVIGATION) {
-                    delay(NAV_CHANNEL_WARMUP_MS)
+            // Synthesize WAV *before* ducking music so Spotify stays full volume during ~40-80ms TTS synth
+            val decoded = synthesizeSpeechPcm(text)
+            if (speechGeneration.get() != gen || muted || audioSettings.masterMuted) return@launch
+
+            playbackMutex.withLock {
+                if (speechGeneration.get() != gen || muted || audioSettings.masterMuted) return@withLock
+                val liveCfg = audioSettings
+                val liveAttrs = buildAudioAttributes(liveCfg.streamMode)
+                val needFocus = liveCfg.streamMode == AudioStreamMode.NAVIGATION || liveCfg.duckMusicOnCritical
+                if (needFocus) {
+                    val newlyAcquired = acquireDuckFocus(liveAttrs, liveCfg.streamMode)
+                    if (newlyAcquired && liveCfg.streamMode == AudioStreamMode.NAVIGATION) {
+                        delay(NAV_CHANNEL_WARMUP_MS)
+                    }
                 }
-            }
-            val utteranceId = UUID.randomUUID().toString()
-            activeUtteranceId = utteranceId
-            runCatching { tts?.setAudioAttributes(attrs) }
-            val queueMode = if (flushQueue) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
-            val speakResult = runCatching {
-                tts?.speak(text, queueMode, params, utteranceId) ?: TextToSpeech.ERROR
-            }.getOrDefault(TextToSpeech.ERROR)
-            if (speakResult == TextToSpeech.ERROR) {
-                activeUtteranceId = null
-                releaseDuckFocus()
-                ttsReady = false
-                _ttsState.value = _ttsState.value.copy(
-                    ready = false,
-                    statusLabel = "TTS Reconnecting...",
-                    lastError = "Speech engine disconnected; retrying",
-                )
-                pendingGuidanceSpeech = text to urgent
-                ensureTtsInitialized(force = true)
-            } else if (needFocus) {
-                scheduleFocusRelease(6_500L)
+                if (decoded != null) {
+                    playSpeechPcm(decoded, liveCfg.volumeGain, liveAttrs, gen)
+                    if (needFocus && speechGeneration.get() == gen) {
+                        scheduleFocusRelease(240L)
+                    }
+                } else {
+                    speakDirectFallback(
+                        text = text,
+                        cfg = liveCfg,
+                        attrs = liveAttrs,
+                        needFocus = needFocus,
+                        flushQueue = flushQueue,
+                        urgent = urgent,
+                    )
+                }
             }
         }
         return true
@@ -335,10 +377,10 @@ class PriorityAudioRouter(context: Context) {
     fun playReadyChime() {
         val cfg = audioSettings
         if (muted || cfg.masterMuted) return
-        val g = cfg.volumeGain.coerceIn(0.2f, 1.0f)
+        val g = cfg.volumeGain.coerceIn(0.25f, 2.0f)
         val segs = listOf(
-            ToneSegment(740.0, 45, 15, 0.50f * g),
-            ToneSegment(1046.5, 65, 5, 0.55f * g),
+            ToneSegment(740.0, 45, 15, (0.55f * g).coerceAtMost(0.95f)),
+            ToneSegment(1046.5, 65, 5, (0.62f * g).coerceAtMost(0.95f)),
         )
         val attrs = buildAudioAttributes(cfg.streamMode)
         scope.launch {
@@ -390,14 +432,14 @@ class PriorityAudioRouter(context: Context) {
     /** Triggered from the Obsidian Settings Studio to live-test tones, TTS, ducking, and vibration. */
     fun playTestAlert(critical: Boolean) {
         val cfg = audioSettings
-        val g = cfg.volumeGain.coerceIn(0.2f, 1.0f)
+        val g = cfg.volumeGain.coerceIn(0.25f, 2.0f)
         val plan = if (critical) {
             AudioAlertPlan(
                 alertKey = "test_crit",
                 priority = if (cfg.duckMusicOnCritical) AlertAudioPriority.CRITICAL_DUCK else AlertAudioPriority.ADVISORY_MIX,
                 tones = listOf(
-                    ToneSegment(1480.0, 100, 35, 0.8f * g),
-                    ToneSegment(1860.0, 120, 35, 0.8f * g),
+                    ToneSegment(1480.0, 100, 35, (0.82f * g).coerceAtMost(0.95f)),
+                    ToneSegment(1860.0, 120, 35, (0.85f * g).coerceAtMost(0.95f)),
                 ),
                 spokenText = if (cfg.ttsEnabled) "Critical Ka band 34.7 gigahertz ahead" else null,
                 triggerVibrate = cfg.vibrateOnCritical,
@@ -406,7 +448,7 @@ class PriorityAudioRouter(context: Context) {
             AudioAlertPlan(
                 alertKey = "test_adv",
                 priority = AlertAudioPriority.ADVISORY_MIX,
-                tones = listOf(ToneSegment(880.0, 90, 35, 0.55f * g)),
+                tones = listOf(ToneSegment(880.0, 90, 35, (0.62f * g).coerceAtMost(0.95f))),
                 spokenText = if (cfg.ttsEnabled) "Speed camera, half mile ahead" else null,
                 triggerVibrate = false,
             )
@@ -418,49 +460,67 @@ class PriorityAudioRouter(context: Context) {
         if (muted || audioSettings.masterMuted) return
         val cfg = audioSettings
         val attrs = buildAudioAttributes(cfg.streamMode)
-        val params = buildTtsParams(cfg)
         if (plan.triggerVibrate) vibratePulse()
+        val text = plan.spokenText
+        val gen = if (!text.isNullOrBlank()) interruptActiveSpeech() else speechGeneration.get()
         scope.launch {
-            // In NAVIGATION mode, ALWAYS request transient Navigation Guidance focus so Android Auto
-            // and CarPlay AI boxes route alerts onto the Navigation (altAudio) channel instead of Media.
-            val needFocus = cfg.streamMode == AudioStreamMode.NAVIGATION ||
-                plan.priority == AlertAudioPriority.CRITICAL_DUCK
-            if (needFocus) {
-                val newlyAcquired = acquireDuckFocus(attrs, cfg.streamMode)
-                if (newlyAcquired && cfg.streamMode == AudioStreamMode.NAVIGATION) {
-                    delay(NAV_CHANNEL_WARMUP_MS)
-                }
+            // Overlap TTS WAV synthesis with alert chime playback so voice follows chime with ~0ms lag
+            val synthJob = if (!text.isNullOrBlank() && ttsReady && tts != null) {
+                async { synthesizeSpeechPcm(text) }
+            } else {
+                null
             }
-            playPcmTones(plan.tones, attrs)
-            val text = plan.spokenText
-            if (!text.isNullOrBlank() && !muted && !audioSettings.masterMuted) {
-                if (ttsReady && tts != null) {
-                    val utteranceId = UUID.randomUUID().toString()
-                    activeUtteranceId = utteranceId
-                    runCatching { tts?.setAudioAttributes(attrs) }
-                    val res = runCatching {
-                        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, params, utteranceId) ?: TextToSpeech.ERROR
-                    }.getOrDefault(TextToSpeech.ERROR)
-                    if (res == TextToSpeech.ERROR) {
-                        activeUtteranceId = null
-                        if (needFocus) scheduleFocusRelease(350L)
-                        ttsReady = false
-                        ensureTtsInitialized()
-                    } else if (needFocus) {
-                        scheduleFocusRelease(6_500L)
-                    }
-                } else {
-                    if (needFocus) scheduleFocusRelease(450L)
-                    pendingGuidanceSpeech = text to needFocus
-                    ensureTtsInitialized()
+            playbackMutex.withLock {
+                if (muted || audioSettings.masterMuted) {
+                    synthJob?.cancel()
+                    return@withLock
                 }
-            } else if (needFocus) {
-                scheduleFocusRelease(550L)
+                val liveCfg = audioSettings
+                val liveAttrs = buildAudioAttributes(liveCfg.streamMode)
+                val needFocus = liveCfg.streamMode == AudioStreamMode.NAVIGATION ||
+                    plan.priority == AlertAudioPriority.CRITICAL_DUCK
+                if (needFocus) {
+                    val newlyAcquired = acquireDuckFocus(liveAttrs, liveCfg.streamMode)
+                    if (newlyAcquired && liveCfg.streamMode == AudioStreamMode.NAVIGATION) {
+                        delay(NAV_CHANNEL_WARMUP_MS)
+                    }
+                }
+                playPcmTones(plan.tones, liveAttrs)
+                if (!text.isNullOrBlank() && !muted && !audioSettings.masterMuted) {
+                    if (ttsReady && tts != null) {
+                        val decoded = synthJob?.await()
+                        if (speechGeneration.get() != gen) return@withLock
+                        if (decoded != null) {
+                            playSpeechPcm(decoded, liveCfg.volumeGain, liveAttrs, gen)
+                            if (needFocus && speechGeneration.get() == gen) {
+                                scheduleFocusRelease(240L)
+                            }
+                        } else {
+                            speakDirectFallback(
+                                text = text,
+                                cfg = liveCfg,
+                                attrs = liveAttrs,
+                                needFocus = needFocus,
+                                flushQueue = true,
+                                urgent = needFocus,
+                            )
+                        }
+                    } else {
+                        if (needFocus) scheduleFocusRelease(450L)
+                        pendingGuidanceSpeech = text to needFocus
+                        ensureTtsInitialized()
+                    }
+                } else if (needFocus) {
+                    scheduleFocusRelease(400L)
+                }
             }
         }
     }
 
     fun shutdown() {
+        interruptActiveSpeech()
+        failAllPendingSyntheses()
+        synchronized(wavCacheLock) { wavCache.clear() }
         mainHandler.removeCallbacks(releaseFocusFailsafe)
         releaseDuckFocus()
         runCatching {
@@ -472,6 +532,181 @@ class PriorityAudioRouter(context: Context) {
         ttsInitInProgress = false
         pendingGuidanceSpeech = null
         activeUtteranceId = null
+    }
+
+    private fun interruptActiveSpeech(): Long {
+        val next = speechGeneration.incrementAndGet()
+        activeSpeechTrack?.let { trk ->
+            runCatching {
+                trk.pause()
+                trk.flush()
+            }
+        }
+        runCatching { tts?.stop() }
+        return next
+    }
+
+    private fun failAllPendingSyntheses() {
+        val keys = pendingSyntheses.keys.toList()
+        for (k in keys) {
+            pendingSyntheses.remove(k)?.complete(false)
+        }
+    }
+
+    private suspend fun synthesizeSpeechPcm(text: String): DecodedWavPcm? {
+        val engine = tts ?: return null
+        if (!ttsReady) return null
+        val cacheKey = "${_ttsState.value.engineName.orEmpty()}|$text"
+        synchronized(wavCacheLock) {
+            wavCache[cacheKey]?.let { return it }
+        }
+        val cacheDir = runCatching {
+            File(appContext.cacheDir, "tts_pcm").apply { mkdirs() }
+        }.getOrNull() ?: return null
+
+        val synthId = "synth_${UUID.randomUUID()}"
+        val wavFile = File(cacheDir, "$synthId.wav")
+        val deferred = CompletableDeferred<Boolean>()
+        pendingSyntheses[synthId] = deferred
+        return try {
+            val res = runCatching {
+                engine.synthesizeToFile(text, Bundle(), wavFile, synthId)
+            }.getOrDefault(TextToSpeech.ERROR)
+            if (res != TextToSpeech.SUCCESS) {
+                null
+            } else {
+                val ok = withTimeoutOrNull(SYNTH_TIMEOUT_MS) { deferred.await() } == true
+                if (!ok || !wavFile.exists() || wavFile.length() < 44L) {
+                    null
+                } else {
+                    val decoded = runCatching {
+                        SpeechPcmProcessor.parseWavPcm16(wavFile.readBytes())
+                    }.getOrNull()
+                    if (decoded != null) {
+                        synchronized(wavCacheLock) {
+                            wavCache[cacheKey] = decoded
+                        }
+                    }
+                    decoded
+                }
+            }
+        } finally {
+            pendingSyntheses.remove(synthId)
+            runCatching { wavFile.delete() }
+        }
+    }
+
+    private fun playSpeechPcm(
+        decoded: DecodedWavPcm,
+        volumeGain: Float,
+        attrs: AudioAttributes,
+        gen: Long,
+    ) {
+        val boosted = SpeechPcmProcessor.normalizeAndBoostSpeech(
+            samples = decoded.samples,
+            volumeGain = volumeGain,
+            sampleRateHz = decoded.sampleRateHz,
+            channels = decoded.channels,
+        )
+        if (boosted.isEmpty()) return
+        val channels = decoded.channels.coerceIn(1, 2)
+        val channelMask = if (channels == 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
+        val minBuf = AudioTrack.getMinBufferSize(
+            decoded.sampleRateHz,
+            channelMask,
+            AudioFormat.ENCODING_PCM_16BIT,
+        ).coerceAtLeast(4096)
+        val chunkSamples = ((decoded.sampleRateHz * channels) / 25).coerceAtLeast(512)
+        val bufferBytes = maxOf(minBuf * 2, chunkSamples * 2 * 3)
+
+        var track: AudioTrack? = null
+        try {
+            track = AudioTrack.Builder()
+                .setAudioAttributes(attrs)
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(decoded.sampleRateHz)
+                        .setChannelMask(channelMask)
+                        .build(),
+                )
+                .setBufferSizeInBytes(bufferBytes)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+            if (track.state != AudioTrack.STATE_INITIALIZED) return
+
+            activeSpeechTrack = track
+            track.play()
+
+            var offset = 0
+            var preempted = false
+            while (offset < boosted.size) {
+                if (speechGeneration.get() != gen || muted || audioSettings.masterMuted) {
+                    preempted = true
+                    break
+                }
+                val count = min(chunkSamples, boosted.size - offset)
+                val written = track.write(boosted, offset, count, AudioTrack.WRITE_BLOCKING)
+                if (written <= 0) {
+                    preempted = true
+                    break
+                }
+                offset += written
+            }
+
+            if (!preempted) {
+                // Append 40 ms silent tail and wait for playback head to drain so the last syllable never clips
+                val tailSamples = ((decoded.sampleRateHz * channels) / 25).coerceAtLeast(256)
+                track.write(ShortArray(tailSamples), 0, tailSamples, AudioTrack.WRITE_BLOCKING)
+                val totalFrames = (boosted.size + tailSamples) / channels
+                val deadlineMs = System.currentTimeMillis() + ((totalFrames * 1000L) / decoded.sampleRateHz) + 450L
+                while (System.currentTimeMillis() < deadlineMs) {
+                    if (speechGeneration.get() != gen || muted || audioSettings.masterMuted) break
+                    val head = runCatching { track.playbackHeadPosition }.getOrDefault(totalFrames)
+                    if (head >= totalFrames - (decoded.sampleRateHz / 50)) break
+                    Thread.sleep(20L)
+                }
+            }
+        } catch (_: Throwable) {
+            // Best-effort playback; never crash caller
+        } finally {
+            if (activeSpeechTrack === track) {
+                activeSpeechTrack = null
+            }
+            runCatching { track?.stop() }
+            runCatching { track?.release() }
+        }
+    }
+
+    private fun speakDirectFallback(
+        text: String,
+        cfg: AudioSettings,
+        attrs: AudioAttributes,
+        needFocus: Boolean,
+        flushQueue: Boolean,
+        urgent: Boolean,
+    ) {
+        val utteranceId = UUID.randomUUID().toString()
+        activeUtteranceId = utteranceId
+        runCatching { tts?.setAudioAttributes(attrs) }
+        val queueMode = if (flushQueue) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+        val speakResult = runCatching {
+            tts?.speak(text, queueMode, buildTtsParams(cfg), utteranceId) ?: TextToSpeech.ERROR
+        }.getOrDefault(TextToSpeech.ERROR)
+        if (speakResult == TextToSpeech.ERROR) {
+            activeUtteranceId = null
+            if (needFocus) scheduleFocusRelease(300L)
+            ttsReady = false
+            _ttsState.value = _ttsState.value.copy(
+                ready = false,
+                statusLabel = "TTS Reconnecting...",
+                lastError = "Speech engine disconnected; retrying",
+            )
+            pendingGuidanceSpeech = text to urgent
+            ensureTtsInitialized(force = true)
+        } else if (needFocus) {
+            scheduleFocusRelease(6_500L)
+        }
     }
 
     private fun vibratePulse() {
@@ -561,6 +796,8 @@ class PriorityAudioRouter(context: Context) {
 
     companion object {
         private const val NAV_CHANNEL_WARMUP_MS = 65L
+        private const val SYNTH_TIMEOUT_MS = 2_500L
+        private const val MAX_CACHED_PHRASES = 24
 
         /** Synthesizes click-free cosine-enveloped 16-bit PCM tone sequence. */
         fun synthesizePcm(segments: List<ToneSegment>, sampleRate: Int = 22_050): ShortArray {
