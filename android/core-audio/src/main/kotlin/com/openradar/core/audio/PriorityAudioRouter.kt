@@ -282,6 +282,7 @@ class PriorityAudioRouter(context: Context) {
         urgent: Boolean = false,
         nowMs: Long = System.currentTimeMillis(),
         ignoreCriticalWindow: Boolean = false,
+        flushQueue: Boolean = urgent,
     ): Boolean {
         if (muted || audioSettings.masterMuted) return false
         if (text.isBlank()) return false
@@ -308,7 +309,7 @@ class PriorityAudioRouter(context: Context) {
             val utteranceId = UUID.randomUUID().toString()
             activeUtteranceId = utteranceId
             runCatching { tts?.setAudioAttributes(attrs) }
-            val queueMode = if (urgent) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+            val queueMode = if (flushQueue) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
             val speakResult = runCatching {
                 tts?.speak(text, queueMode, params, utteranceId) ?: TextToSpeech.ERROR
             }.getOrDefault(TextToSpeech.ERROR)

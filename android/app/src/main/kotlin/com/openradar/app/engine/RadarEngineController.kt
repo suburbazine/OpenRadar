@@ -1832,7 +1832,13 @@ class RadarEngineController(private val appContext: Context) {
             )
             _rallyState.value = eval.state
             eval.voiceCallout?.let { call ->
-                val spoken = audioRouter.speakGuidance(call.spokenText, urgent = call.urgent, nowMs = nowMs)
+                // Flush any stale prior pacenote so Co-Pilot never piles up a backlog of old turns
+                val spoken = audioRouter.speakGuidance(
+                    text = call.spokenText,
+                    urgent = call.urgent,
+                    nowMs = nowMs,
+                    flushQueue = true,
+                )
                 if (spoken) {
                     voiceListener.pauseForTts(3_200L)
                 } else {

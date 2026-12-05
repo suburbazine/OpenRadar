@@ -133,16 +133,35 @@ data class RallyCopilotState(
  */
 class RallyPacenoteEngine {
 
-    private val announcedKeys = LinkedHashMap<String, Long>()
+    private data class AnnouncedRecord(
+        val id: String,
+        val position: GeoPoint,
+        val category: RallyCalloutCategory,
+        val direction: RallyTurnDirection,
+        val signKind: RallySignKind?,
+        val announcedAtMs: Long,
+        var closeReminded: Boolean = false,
+    )
+
+    private val recentAnnouncements = ArrayList<AnnouncedRecord>()
+    private var lastVoiceAtMs: Long = 0L
+    private var previousVoiceAtMs: Long = 0L
 
     fun reset() {
-        announcedKeys.clear()
+        recentAnnouncements.clear()
+        lastVoiceAtMs = 0L
+        previousVoiceAtMs = 0L
     }
 
     /** Reverts announcement tracking if TTS was temporarily unavailable or suppressed by a critical radar alert. */
     fun revertAnnouncement(callout: RallyVoiceCallout) {
-        announcedKeys.remove(callout.key)
-        callout.chainedKey?.let { announcedKeys.remove(it) }
+        if (callout.key.endsWith(":close")) {
+            val baseId = callout.key.removeSuffix(":close")
+            recentAnnouncements.firstOrNull { it.id == baseId }?.closeReminded = false
+        } else {
+            recentAnnouncements.removeAll { it.id == callout.key || (callout.chainedKey != null && it.id == callout.chainedKey) }
+            lastVoiceAtMs = previousVoiceAtMs
+        }
     }
 
     data class EvaluationResult(
@@ -215,17 +234,14 @@ class RallyPacenoteEngine {
         val peakImmediateRate = combined.firstOrNull { it.category == RallyCalloutCategory.CURVE && it.distanceMeters <= 120.0 }
             ?.turnRateDegPerSec ?: 0.0
 
-        // 5. Speed-adaptive voice callout scheduler (with "into" chaining for close consecutive corners)
+        // 5. Speed-adaptive voice callout scheduler (strictly next turn only, or 2 chained if very close)
         val voice = if (settings.voiceCalloutsEnabled && speedMps >= 2.5) {
             scheduleVoiceCallout(combined, speedMps, settings, unitMetric, nowMs)
         } else null
 
-        // Prune stale announcement keys older than 60s
-        if (announcedKeys.size > 120) {
-            val iter = announcedKeys.entries.iterator()
-            while (iter.hasNext()) {
-                if ((nowMs - iter.next().value) > 60_000L) iter.remove()
-            }
+        // Prune stale announcement records older than 60s
+        if (recentAnnouncements.size > 40) {
+            recentAnnouncements.removeAll { (nowMs - it.announcedAtMs) > 60_000L }
         }
 
         return EvaluationResult(
@@ -248,58 +264,93 @@ class RallyPacenoteEngine {
         unitMetric: Boolean,
         nowMs: Long,
     ): RallyVoiceCallout? {
-        val leadDistMeters = (speedMps * settings.lookaheadSeconds.coerceIn(4f, 14f)).coerceIn(110.0, 480.0)
+        val primary = callouts.firstOrNull() ?: return null
+        val leadDistMeters = (speedMps * settings.lookaheadSeconds.coerceIn(3f, 10f)).coerceIn(85.0, 300.0)
+        if (primary.distanceMeters > leadDistMeters) return null
 
-        // 1. Prioritize urgent close reminders for already-announced Stop Signs, Hairpins, and Grade 1–2 corners
-        for (item in callouts) {
-            if (item.distanceMeters > 85.0) break
-            val spatialKey = buildSpatialKey(item)
-            val lastSpoken = announcedKeys[spatialKey] ?: continue
-            val closeKey = "$spatialKey:close"
-            val isCriticalAhead = item.signKind == RallySignKind.STOP_SIGN ||
-                (item.category == RallyCalloutCategory.CURVE && item.grade <= 2)
-            if (isCriticalAhead && (nowMs - lastSpoken) > 3_500L && !announcedKeys.containsKey(closeKey)) {
-                announcedKeys[closeKey] = nowMs
-                val text = if (item.signKind == RallySignKind.STOP_SIGN) {
+        val existing = findMatchingAnnouncement(primary, nowMs)
+        if (existing != null) {
+            // Stay silent for everything behind `primary` until you pass it;
+            // only fire a single close caution reminder for critical Stop Signs / Hairpins / Grade 1–2
+            val isCriticalAhead = primary.signKind == RallySignKind.STOP_SIGN ||
+                (primary.category == RallyCalloutCategory.CURVE && primary.grade <= 2)
+            if (isCriticalAhead &&
+                primary.distanceMeters <= 75.0 &&
+                (nowMs - existing.announcedAtMs) > 3_500L &&
+                !existing.closeReminded
+            ) {
+                existing.closeReminded = true
+                val text = if (primary.signKind == RallySignKind.STOP_SIGN) {
                     "Stop sign ahead"
                 } else {
-                    "Caution, ${item.title}"
+                    "Caution, ${primary.title}"
                 }
-                return RallyVoiceCallout(closeKey, text, urgent = true)
+                return RallyVoiceCallout("${existing.id}:close", text, urgent = true)
             }
+            return null
         }
 
-        // 2. Scan ALL callouts within lead distance and speak the first one not yet announced
-        val candidateIdx = callouts.indexOfFirst { item ->
-            item.distanceMeters <= leadDistMeters && !announcedKeys.containsKey(buildSpatialKey(item))
+        // Prevent rapid back-to-back chatter unless a critical hazard is immediately ahead
+        val isImmediateCritical = primary.severityRank >= 5 && primary.distanceMeters <= 120.0
+        if (!isImmediateCritical && lastVoiceAtMs > 0L && (nowMs - lastVoiceAtMs) < MIN_CALLOUT_GAP_MS) {
+            return null
         }
-        if (candidateIdx < 0) return null
 
-        val primary = callouts[candidateIdx]
-        val spatialKey = buildSpatialKey(primary)
-        announcedKeys[spatialKey] = nowMs
+        val primaryId = buildAnnouncementId(primary, nowMs)
+        recentAnnouncements += AnnouncedRecord(
+            id = primaryId,
+            position = primary.position,
+            category = primary.category,
+            direction = primary.direction,
+            signKind = primary.signKind,
+            announcedAtMs = nowMs,
+        )
 
-        val chained = callouts.getOrNull(candidateIdx + 1)?.takeIf { next ->
+        // Chain at most ONE immediately following curve into the same phrase if it is very close (<= 75 m gap)
+        val chained = callouts.getOrNull(1)?.takeIf { next ->
             next.category == RallyCalloutCategory.CURVE &&
-                !announcedKeys.containsKey(buildSpatialKey(next)) &&
-                (next.distanceMeters - primary.distanceMeters) in 20.0..90.0
+                findMatchingAnnouncement(next, nowMs) == null &&
+                (next.distanceMeters - primary.distanceMeters) in 15.0..75.0
         }
-        val chainedKey = chained?.let {
-            val ck = buildSpatialKey(it)
-            announcedKeys[ck] = nowMs
-            ck
+        val chainedId = chained?.let { next ->
+            val cid = buildAnnouncementId(next, nowMs + 1L)
+            recentAnnouncements += AnnouncedRecord(
+                id = cid,
+                position = next.position,
+                category = next.category,
+                direction = next.direction,
+                signKind = next.signKind,
+                announcedAtMs = nowMs,
+            )
+            cid
         }
 
+        previousVoiceAtMs = lastVoiceAtMs
+        lastVoiceAtMs = nowMs
         val spoken = formatRallySpeech(primary, chained, settings, unitMetric)
         val urgent = primary.severityRank >= 5
-        return RallyVoiceCallout(key = spatialKey, spokenText = spoken, urgent = urgent, chainedKey = chainedKey)
+        return RallyVoiceCallout(key = primaryId, spokenText = spoken, urgent = urgent, chainedKey = chainedId)
     }
 
-    private fun buildSpatialKey(c: RallyCallout): String {
-        val latCell = (c.position.lat * 2_000.0).roundToInt()
-        val lonCell = (c.position.lon * 2_000.0).roundToInt()
-        return "${c.badgeCode}:$latCell:$lonCell"
+    private fun findMatchingAnnouncement(c: RallyCallout, nowMs: Long): AnnouncedRecord? {
+        for (i in recentAnnouncements.lastIndex downTo 0) {
+            val rec = recentAnnouncements[i]
+            if ((nowMs - rec.announcedAtMs) > 60_000L) continue
+            if (rec.category != c.category) continue
+            val sameType = if (c.category == RallyCalloutCategory.CURVE) {
+                rec.direction == c.direction
+            } else {
+                rec.signKind == c.signKind
+            }
+            if (sameType && rec.position.distanceMetersTo(c.position) <= DEDUP_SPATIAL_RADIUS_METERS) {
+                return rec
+            }
+        }
+        return null
     }
+
+    private fun buildAnnouncementId(c: RallyCallout, nowMs: Long): String =
+        "${c.badgeCode}:${(c.position.lat * 10_000.0).roundToInt()}:${(c.position.lon * 10_000.0).roundToInt()}:$nowMs"
 
     private fun formatRallySpeech(
         primary: RallyCallout,
@@ -339,6 +390,8 @@ class RallyPacenoteEngine {
     companion object {
         private const val MAX_LOOKAHEAD_METERS = 1_100.0
         private const val RESAMPLE_STEP_METERS = 12.0
+        private const val DEDUP_SPATIAL_RADIUS_METERS = 75.0
+        private const val MIN_CALLOUT_GAP_MS = 3_200L
 
         data class TracedForwardRoad(
             val points: List<GeoPoint>,

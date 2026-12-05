@@ -23,6 +23,7 @@ import com.openradar.core.engine.settings.SettingsCodec
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -184,26 +185,43 @@ class NavigationAndRallyEngineTests {
             nowMs = 1_500L,
         )
         assertNotNull("Reverted callout should re-fire on next evaluation", retryRes.voiceCallout)
-        assertEquals(res.voiceCallout!!.key, retryRes.voiceCallout!!.key)
 
-        // Once the first corner IS announced, a subsequent sign/callout within lookahead must NOT be blocked by callouts[0]
-        val movedPos = mainPts[10] // ~120 m along road; curve is still ahead (>15m) and STOP sign is ~216 m ahead (within lookahead at 32 m/s)
-        val secondRes = engine.evaluate(
-            driverPos = movedPos,
+        // While still approaching the already-spoken first curve, Co-Pilot MUST stay silent
+        // and NOT prematurely call out the Stop Sign or subsequent road features ahead!
+        val midApproachPos = mainPts[4] // ~48 m along road; Left curve is still ahead (~96 m)
+        val silentRes = engine.evaluate(
+            driverPos = midApproachPos,
             driverBearingDeg = 0.0,
-            speedMps = 32.0,
+            speedMps = 22.0,
             routeAheadPoints = null,
             corridorSegments = listOf(mainSeg, sideA, sideB),
             corridorSigns = signs,
             settings = settings,
             unitMetric = false,
             dataSourceLabel = "Offline · Hocking Hills",
-            nowMs = 2_500L,
+            nowMs = 3_000L,
         )
-        assertNotNull("Subsequent callout within lookahead should fire even while callouts[0] is still ahead", secondRes.voiceCallout)
+        assertNull("Co-Pilot must stay silent while approaching already-called turn (never read entire road)", silentRes.voiceCallout)
+
+        // Once the driver exits the Left curve (indices 12..22), the Stop Sign at index 28 becomes callouts[0] and fires cleanly
+        val pastCurvePos = mainPts[22]
+        val pastCurveBearing = mainPts[22].bearingDegreesTo(mainPts[23])
+        val nextFeatureRes = engine.evaluate(
+            driverPos = pastCurvePos,
+            driverBearingDeg = pastCurveBearing,
+            speedMps = 22.0,
+            routeAheadPoints = null,
+            corridorSegments = listOf(mainSeg, sideA, sideB),
+            corridorSigns = signs,
+            settings = settings,
+            unitMetric = false,
+            dataSourceLabel = "Offline · Hocking Hills",
+            nowMs = 7_000L,
+        )
+        assertNotNull("After exiting first curve, the Stop Sign ahead should be called", nextFeatureRes.voiceCallout)
         assertTrue(
-            "Expected Stop Sign callout behind already-spoken curve, got: ${secondRes.voiceCallout!!.spokenText}",
-            secondRes.voiceCallout!!.spokenText.contains("Stop Sign", ignoreCase = true),
+            "Expected Stop Sign callout after exiting first curve, got: ${nextFeatureRes.voiceCallout!!.spokenText}",
+            nextFeatureRes.voiceCallout!!.spokenText.contains("Stop Sign", ignoreCase = true),
         )
     }
 
