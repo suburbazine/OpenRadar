@@ -2,6 +2,7 @@ package com.openradar.core.data.weather
 
 import com.openradar.core.engine.manifest.WeatherSource
 import com.openradar.core.engine.settings.MesonetNexradLayer
+import com.openradar.core.engine.settings.RadarSmoothingMode
 import com.openradar.core.engine.settings.WeatherProviderMode
 import com.openradar.core.engine.settings.WeatherSettings
 import kotlinx.serialization.json.Json
@@ -65,7 +66,8 @@ class WeatherTileResolver(
         } else {
             WeatherProviderMode.IEM_NEXRAD
         }
-        return when (mode) {
+        val smoothing = weatherSettings?.smoothingMode ?: RadarSmoothingMode.SMOOTH_4X
+        val resolved = when (mode) {
             WeatherProviderMode.IEM_NEXRAD -> resolveMesonetNexrad(
                 layer = weatherSettings?.nexradLayer ?: MesonetNexradLayer.MRMS_L2_HSR,
                 rawSiteCode = weatherSettings?.nexradSiteCode.orEmpty(),
@@ -92,6 +94,25 @@ class WeatherTileResolver(
                 verifyTile = verifyTile,
             )
         }
+        return applySmoothing(resolved, smoothing)
+    }
+
+    private fun applySmoothing(
+        resolved: ResolvedWeatherTiles,
+        smoothing: RadarSmoothingMode,
+    ): ResolvedWeatherTiles {
+        val url = resolved.tileUrl
+        if (url.isNullOrBlank() || smoothing == RadarSmoothingMode.OFF) {
+            return resolved
+        }
+        val sep = if (url.contains('?')) '&' else '?'
+        val smoothedUrl = "$url${sep}${RadarSmoothingInterceptor.QUERY_PARAM_SMOOTH}=${smoothing.queryTag}"
+        val smoothedZoom = resolved.maxZoom.coerceAtMost(smoothing.optimalMaxZoom)
+        return resolved.copy(
+            tileUrl = smoothedUrl,
+            maxZoom = smoothedZoom,
+            providerLabel = "${resolved.providerLabel} · ${smoothing.displayName}",
+        )
     }
 
     private fun resolveMesonetNexrad(

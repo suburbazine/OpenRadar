@@ -628,9 +628,13 @@ private fun syncWeatherLayer(
             maxZoom = safeMaxZoom.toFloat()
         }
         style.addSource(RasterSource(freshSourceId, wxTileSet, 256))
+        val isSmoothed = lowerUrl.contains("smooth=4x") || lowerUrl.contains("smooth=8x")
         val wxLayer = RasterLayer(LAYER_WEATHER, freshSourceId).withProperties(
             PropertyFactory.rasterOpacity(weatherOpacity.coerceIn(0.15f, 0.95f)),
             PropertyFactory.rasterFadeDuration(0f),
+            PropertyFactory.rasterResampling(
+                if (isSmoothed) Property.RASTER_RESAMPLING_LINEAR else Property.RASTER_RESAMPLING_NEAREST,
+            ),
         )
         if (style.getLayer("road-minor") != null) {
             style.addLayerBelow(wxLayer, "road-minor")

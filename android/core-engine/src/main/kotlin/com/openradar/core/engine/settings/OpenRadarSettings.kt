@@ -217,10 +217,23 @@ enum class MesonetNexradLayer(
 }
 
 @Serializable
+enum class RadarSmoothingMode(
+    val queryTag: String,
+    val displayName: String,
+    val blurRadiusPx: Int,
+    val optimalMaxZoom: Int,
+) {
+    OFF("off", "Off (Raw)", 0, 12),
+    SMOOTH_4X("4x", "4x Smooth", 4, 10),
+    SMOOTH_8X("8x", "8x Ultra", 8, 10),
+}
+
+@Serializable
 data class WeatherSettings(
     val provider: WeatherProviderMode = WeatherProviderMode.IEM_NEXRAD,
     val nexradLayer: MesonetNexradLayer = MesonetNexradLayer.MRMS_L2_HSR,
     val nexradSiteCode: String = "", // Optional 3-letter WSR-88D site (e.g. ILN, CLE) for 0.25 km single-site N0B; blank = CONUS mosaic
+    val smoothingMode: RadarSmoothingMode = RadarSmoothingMode.SMOOTH_4X,
     val overlayOpacity: Float = 0.65f,
 )
 

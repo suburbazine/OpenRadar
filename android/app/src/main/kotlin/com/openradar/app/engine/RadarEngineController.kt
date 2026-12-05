@@ -1911,7 +1911,7 @@ class RadarEngineController(private val appContext: Context) {
     }
 
     private fun weatherResolveKey(w: WeatherSettings): String =
-        "${w.provider}|${w.nexradLayer}|${w.nexradSiteCode.trim().uppercase()}"
+        "${w.provider}|${w.nexradLayer}|${w.nexradSiteCode.trim().uppercase()}|${w.smoothingMode}"
 
     private fun refreshWeatherUrlAsync(forceRefresh: Boolean = false, verifyTile: Boolean = false) {
         weatherRefreshJob?.cancel()

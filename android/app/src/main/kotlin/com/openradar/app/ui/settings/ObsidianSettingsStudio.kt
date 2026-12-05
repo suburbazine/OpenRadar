@@ -120,6 +120,7 @@ import com.openradar.core.engine.settings.DrivingMode
 import com.openradar.core.engine.settings.FrequencyRule
 import com.openradar.core.engine.settings.FrequencyRuleAction
 import com.openradar.core.engine.settings.MesonetNexradLayer
+import com.openradar.core.engine.settings.RadarSmoothingMode
 import com.openradar.core.engine.settings.SpeedLimitPosition
 import com.openradar.core.engine.settings.ThemeMode
 import com.openradar.core.engine.settings.ToneProfile
@@ -769,6 +770,20 @@ private fun OverlaysAndRiskPane(
                 ) {
                     Text(if (siteCodeDraft.isBlank()) "CONUS" else "Set", fontWeight = FontWeight.Bold, fontSize = 12.sp)
                 }
+            }
+        }
+
+        ObsidianChipSelector(
+            label = "Radar Smoothing (Premultiplied Gaussian + GPU Filter)",
+            options = RadarSmoothingMode.entries.map { it to it.displayName },
+            selected = w.smoothingMode,
+            accent = Obsidian.Cyan,
+        ) { mode ->
+            controller.updateSettings {
+                it.copy(
+                    display = it.display.copy(weatherOverlayEnabled = true),
+                    weather = it.weather.copy(smoothingMode = mode),
+                )
             }
         }
 
