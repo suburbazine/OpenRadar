@@ -165,6 +165,43 @@ class NavigationAndRallyEngineTests {
             "Expected turn rate in voice callout: ${res.voiceCallout!!.spokenText}",
             res.voiceCallout!!.spokenText.contains("degrees per second", ignoreCase = true),
         )
+
+        // Reverting a suppressed/failed TTS callout allows the same curve to be spoken on the next tick
+        engine.revertAnnouncement(res.voiceCallout!!)
+        val retryRes = engine.evaluate(
+            driverPos = origin,
+            driverBearingDeg = 0.0,
+            speedMps = 22.0,
+            routeAheadPoints = null,
+            corridorSegments = listOf(mainSeg, sideA, sideB),
+            corridorSigns = signs,
+            settings = settings,
+            unitMetric = false,
+            dataSourceLabel = "Offline · Hocking Hills",
+            nowMs = 1_500L,
+        )
+        assertNotNull("Reverted callout should re-fire on next evaluation", retryRes.voiceCallout)
+        assertEquals(res.voiceCallout!!.key, retryRes.voiceCallout!!.key)
+
+        // Once the first corner IS announced, a subsequent sign/callout within lookahead must NOT be blocked by callouts[0]
+        val movedPos = mainPts[10] // ~120 m along road; curve is still ahead (>15m) and STOP sign is ~216 m ahead (within lookahead at 32 m/s)
+        val secondRes = engine.evaluate(
+            driverPos = movedPos,
+            driverBearingDeg = 0.0,
+            speedMps = 32.0,
+            routeAheadPoints = null,
+            corridorSegments = listOf(mainSeg, sideA, sideB),
+            corridorSigns = signs,
+            settings = settings,
+            unitMetric = false,
+            dataSourceLabel = "Offline · Hocking Hills",
+            nowMs = 2_500L,
+        )
+        assertNotNull("Subsequent callout within lookahead should fire even while callouts[0] is still ahead", secondRes.voiceCallout)
+        assertTrue(
+            "Expected Stop Sign callout behind already-spoken curve, got: ${secondRes.voiceCallout!!.spokenText}",
+            secondRes.voiceCallout!!.spokenText.contains("Stop Sign", ignoreCase = true),
+        )
     }
 
     @Test

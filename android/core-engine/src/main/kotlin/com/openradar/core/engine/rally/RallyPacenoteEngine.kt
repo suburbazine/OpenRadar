@@ -84,6 +84,7 @@ data class RallyVoiceCallout(
     val key: String,
     val spokenText: String,
     val urgent: Boolean,
+    val chainedKey: String? = null,
 )
 
 data class RallyCopilotState(
@@ -113,6 +114,12 @@ class RallyPacenoteEngine {
 
     fun reset() {
         announcedKeys.clear()
+    }
+
+    /** Reverts announcement tracking if TTS was temporarily unavailable or suppressed by a critical radar alert. */
+    fun revertAnnouncement(callout: RallyVoiceCallout) {
+        announcedKeys.remove(callout.key)
+        callout.chainedKey?.let { announcedKeys.remove(it) }
     }
 
     data class EvaluationResult(
@@ -186,7 +193,7 @@ class RallyPacenoteEngine {
             ?.turnRateDegPerSec ?: 0.0
 
         // 5. Speed-adaptive voice callout scheduler (with "into" chaining for close consecutive corners)
-        val voice = if (settings.voiceCalloutsEnabled && speedMps >= 4.0) {
+        val voice = if (settings.voiceCalloutsEnabled && speedMps >= 2.5) {
             scheduleVoiceCallout(combined, speedMps, settings, unitMetric, nowMs)
         } else null
 
@@ -219,42 +226,50 @@ class RallyPacenoteEngine {
         nowMs: Long,
     ): RallyVoiceCallout? {
         val leadDistMeters = (speedMps * settings.lookaheadSeconds.coerceIn(4f, 14f)).coerceIn(110.0, 480.0)
-        val candidateIdx = callouts.indexOfFirst { it.distanceMeters <= leadDistMeters }
+
+        // 1. Prioritize urgent close reminders for already-announced Stop Signs, Hairpins, and Grade 1–2 corners
+        for (item in callouts) {
+            if (item.distanceMeters > 85.0) break
+            val spatialKey = buildSpatialKey(item)
+            val lastSpoken = announcedKeys[spatialKey] ?: continue
+            val closeKey = "$spatialKey:close"
+            val isCriticalAhead = item.signKind == RallySignKind.STOP_SIGN ||
+                (item.category == RallyCalloutCategory.CURVE && item.grade <= 2)
+            if (isCriticalAhead && (nowMs - lastSpoken) > 3_500L && !announcedKeys.containsKey(closeKey)) {
+                announcedKeys[closeKey] = nowMs
+                val text = if (item.signKind == RallySignKind.STOP_SIGN) {
+                    "Stop sign ahead"
+                } else {
+                    "Caution, ${item.title}"
+                }
+                return RallyVoiceCallout(closeKey, text, urgent = true)
+            }
+        }
+
+        // 2. Scan ALL callouts within lead distance and speak the first one not yet announced
+        val candidateIdx = callouts.indexOfFirst { item ->
+            item.distanceMeters <= leadDistMeters && !announcedKeys.containsKey(buildSpatialKey(item))
+        }
         if (candidateIdx < 0) return null
 
         val primary = callouts[candidateIdx]
         val spatialKey = buildSpatialKey(primary)
-        val lastSpoken = announcedKeys[spatialKey]
-
-        // Urgent close reminder for Stop Signs, Hairpins, and Grade 1–2 if within 95 m and not reminded yet
-        val closeKey = "$spatialKey:close"
-        if (lastSpoken != null) {
-            val isCriticalAhead = primary.signKind == RallySignKind.STOP_SIGN ||
-                (primary.category == RallyCalloutCategory.CURVE && primary.grade <= 2)
-            if (isCriticalAhead && primary.distanceMeters <= 85.0 && (nowMs - lastSpoken) > 3_500L && !announcedKeys.containsKey(closeKey)) {
-                announcedKeys[closeKey] = nowMs
-                val text = if (primary.signKind == RallySignKind.STOP_SIGN) {
-                    "Stop sign ahead"
-                } else {
-                    "Caution, ${primary.title}"
-                }
-                return RallyVoiceCallout(closeKey, text, urgent = true)
-            }
-            return null
-        }
-
         announcedKeys[spatialKey] = nowMs
+
         val chained = callouts.getOrNull(candidateIdx + 1)?.takeIf { next ->
             next.category == RallyCalloutCategory.CURVE &&
+                !announcedKeys.containsKey(buildSpatialKey(next)) &&
                 (next.distanceMeters - primary.distanceMeters) in 20.0..90.0
         }
-        if (chained != null) {
-            announcedKeys[buildSpatialKey(chained)] = nowMs
+        val chainedKey = chained?.let {
+            val ck = buildSpatialKey(it)
+            announcedKeys[ck] = nowMs
+            ck
         }
 
         val spoken = formatRallySpeech(primary, chained, settings, unitMetric)
         val urgent = primary.severityRank >= 5
-        return RallyVoiceCallout(key = spatialKey, spokenText = spoken, urgent = urgent)
+        return RallyVoiceCallout(key = spatialKey, spokenText = spoken, urgent = urgent, chainedKey = chainedKey)
     }
 
     private fun buildSpatialKey(c: RallyCallout): String {

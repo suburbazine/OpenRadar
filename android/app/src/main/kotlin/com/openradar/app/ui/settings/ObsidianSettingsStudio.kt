@@ -106,6 +106,7 @@ import com.openradar.app.ui.obsidian.ObsidianSectionCard
 import com.openradar.app.ui.obsidian.ObsidianSliderRow
 import com.openradar.app.ui.obsidian.ObsidianStatusPill
 import com.openradar.app.ui.obsidian.ObsidianToggleRow
+import com.openradar.core.audio.TtsEngineState
 import com.openradar.core.data.offline.OfflineRegionPackMeta
 import com.openradar.core.data.sabre.SabrePluginState
 import com.openradar.core.data.update.UpdateState
@@ -194,6 +195,7 @@ fun ObsidianSettingsStudio(
     val offlineProgress by controller.offlineDownloadProgress.collectAsState()
     val sabreState by controller.sabreState.collectAsState()
     val voiceState by controller.voiceState.collectAsState()
+    val ttsState by controller.ttsState.collectAsState()
 
     var activeCategory by rememberSaveable { mutableStateOf(SettingsCategory.DISPLAY) }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
@@ -385,6 +387,7 @@ fun ObsidianSettingsStudio(
                         settings = settings,
                         navState = navigationState,
                         rallyState = rallyState,
+                        ttsState = ttsState,
                     )
                     SettingsCategory.OFFLINE -> OfflineRegionsPane(
                         controller = controller,
@@ -398,7 +401,7 @@ fun ObsidianSettingsStudio(
                     SettingsCategory.LOCKOUTS -> GpsLockoutsPane(controller, settings, lockoutEntries)
                     SettingsCategory.SOURCES -> ManifestAndCamerasPane(controller, settings, manifestState, exCamCount, sabreState)
                     SettingsCategory.GPS -> GpsAndSensorsPane(controller, settings, engineState, externalBridgeDetected, simulationEnabled)
-                    SettingsCategory.AUDIO -> AudioAndHapticsPane(controller, settings, voiceState, onRequestAudioPermission)
+                    SettingsCategory.AUDIO -> AudioAndHapticsPane(controller, settings, voiceState, ttsState, onRequestAudioPermission)
                     SettingsCategory.AUTOMATION -> ProfilesAndAutomationPane(
                         context = context,
                         controller = controller,
@@ -1456,6 +1459,7 @@ private fun AudioAndHapticsPane(
     controller: RadarEngineController,
     settings: com.openradar.core.engine.settings.OpenRadarSettings,
     voiceState: VoiceListenerState,
+    ttsState: TtsEngineState,
     onRequestAudioPermission: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -1671,6 +1675,11 @@ private fun AudioAndHapticsPane(
             selected = au.streamMode,
             accent = Obsidian.Violet,
         ) { m -> controller.updateSettings { it.copy(audio = it.audio.copy(streamMode = m)) } }
+        Text(
+            "Tip: If spoken Co-Pilot or alert voices are silent on a CarPlay Tbox/head-unit using Navigation stream, switch Audio Stream Routing to Media.",
+            color = Obsidian.TextSecondary,
+            fontSize = 10.5.sp,
+        )
 
         ObsidianChipSelector(
             label = "Alert Tone Pack",
@@ -1706,16 +1715,42 @@ private fun AudioAndHapticsPane(
         ObsidianToggleRow("Haptic Vibration on Critical", "Short vibration pulse on phones/tablets", au.vibrateOnCritical, Obsidian.Amber) { on ->
             controller.updateSettings { it.copy(audio = it.audio.copy(vibrateOnCritical = on)) }
         }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "Speech Engine: ${ttsState.statusLabel}",
+                color = if (ttsState.ready) Obsidian.Emerald else Obsidian.Amber,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f),
+            )
+            if (!ttsState.ready) {
+                OutlinedButton(onClick = { controller.retryTtsEngine() }) {
+                    Text("Retry TTS", color = Obsidian.Cyan, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+        ttsState.lastError?.let { err ->
+            Text(err, color = Obsidian.Amber, fontSize = 10.5.sp)
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
                 onClick = { controller.testAudioAlert(critical = true) },
                 colors = ButtonDefaults.buttonColors(containerColor = Obsidian.Crimson, contentColor = Color.White),
                 modifier = Modifier.weight(1f),
-            ) { Text("Test Critical", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+            ) { Text("Test Critical", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, maxLines = 1) }
             OutlinedButton(
                 onClick = { controller.testAudioAlert(critical = false) },
                 modifier = Modifier.weight(1f),
-            ) { Text("Test Advisory", color = Obsidian.TextPrimary, fontSize = 12.sp) }
+            ) { Text("Test Advisory", color = Obsidian.TextPrimary, fontSize = 11.5.sp, maxLines = 1) }
+            Button(
+                onClick = { controller.testCopilotVoice() },
+                colors = ButtonDefaults.buttonColors(containerColor = Obsidian.Amber, contentColor = Color.Black),
+                modifier = Modifier.weight(1f),
+            ) { Text("Test Co-Pilot", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, maxLines = 1) }
         }
     }
 }
@@ -1996,6 +2031,7 @@ private fun NavigationAndRallyPane(
     settings: com.openradar.core.engine.settings.OpenRadarSettings,
     navState: ActiveNavigationState,
     rallyState: RallyCopilotState,
+    ttsState: TtsEngineState,
 ) {
     val nav = settings.navigation
     val rally = settings.rally
@@ -2158,6 +2194,55 @@ private fun NavigationAndRallyPane(
             checked = rally.voiceCalloutsEnabled,
             accent = Obsidian.Amber,
         ) { on -> controller.updateSettings { it.copy(rally = it.rally.copy(voiceCalloutsEnabled = on)) } }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Button(
+                onClick = { controller.testCopilotVoice() },
+                colors = ButtonDefaults.buttonColors(containerColor = Obsidian.Amber, contentColor = Color.Black),
+                modifier = Modifier.weight(1f),
+            ) {
+                Text("Test Co-Pilot Voice", fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+            }
+            if (!ttsState.ready) {
+                OutlinedButton(onClick = { controller.retryTtsEngine() }) {
+                    Text("Retry TTS", color = Obsidian.Cyan, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                }
+            } else {
+                ObsidianStatusPill(
+                    label = ttsState.statusLabel.uppercase(Locale.US),
+                    color = Obsidian.Emerald,
+                )
+            }
+        }
+        if (settings.audio.streamMode == AudioStreamMode.NAVIGATION) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Silent on CarPlay Tbox? Route TTS over Media stream.",
+                    color = Obsidian.TextSecondary,
+                    fontSize = 10.5.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                OutlinedButton(
+                    onClick = {
+                        controller.updateSettings { it.copy(audio = it.audio.copy(streamMode = AudioStreamMode.MEDIA)) }
+                        controller.testCopilotVoice()
+                    },
+                ) {
+                    Text("Use Media", color = Obsidian.Cyan, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+        ttsState.lastError?.let { err ->
+            Text("TTS: $err", color = Obsidian.Amber, fontSize = 10.5.sp)
+        }
 
         ObsidianToggleRow(
             title = "Call Out Live Turn Rate (°/s)",

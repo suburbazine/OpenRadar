@@ -12,6 +12,7 @@ import com.openradar.app.voice.HandsFreeVoiceListener
 import com.openradar.app.voice.VoiceListenMode
 import com.openradar.app.voice.VoiceListenerState
 import com.openradar.core.audio.PriorityAudioRouter
+import com.openradar.core.audio.TtsEngineState
 import com.openradar.core.data.ManifestLoadState
 import com.openradar.core.data.ManifestRepository
 import com.openradar.core.data.adsb.AdsbAircraftProvider
@@ -136,7 +137,7 @@ class RadarEngineController(private val appContext: Context) {
     private val voiceListener = HandsFreeVoiceListener(
         context = appContext,
         onWakeTriggered = {
-            audioRouter.playTestAlert(critical = false)
+            audioRouter.playReadyChime()
             emitSabreFeedback("Listening...")
         },
         onCommandText = { spoken, fromManualMic ->
@@ -232,6 +233,7 @@ class RadarEngineController(private val appContext: Context) {
 
     val sabreState: StateFlow<SabrePluginState> = sabreClient.state
     val voiceState: StateFlow<VoiceListenerState> = voiceListener.state
+    val ttsState: StateFlow<TtsEngineState> = audioRouter.ttsState
     private val _sabreFeedback = MutableStateFlow<Pair<Long, String>?>(null)
     val sabreFeedback: StateFlow<Pair<Long, String>?> = _sabreFeedback.asStateFlow()
 
@@ -803,7 +805,7 @@ class RadarEngineController(private val appContext: Context) {
         }
         lastManualVoiceStartMs = now
         if (playReadyChime && !settings.value.audio.masterMuted) {
-            audioRouter.playTestAlert(critical = false)
+            audioRouter.playReadyChime()
         }
         return voiceListener.startManualListening(startDelayMs = if (playReadyChime) 240L else 100L)
     }
@@ -1128,6 +1130,15 @@ class RadarEngineController(private val appContext: Context) {
         if (critical && settings.value.audio.visualScreenFlashOnCritical) {
             _engineState.update { it.copy(criticalFlashEpochMs = System.currentTimeMillis()) }
         }
+    }
+
+    fun testCopilotVoice(): Boolean {
+        voiceListener.pauseForTts(4_000L)
+        return audioRouter.playTestCopilotCallout()
+    }
+
+    fun retryTtsEngine() {
+        audioRouter.ensureTtsInitialized(force = true)
     }
 
     fun setSimulationEnabled(enabled: Boolean) {
@@ -1765,7 +1776,9 @@ class RadarEngineController(private val appContext: Context) {
 
             val ann = res.announcement
             if (ann != null && cfg.navigation.voiceGuidanceEnabled) {
-                audioRouter.speakGuidance(ann.spokenText, urgent = ann.urgent, nowMs = nowMs)
+                if (audioRouter.speakGuidance(ann.spokenText, urgent = ann.urgent, nowMs = nowMs)) {
+                    voiceListener.pauseForTts(3_200L)
+                }
             }
             carPlayHudBridge.update(
                 navState = res.state,
@@ -1801,7 +1814,12 @@ class RadarEngineController(private val appContext: Context) {
             )
             _rallyState.value = eval.state
             eval.voiceCallout?.let { call ->
-                audioRouter.speakGuidance(call.spokenText, urgent = call.urgent, nowMs = nowMs)
+                val spoken = audioRouter.speakGuidance(call.spokenText, urgent = call.urgent, nowMs = nowMs)
+                if (spoken) {
+                    voiceListener.pauseForTts(3_200L)
+                } else {
+                    rallyPacenoteEngine.revertAnnouncement(call)
+                }
             }
         }
     }
