@@ -527,16 +527,17 @@ private fun installHudLayers(
         ),
     )
 
-    // 6. Driver Car Puck Icon (crisp generated vector arrow)
+    // 6. Driver Car Puck Icon (crisp 2x supersampled vector arrow rendered at half scale)
     style.addImage(IMG_DRIVER_ARROW, createDriverArrowBitmap())
     style.addSource(GeoJsonSource(SRC_DRIVER_PUCK))
     style.addLayer(
         SymbolLayer(LAYER_DRIVER_PUCK, SRC_DRIVER_PUCK).withProperties(
             PropertyFactory.iconImage(IMG_DRIVER_ARROW),
-            PropertyFactory.iconSize(1.0f),
+            PropertyFactory.iconSize(0.5f),
             PropertyFactory.iconAllowOverlap(true),
             PropertyFactory.iconIgnorePlacement(true),
             PropertyFactory.iconRotationAlignment(Property.ICON_ROTATION_ALIGNMENT_MAP),
+            PropertyFactory.iconPitchAlignment(Property.ICON_PITCH_ALIGNMENT_MAP),
             PropertyFactory.iconRotate(Expression.get("bearing")),
         ),
     )
