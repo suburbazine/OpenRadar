@@ -2,6 +2,8 @@ package com.openradar.app.engine
 
 import android.content.Context
 import android.os.SystemClock
+import com.openradar.app.BuildConfig
+import com.openradar.app.update.ApkUpdateManager
 import com.openradar.core.audio.PriorityAudioRouter
 import com.openradar.core.data.ManifestLoadState
 import com.openradar.core.data.ManifestRepository
@@ -10,6 +12,8 @@ import com.openradar.core.data.cameras.ExCamCameraLoader
 import com.openradar.core.data.crowdsourced.CrowdsourcedAlertProvider
 import com.openradar.core.data.roads.RoadsAndCamerasProvider
 import com.openradar.core.data.settings.SettingsRepository
+import com.openradar.core.data.update.GitHubReleaseUpdater
+import com.openradar.core.data.update.UpdateState
 import com.openradar.core.data.weather.WeatherTileResolver
 import com.openradar.core.engine.kinematics.KinematicInterpolator
 import com.openradar.core.engine.model.EngineState
@@ -87,6 +91,7 @@ class RadarEngineController(private val appContext: Context) {
     private val adsbProvider = AdsbAircraftProvider()
     private val crowdsourcedProvider = CrowdsourcedAlertProvider()
     private val weatherTileResolver = WeatherTileResolver()
+    private val releaseUpdater = GitHubReleaseUpdater()
 
     private val standaloneDriver = StandaloneDetectorDriver()
     private val unidenDriver = UnidenBleDriver(
@@ -132,6 +137,12 @@ class RadarEngineController(private val appContext: Context) {
 
     private val _floatingHudRunning = MutableStateFlow(false)
     val floatingHudRunning: StateFlow<Boolean> = _floatingHudRunning.asStateFlow()
+
+    private val _updateState = MutableStateFlow<UpdateState>(UpdateState.Idle)
+    val updateState: StateFlow<UpdateState> = _updateState.asStateFlow()
+
+    private var startupUpdateChecked = false
+    private var updateJob: Job? = null
 
     // Cached live feed records for deterministic ThreatFusionEngine execution
     @Volatile private var livePmTilesCameras: List<FixedCameraRecord> = emptyList()
@@ -231,6 +242,79 @@ class RadarEngineController(private val appContext: Context) {
 
     fun clearAlertLog() = settingsRepository.clearAlertLog()
 
+    /**
+     * Checks GitHub Releases for a newer OpenRadar APK.
+     * When [autoDownload] is true (default), immediately streams & SHA-256 verifies the new APK.
+     * When [triggerInstallWhenReady] is true (manual tap), launches the Android installer right away.
+     */
+    fun checkForUpdates(
+        autoDownload: Boolean = settings.value.automation.autoDownloadUpdates,
+        triggerInstallWhenReady: Boolean = false,
+    ) {
+        if (updateJob?.isActive == true) return
+        val repoSlug = settings.value.automation.updateRepoSlug
+        updateJob = scope.launch(Dispatchers.IO) {
+            _updateState.value = UpdateState.Checking
+            val latestRes = releaseUpdater.fetchLatestRelease(repoSlug)
+            val release = latestRes.getOrElse { err ->
+                _updateState.value = UpdateState.Failed(err.message ?: "Update check failed")
+                return@launch
+            }
+            if (!GitHubReleaseUpdater.isNewerVersion(release.tagName, BuildConfig.VERSION_NAME)) {
+                _updateState.value = UpdateState.UpToDate(BuildConfig.VERSION_NAME, System.currentTimeMillis())
+                return@launch
+            }
+            _updateState.value = UpdateState.Available(release)
+            if (!autoDownload) return@launch
+
+            downloadReleaseInternal(release, triggerInstallWhenReady)
+        }
+    }
+
+    fun downloadAvailableUpdate(triggerInstallWhenReady: Boolean = true) {
+        val current = _updateState.value
+        val release = when (current) {
+            is UpdateState.Available -> current.release
+            is UpdateState.ReadyToInstall -> {
+                installReadyUpdate()
+                return
+            }
+            else -> return
+        }
+        if (updateJob?.isActive == true) return
+        updateJob = scope.launch(Dispatchers.IO) {
+            downloadReleaseInternal(release, triggerInstallWhenReady)
+        }
+    }
+
+    fun installReadyUpdate() {
+        val ready = _updateState.value as? UpdateState.ReadyToInstall ?: return
+        scope.launch(Dispatchers.Main.immediate) {
+            ApkUpdateManager.installApk(appContext, ready.apkFile)
+        }
+    }
+
+    private fun downloadReleaseInternal(
+        release: com.openradar.core.data.update.GitHubReleaseInfo,
+        triggerInstallWhenReady: Boolean,
+    ) {
+        _updateState.value = UpdateState.Downloading(release, 0L, release.apkSizeBytes)
+        val destDir = File(appContext.cacheDir, "updates")
+        val dlRes = releaseUpdater.downloadAndVerifyApk(release, destDir) { dl, total ->
+            _updateState.value = UpdateState.Downloading(release, dl, total)
+        }
+        dlRes.onSuccess { (apkFile, shaVerified) ->
+            _updateState.value = UpdateState.ReadyToInstall(release, apkFile, shaVerified)
+            if (triggerInstallWhenReady) {
+                scope.launch(Dispatchers.Main.immediate) {
+                    ApkUpdateManager.installApk(appContext, apkFile)
+                }
+            }
+        }.onFailure { err ->
+            _updateState.value = UpdateState.Failed(err.message ?: "APK download failed")
+        }
+    }
+
     fun startSensors() {
         if (started) return
         started = true
@@ -243,6 +327,13 @@ class RadarEngineController(private val appContext: Context) {
         startLiveDataLoop()
         startDynamicBeeperLoop()
         refreshWeatherUrlAsync()
+        if (!startupUpdateChecked && settings.value.automation.autoCheckUpdatesOnLaunch) {
+            startupUpdateChecked = true
+            checkForUpdates(
+                autoDownload = settings.value.automation.autoDownloadUpdates,
+                triggerInstallWhenReady = false,
+            )
+        }
     }
 
     fun stopSensors() {

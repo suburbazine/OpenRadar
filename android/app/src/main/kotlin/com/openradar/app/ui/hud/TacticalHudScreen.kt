@@ -71,6 +71,7 @@ import com.openradar.app.overlay.FloatingHudService
 import com.openradar.app.ui.map.LockstepMapSurface
 import com.openradar.app.ui.obsidian.Obsidian
 import com.openradar.app.ui.settings.ObsidianSettingsStudio
+import com.openradar.core.data.update.UpdateState
 import com.openradar.core.engine.model.EngineState
 import com.openradar.core.engine.model.GpsHealthState
 import com.openradar.core.engine.model.MPS_TO_KPH
@@ -113,6 +114,7 @@ fun TacticalHudScreen(
     val detectorStatus by controller.detectorStatus.collectAsState()
     val resolvedWeatherUrl by controller.resolvedWeatherTileUrl.collectAsState()
     val floatingHudRunning by controller.floatingHudRunning.collectAsState()
+    val updateState by controller.updateState.collectAsState()
 
     var manualZoomDelta by remember { mutableFloatStateOf(0f) }
     var recenterNonce by remember { mutableIntStateOf(0) }
@@ -309,16 +311,40 @@ fun TacticalHudScreen(
             }
         }
 
-        // 4. Predictive Risk Score Gauge (bottom-left of unobstructed map viewport)
-        if (engineState.showRiskScoreGauge && layoutSpec.mode != HudLayoutMode.COMPACT_OVERLAY) {
-            val riskBottomPad = if (layoutSpec.mode == HudLayoutMode.BOTTOM_CARD) (layoutSpec.bottomCardHeightDp + 14f).dp else 10.dp
-            RiskScorePill(
-                score = engineState.riskScore,
-                label = engineState.riskLabel,
+        // 4. Predictive Risk Score Gauge + Optional 1-Tap Update Ready Pill (bottom of unobstructed map)
+        if (layoutSpec.mode != HudLayoutMode.COMPACT_OVERLAY) {
+            val bottomPad = if (layoutSpec.mode == HudLayoutMode.BOTTOM_CARD) (layoutSpec.bottomCardHeightDp + 14f).dp else 10.dp
+            Row(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
-                    .padding(start = leftPad, bottom = riskBottomPad),
-            )
+                    .padding(start = leftPad, bottom = bottomPad, end = 56.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (engineState.showRiskScoreGauge) {
+                    RiskScorePill(
+                        score = engineState.riskScore,
+                        label = engineState.riskLabel,
+                    )
+                }
+                val readyUpd = updateState as? UpdateState.ReadyToInstall
+                if (readyUpd != null) {
+                    Surface(
+                        onClick = controller::installReadyUpdate,
+                        shape = RoundedCornerShape(10.dp),
+                        color = Color(0xEE071E26),
+                        border = BorderStroke(1.2.dp, AccentCyan),
+                    ) {
+                        Text(
+                            text = "⬆ ${readyUpd.release.tagName} Ready · Install",
+                            color = AccentCyan,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                        )
+                    }
+                }
+            }
         }
 
         // 5. Critical Alert Visual Screen-Edge Flash

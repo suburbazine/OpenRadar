@@ -45,6 +45,7 @@ import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.OutlinedButton
@@ -85,6 +86,7 @@ import com.openradar.app.ui.obsidian.ObsidianSectionCard
 import com.openradar.app.ui.obsidian.ObsidianSliderRow
 import com.openradar.app.ui.obsidian.ObsidianStatusPill
 import com.openradar.app.ui.obsidian.ObsidianToggleRow
+import com.openradar.core.data.update.UpdateState
 import com.openradar.core.engine.model.GpsHealthState
 import com.openradar.core.engine.settings.AudioStreamMode
 import com.openradar.core.engine.settings.BackButtonAction
@@ -148,6 +150,7 @@ fun ObsidianSettingsStudio(
     val floatingHudRunning by controller.floatingHudRunning.collectAsState()
     val sightings by controller.sightings.collectAsState()
     val alertLog by controller.alertLog.collectAsState()
+    val updateState by controller.updateState.collectAsState()
 
     var activeCategory by rememberSaveable { mutableStateOf(SettingsCategory.DISPLAY) }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
@@ -225,7 +228,11 @@ fun ObsidianSettingsStudio(
                     val badge = when (cat) {
                         SettingsCategory.LOCKOUTS -> if (lockoutCount > 0) "$lockoutCount" else null
                         SettingsCategory.DETECTORS -> if (detectorStatus.connectionState == DetectorConnectionState.CONNECTED) "LINK" else null
-                        SettingsCategory.AUTOMATION -> if (alertLog.isNotEmpty()) "${alertLog.size}" else null
+                        SettingsCategory.AUTOMATION -> when (updateState) {
+                            is UpdateState.ReadyToInstall -> "INST"
+                            is UpdateState.Available, is UpdateState.Downloading -> "UPD"
+                            else -> if (alertLog.isNotEmpty()) "${alertLog.size}" else null
+                        }
                         else -> null
                     }
                     ObsidianDrawerNavRow(
@@ -317,6 +324,7 @@ fun ObsidianSettingsStudio(
                         settings = settings,
                         floatingHudRunning = floatingHudRunning,
                         alertLog = alertLog,
+                        updateState = updateState,
                         onToggleFloatingHud = onToggleFloatingHud,
                         onLaunchWaze = onLaunchWaze,
                         onEnterPip = onEnterPip,
@@ -1005,6 +1013,7 @@ private fun ProfilesAndAutomationPane(
     settings: com.openradar.core.engine.settings.OpenRadarSettings,
     floatingHudRunning: Boolean,
     alertLog: List<com.openradar.core.engine.settings.AlertHistoryEntry>,
+    updateState: UpdateState,
     onToggleFloatingHud: () -> Unit,
     onLaunchWaze: () -> Unit,
     onEnterPip: () -> Unit,
@@ -1018,10 +1027,104 @@ private fun ProfilesAndAutomationPane(
     val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
 
     ObsidianHeroStrip(
-        title = "Settings Packs, Automation & Logs",
-        subtitle = "${settings.profiles.size} packs · ${alertLog.size} logged alerts",
+        title = "Updates, Settings Packs & Automation",
+        subtitle = "Installed v${BuildConfig.VERSION_NAME} · ${settings.profiles.size} packs · ${alertLog.size} logged alerts",
         accent = Obsidian.Rose,
     )
+
+    // GitHub Releases Auto-Updater
+    ObsidianSectionCard(accentBarColor = Obsidian.Cyan) {
+        val statusText = when (updateState) {
+            UpdateState.Idle -> "Installed v${BuildConfig.VERSION_NAME} · GitHub repo: ${settings.automation.updateRepoSlug}"
+            UpdateState.Checking -> "Checking GitHub Releases..."
+            is UpdateState.UpToDate -> "Up to date (v${updateState.currentVersion})"
+            is UpdateState.Available -> "New release ${updateState.release.tagName} available (${updateState.release.apkSizeBytes / (1024 * 1024)} MB)"
+            is UpdateState.Downloading -> {
+                val pct = (updateState.progressFraction * 100f).roundToInt()
+                "Grabbing ${updateState.release.tagName}… $pct%"
+            }
+            is UpdateState.ReadyToInstall -> "${updateState.release.tagName} ready" + if (updateState.sha256Verified) " · SHA-256 Verified" else ""
+            is UpdateState.Failed -> "Update error: ${updateState.message}"
+        }
+        val statusColor = when (updateState) {
+            is UpdateState.ReadyToInstall, is UpdateState.UpToDate -> Obsidian.Emerald
+            is UpdateState.Available, is UpdateState.Downloading -> Obsidian.Cyan
+            is UpdateState.Failed -> Obsidian.Crimson
+            else -> Obsidian.TextSecondary
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("GitHub Auto-Updater", color = Obsidian.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                Text(statusText, color = statusColor, fontSize = 11.sp)
+            }
+            if (updateState is UpdateState.ReadyToInstall) {
+                ObsidianStatusPill("READY", Obsidian.Emerald)
+            }
+        }
+
+        if (updateState is UpdateState.Downloading) {
+            LinearProgressIndicator(
+                progress = { updateState.progressFraction },
+                color = Obsidian.Cyan,
+                trackColor = Obsidian.Elevated,
+                modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
+            )
+        }
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+                onClick = {
+                    controller.checkForUpdates(
+                        autoDownload = true,
+                        triggerInstallWhenReady = true,
+                    )
+                },
+                enabled = updateState !is UpdateState.Checking && updateState !is UpdateState.Downloading,
+                colors = ButtonDefaults.buttonColors(containerColor = Obsidian.Cyan, contentColor = Color.Black),
+                modifier = Modifier.weight(1f),
+            ) {
+                Text("Check & Grab Update", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+            if (updateState is UpdateState.ReadyToInstall) {
+                Button(
+                    onClick = controller::installReadyUpdate,
+                    colors = ButtonDefaults.buttonColors(containerColor = Obsidian.Emerald, contentColor = Color.Black),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("Install ${updateState.release.tagName}", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
+            } else if (updateState is UpdateState.Available) {
+                OutlinedButton(
+                    onClick = { controller.downloadAvailableUpdate(triggerInstallWhenReady = true) },
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("Download ${updateState.release.tagName}", color = Obsidian.Cyan, fontSize = 12.sp)
+                }
+            }
+        }
+
+        ObsidianToggleRow(
+            title = "Auto-Check GitHub Releases on Launch",
+            subtitle = "Checks for newer OpenRadar releases when the app starts",
+            checked = settings.automation.autoCheckUpdatesOnLaunch,
+            accent = Obsidian.Cyan,
+        ) { on ->
+            controller.updateSettings { it.copy(automation = it.automation.copy(autoCheckUpdatesOnLaunch = on)) }
+        }
+        ObsidianToggleRow(
+            title = "Grab APK Immediately When Found",
+            subtitle = "Downloads and SHA-256 verifies new releases automatically as soon as checked",
+            checked = settings.automation.autoDownloadUpdates,
+            accent = Obsidian.Emerald,
+        ) { on ->
+            controller.updateSettings { it.copy(automation = it.automation.copy(autoDownloadUpdates = on)) }
+        }
+    }
 
     // Settings Packs (HR Profiles parity)
     ObsidianCollapsibleCard("Settings Packs (Profiles)", "Switch entire driving configurations in 1 tap or auto-trigger via Bluetooth", Obsidian.Rose) {

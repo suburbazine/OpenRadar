@@ -164,6 +164,9 @@ data class AutomationSettings(
     val autoStartBluetoothDeviceName: String = "",
     val launchFloatingHudOnBackground: Boolean = false,
     val customExCamPath: String = "",
+    val autoCheckUpdatesOnLaunch: Boolean = true,
+    val autoDownloadUpdates: Boolean = true,
+    val updateRepoSlug: String = "suburbazine/OpenRadar",
 )
 
 @Serializable
