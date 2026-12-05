@@ -275,6 +275,60 @@ class OfflineMapRegionManager(
         _progress.value = OfflineDownloadProgress(finishedMessage = "Download cancelled")
     }
 
+    fun retryRoadPack(regionId: String) {
+        if (_progress.value.active) return
+        val existing = _regions.value.firstOrNull { it.id == regionId } ?: return
+        scope.launch(Dispatchers.IO) {
+            _progress.value = OfflineDownloadProgress(
+                active = true,
+                regionName = existing.name,
+                stageLabel = "Connecting to Overpass mirror for \"${existing.name}\"...",
+                fraction = 0.20f,
+                completedTiles = existing.mapTileCount,
+                totalTiles = existing.mapTileCount,
+                downloadedBytes = existing.mapSizeBytes,
+            )
+            val res = packStore.downloadRoadAndRallyPack(
+                regionId = existing.id,
+                regionName = existing.name,
+                center = GeoPoint(existing.centerLat, existing.centerLon),
+                radiusMiles = existing.radiusMiles,
+                onStatus = { statusText ->
+                    _progress.value = _progress.value.copy(
+                        stageLabel = statusText,
+                        fraction = (_progress.value.fraction + 0.12f).coerceAtMost(0.88f),
+                    )
+                },
+            )
+            res.onSuccess { pack ->
+                val rallyBytes = packStore.packFileSize(existing.id)
+                val updated = existing.copy(
+                    hasRallyPack = true,
+                    roadCount = pack.roads.size,
+                    signCount = pack.signs.size,
+                    rallyPackBytes = rallyBytes,
+                )
+                packStore.upsertMeta(updated)
+                _regions.value = packStore.listRegions()
+                _progress.value = OfflineDownloadProgress(
+                    active = false,
+                    regionName = existing.name,
+                    fraction = 1f,
+                    completedTiles = existing.mapTileCount,
+                    totalTiles = existing.mapTileCount,
+                    downloadedBytes = existing.mapSizeBytes + rallyBytes,
+                    finishedMessage = "Updated \"${existing.name}\" (${pack.roads.size} roads, ${pack.signs.size} signs/stops)",
+                )
+            }.onFailure { err ->
+                _progress.value = OfflineDownloadProgress(
+                    active = false,
+                    regionName = existing.name,
+                    errorMessage = "Road pack download failed: ${err.message ?: err.javaClass.simpleName}",
+                )
+            }
+        }
+    }
+
     fun deleteRegion(regionId: String) {
         val target = _regions.value.firstOrNull { it.id == regionId }
         val mlId = target?.mapLibreRegionId
@@ -334,7 +388,15 @@ class OfflineMapRegionManager(
                     totalTiles = mapTiles,
                     downloadedBytes = mapBytes,
                 )
-                val res = packStore.downloadRoadAndRallyPack(regionId, name, center, radiusMiles)
+                val res = packStore.downloadRoadAndRallyPack(
+                    regionId = regionId,
+                    regionName = name,
+                    center = center,
+                    radiusMiles = radiusMiles,
+                    onStatus = { statusText ->
+                        _progress.value = _progress.value.copy(stageLabel = statusText)
+                    },
+                )
                 res.onSuccess { pack ->
                     hasRally = true
                     roadCount = pack.roads.size

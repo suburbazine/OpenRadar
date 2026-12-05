@@ -2031,6 +2031,15 @@ private fun OfflineRegionsPane(
                                 fontSize = 10.sp,
                             )
                         }
+                        if (!reg.hasRallyPack) {
+                            IconButton(
+                                onClick = { controller.retryOfflineRoadPack(reg.id) },
+                                enabled = !progress.active,
+                                modifier = Modifier.size(32.dp),
+                            ) {
+                                Icon(Icons.Default.Download, "Download road & sign pack", tint = Obsidian.Emerald, modifier = Modifier.size(18.dp))
+                            }
+                        }
                         IconButton(onClick = { controller.deleteOfflineRegion(reg.id) }, modifier = Modifier.size(32.dp)) {
                             Icon(Icons.Default.Delete, "Delete region", tint = Obsidian.Crimson, modifier = Modifier.size(18.dp))
                         }

@@ -16,6 +16,7 @@ import com.openradar.core.data.crowdsourced.CrowdsourcedAlertProvider
 import com.openradar.core.data.navigation.NavigationDataRepository
 import com.openradar.core.data.offline.OfflineRegionPackMeta
 import com.openradar.core.data.offline.OfflineRegionPackStore
+import com.openradar.core.data.overpass.OverpassClient
 import com.openradar.core.data.rally.RallyCorridorData
 import com.openradar.core.data.rally.RallyCorridorProvider
 import com.openradar.core.data.roads.RoadsAndCamerasProvider
@@ -106,18 +107,25 @@ class RadarEngineController(private val appContext: Context) {
     val interpolator = KinematicInterpolator()
     val lockoutStore = GpsLockoutStore(File(appContext.filesDir, "gps_lockouts.json"))
 
-    val offlinePackStore = OfflineRegionPackStore(File(appContext.filesDir, "offline_regions"))
+    private val overpassClient = OverpassClient()
+    val offlinePackStore = OfflineRegionPackStore(File(appContext.filesDir, "offline_regions"), overpassClient)
     val offlineMapManager = OfflineMapRegionManager(appContext, offlinePackStore)
 
     private val arbitrator = HybridGpsArbitrator()
-    private val roadsAndCamerasProvider = RoadsAndCamerasProvider(offlinePackStore = offlinePackStore)
+    private val roadsAndCamerasProvider = RoadsAndCamerasProvider(
+        offlinePackStore = offlinePackStore,
+        overpassClient = overpassClient,
+    )
     private val adsbProvider = AdsbAircraftProvider()
     private val crowdsourcedProvider = CrowdsourcedAlertProvider()
     private val weatherTileResolver = WeatherTileResolver()
     private val releaseUpdater = GitHubReleaseUpdater()
     private val navigationRepository = NavigationDataRepository(File(appContext.filesDir, "active_route_cache.json"))
     private val navigationGuidance = NavigationGuidanceEngine()
-    private val rallyCorridorProvider = RallyCorridorProvider(offlineStore = offlinePackStore)
+    private val rallyCorridorProvider = RallyCorridorProvider(
+        offlineStore = offlinePackStore,
+        overpassClient = overpassClient,
+    )
     private val rallyPacenoteEngine = RallyPacenoteEngine()
     private val carPlayHudBridge = CarPlayHudBridge(appContext)
 
@@ -589,6 +597,8 @@ class RadarEngineController(private val appContext: Context) {
     }
 
     fun cancelOfflineDownload() = offlineMapManager.cancelActiveDownload()
+
+    fun retryOfflineRoadPack(regionId: String) = offlineMapManager.retryRoadPack(regionId)
 
     fun deleteOfflineRegion(regionId: String) = offlineMapManager.deleteRegion(regionId)
 

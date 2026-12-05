@@ -1,15 +1,12 @@
 package com.openradar.core.data.rally
 
 import com.openradar.core.data.offline.OfflineRegionPackStore
+import com.openradar.core.data.overpass.OverpassClient
 import com.openradar.core.engine.model.GeoPoint
 import com.openradar.core.engine.rally.RallyRoadSegment
 import com.openradar.core.engine.rally.RallyRoadSign
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import java.util.Locale
-import java.util.concurrent.TimeUnit
 
 data class RallyCorridorData(
     val sourceLabel: String,
@@ -26,11 +23,12 @@ data class RallyCorridorData(
  */
 class RallyCorridorProvider(
     private val offlineStore: OfflineRegionPackStore? = null,
-    private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(7, TimeUnit.SECONDS)
-        .readTimeout(12, TimeUnit.SECONDS)
-        .build(),
+    private val overpassClient: OverpassClient = OverpassClient(),
 ) {
+    constructor(
+        offlineStore: OfflineRegionPackStore?,
+        client: OkHttpClient,
+    ) : this(offlineStore, OverpassClient(baseClient = client))
     @Volatile
     private var lastLivePos: GeoPoint? = null
     @Volatile
@@ -70,29 +68,26 @@ class RallyCorridorProvider(
             val query = String.format(
                 Locale.US,
                 """
-                [out:json][timeout:10];
+                [out:json][timeout:12];
                 (
                   way(around:1500,%.5f,%.5f)["highway"~"motorway|trunk|primary|secondary|tertiary|unclassified|residential"];
                   node(around:1500,%.5f,%.5f)["highway"~"stop|give_way|traffic_signals"];
                   node(around:1500,%.5f,%.5f)["railway"="level_crossing"];
                 );
-                out body geom;
+                out tags geom qt;
                 """.trimIndent(),
                 pos.lat, pos.lon,
                 pos.lat, pos.lon,
                 pos.lat, pos.lon,
             )
-            val req = Request.Builder()
-                .url("https://overpass-api.de/api/interpreter")
-                .header("User-Agent", "OpenRadar-Android/1.1")
-                .post(("data=$query").toRequestBody("application/x-www-form-urlencoded".toMediaType()))
-                .build()
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use null
-                val body = resp.body?.string() ?: return@use null
-                val (roads, signs) = OfflineRegionPackStore.parseOverpassCorridorJson(body)
-                RallyCorridorData("Live OSM Corridor", roads, signs)
-            }
+            val result = overpassClient.query(
+                overpassQl = query,
+                anchor = pos,
+                connectTimeoutSec = 7,
+                readTimeoutSec = 15,
+            ).getOrNull() ?: return@runCatching null
+            val (roads, signs) = OfflineRegionPackStore.parseOverpassCorridorDto(result.response)
+            RallyCorridorData("Live OSM Corridor", roads, signs)
         }.getOrNull()
 
         if (fetched != null) {

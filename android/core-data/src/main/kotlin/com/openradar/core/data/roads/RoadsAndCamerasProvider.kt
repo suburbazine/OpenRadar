@@ -1,6 +1,8 @@
 package com.openradar.core.data.roads
 
 import com.openradar.core.data.offline.OfflineRegionPackStore
+import com.openradar.core.data.overpass.OverpassClient
+import com.openradar.core.data.overpass.OverpassResponseDto
 import com.openradar.core.data.pmtiles.HttpByteRangeFetcher
 import com.openradar.core.data.pmtiles.LocalFileByteRangeFetcher
 import com.openradar.core.data.pmtiles.MvtTileDecoder
@@ -16,10 +18,7 @@ import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
 import java.net.URI
 import java.util.Locale
@@ -35,6 +34,7 @@ class RoadsAndCamerasProvider(
         .connectTimeout(6, TimeUnit.SECONDS)
         .readTimeout(8, TimeUnit.SECONDS)
         .build(),
+    private val overpassClient: OverpassClient = OverpassClient(baseClient = client),
 ) {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
 
@@ -153,25 +153,45 @@ class RoadsAndCamerasProvider(
     private fun queryOverpassRoad(pos: GeoPoint): RoadMatchResult? = runCatching {
         val query = String.format(
             Locale.US,
-            "[out:json][timeout:6];way(around:45,%.5f,%.5f)[\"highway\"];out tags center 4;",
+            "[out:json][timeout:8];way(around:45,%.5f,%.5f)[\"highway\"];out tags center 4;",
             pos.lat,
             pos.lon,
         )
-        val req = Request.Builder()
-            .url("https://overpass-api.de/api/interpreter")
-            .header("User-Agent", "OpenRadar-Android/1.0")
-            .post(("data=$query").toRequestBody("application/x-www-form-urlencoded".toMediaType()))
-            .build()
-
-        client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) return@use null
-            val body = resp.body?.string() ?: return@use null
-            parseOverpassRoadJson(body, pos)
-        }
+        val result = overpassClient.query(
+            overpassQl = query,
+            anchor = pos,
+            connectTimeoutSec = 6,
+            readTimeoutSec = 10,
+        ).getOrNull() ?: return@runCatching null
+        parseOverpassRoadDto(result.response, pos)
     }.getOrNull()
 
     companion object {
         private val overpassJson = Json { ignoreUnknownKeys = true; isLenient = true }
+
+        fun parseOverpassRoadDto(response: OverpassResponseDto, driverPos: GeoPoint): RoadMatchResult? {
+            var best: RoadMatchResult? = null
+            for (el in response.elements) {
+                val tags = el.tags ?: continue
+                val name = tags["name"]?.takeIf { it.isNotBlank() }
+                    ?: tags["ref"]?.takeIf { it.isNotBlank() }
+                val psl = MvtTileDecoder.parseOsmMaxSpeedMps(tags["maxspeed"])
+                if (name == null && psl == null) continue
+
+                val c = el.center
+                val dist = if (c != null && !c.lat.isNaN() && !c.lon.isNaN()) {
+                    driverPos.distanceMetersTo(GeoPoint(c.lat, c.lon))
+                } else {
+                    25.0
+                }
+
+                val candidate = RoadMatchResult(name, psl, dist)
+                if (best == null || (psl != null && best.postedSpeedLimitMps == null) || dist < best.distanceMeters) {
+                    best = candidate
+                }
+            }
+            return best
+        }
 
         fun parseOverpassRoadJson(rawJson: String, driverPos: GeoPoint): RoadMatchResult? {
             val root = overpassJson.parseToJsonElement(rawJson).jsonObject

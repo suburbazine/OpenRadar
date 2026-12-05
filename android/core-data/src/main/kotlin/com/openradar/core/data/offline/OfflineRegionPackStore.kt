@@ -1,5 +1,7 @@
 package com.openradar.core.data.offline
 
+import com.openradar.core.data.overpass.OverpassClient
+import com.openradar.core.data.overpass.OverpassResponseDto
 import com.openradar.core.data.pmtiles.MvtTileDecoder
 import com.openradar.core.data.pmtiles.RoadMatchResult
 import com.openradar.core.engine.model.GeoPoint
@@ -16,15 +18,11 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.min
@@ -77,11 +75,12 @@ data class OfflineRegionRoadPack(
  */
 class OfflineRegionPackStore(
     private val rootDir: File,
-    private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
-        .build(),
+    private val overpassClient: OverpassClient = OverpassClient(),
 ) {
+    constructor(
+        rootDir: File,
+        client: OkHttpClient,
+    ) : this(rootDir, OverpassClient(baseClient = client))
     private val indexFile = File(rootDir, "regions_index.json")
     private val loadedPacks = ConcurrentHashMap<String, OfflineRegionRoadPack>()
 
@@ -116,8 +115,10 @@ class OfflineRegionPackStore(
         regionName: String,
         center: GeoPoint,
         radiusMiles: Double,
+        onStatus: ((String) -> Unit)? = null,
     ): Result<OfflineRegionRoadPack> = runCatching {
-        val bounds = computeBoundingBox(center, radiusMiles.coerceIn(2.0, 40.0))
+        val clampedRadius = radiusMiles.coerceIn(2.0, 50.0)
+        val bounds = computeBoundingBox(center, clampedRadius)
         val bbox = String.format(
             Locale.US,
             "%.5f,%.5f,%.5f,%.5f",
@@ -126,33 +127,51 @@ class OfflineRegionPackStore(
             bounds.maxLat,
             bounds.maxLon,
         )
-        // Compact Overpass query: drivable ways (geom + maxspeed/name/ref) + road signs
-        val highwayRegex = if (radiusMiles > 20.0) {
+        // Compact Overpass query: include residential streets up to 10 mi; for 11-50 mi regional
+        // packs stick to highways, state/county routes, backroads & arterials so dense metro areas
+        // stay fast and well within mobile memory limits.
+        val primaryHighwayRegex = if (clampedRadius > 10.0) {
             "motorway|trunk|primary|secondary|tertiary|unclassified"
         } else {
             "motorway|trunk|primary|secondary|tertiary|unclassified|residential"
         }
-        val query = """
-            [out:json][timeout:35];
+
+        fun buildQuery(hwRegex: String): String = """
+            [out:json][timeout:40];
             (
-              way["highway"~"$highwayRegex"]($bbox);
+              way["highway"~"$hwRegex"]($bbox);
               node["highway"~"stop|give_way|traffic_signals"]($bbox);
               node["railway"="level_crossing"]($bbox);
             );
-            out body geom;
+            out tags geom qt;
         """.trimIndent()
 
-        val req = Request.Builder()
-            .url("https://overpass-api.de/api/interpreter")
-            .header("User-Agent", "OpenRadar-Android/1.1")
-            .post(("data=$query").toRequestBody("application/x-www-form-urlencoded".toMediaType()))
-            .build()
+        var queryRes = overpassClient.query(
+            overpassQl = buildQuery(primaryHighwayRegex),
+            anchor = center,
+            connectTimeoutSec = 10,
+            readTimeoutSec = 50,
+            onMirrorAttempt = { host ->
+                onStatus?.invoke("Downloading offline roads & signs ($host)...")
+            },
+        )
 
-        val (roads, signs) = client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) error("Offline road pack download failed (HTTP ${resp.code})")
-            val body = resp.body?.string().orEmpty()
-            parseOverpassCorridorJson(body)
+        // If a very large/dense metro region still timed out, fall back to arterial/highway roads + signs
+        if (queryRes.isFailure && clampedRadius >= 15.0) {
+            val fallbackRegex = "motorway|trunk|primary|secondary|tertiary"
+            queryRes = overpassClient.query(
+                overpassQl = buildQuery(fallbackRegex),
+                anchor = center,
+                connectTimeoutSec = 10,
+                readTimeoutSec = 45,
+                onMirrorAttempt = { host ->
+                    onStatus?.invoke("Retrying compact road pack ($host)...")
+                },
+            )
         }
+
+        val dto = queryRes.getOrThrow().response
+        val (roads, signs) = parseOverpassCorridorDto(dto)
 
         val pack = OfflineRegionRoadPack(
             regionId = regionId,
@@ -296,7 +315,74 @@ class OfflineRegionPackStore(
         }
 
         /**
-         * Parses an Overpass `out body geom;` response into [RallyRoadSegment]s (with PSL)
+         * Converts a streamed [OverpassResponseDto] into [RallyRoadSegment]s (with PSL)
+         * and [RallyRoadSign]s without intermediate JSON DOM allocation.
+         */
+        fun parseOverpassCorridorDto(response: OverpassResponseDto): Pair<List<RallyRoadSegment>, List<RallyRoadSign>> {
+            val roads = mutableListOf<RallyRoadSegment>()
+            val signs = mutableListOf<RallyRoadSign>()
+
+            for (el in response.elements) {
+                val tags = el.tags ?: continue
+                if (el.type == "way") {
+                    val geom = el.geometry ?: continue
+                    val pts = ArrayList<GeoPoint>(geom.size)
+                    for (g in geom) {
+                        if (!g.lat.isNaN() && !g.lon.isNaN()) {
+                            pts.add(GeoPoint(g.lat, g.lon))
+                        }
+                    }
+                    if (pts.size < 2) continue
+
+                    val hw = tags["highway"] ?: "unclassified"
+                    val name = tags["name"]?.takeIf { it.isNotBlank() }
+                    val ref = tags["ref"]?.takeIf { it.isNotBlank() }
+                    val maxSpeedMps = MvtTileDecoder.parseOsmMaxSpeedMps(tags["maxspeed"])
+                    roads += RallyRoadSegment(
+                        id = el.id,
+                        name = name,
+                        ref = ref,
+                        highway = hw,
+                        maxSpeedMps = maxSpeedMps,
+                        points = pts,
+                    )
+
+                    val junction = tags["junction"]
+                    if (junction.equals("roundabout", ignoreCase = true) || junction.equals("circular", ignoreCase = true)) {
+                        val avgLat = pts.map { it.lat }.average()
+                        val avgLon = pts.map { it.lon }.average()
+                        signs += RallyRoadSign(
+                            id = "rnd_${el.id}",
+                            kind = RallySignKind.ROUNDABOUT,
+                            position = GeoPoint(avgLat, avgLon),
+                            label = name,
+                        )
+                    }
+                } else if (el.type == "node") {
+                    val lat = el.lat ?: continue
+                    val lon = el.lon ?: continue
+                    val hw = tags["highway"]
+                    val rw = tags["railway"]
+                    val kind = when {
+                        hw.equals("stop", ignoreCase = true) -> RallySignKind.STOP_SIGN
+                        hw.equals("give_way", ignoreCase = true) -> RallySignKind.YIELD_SIGN
+                        hw.equals("traffic_signals", ignoreCase = true) -> RallySignKind.TRAFFIC_SIGNAL
+                        rw.equals("level_crossing", ignoreCase = true) -> RallySignKind.RAIL_CROSSING
+                        else -> null
+                    } ?: continue
+                    signs += RallyRoadSign(
+                        id = "node_${el.id}",
+                        kind = kind,
+                        position = GeoPoint(lat, lon),
+                        label = tags["name"],
+                    )
+                }
+            }
+            return roads to signs
+        }
+
+        /**
+         * Parses an Overpass `out body geom;` or `out tags geom qt;` response into [RallyRoadSegment]s (with PSL)
          * and [RallyRoadSign]s (stop signs, yield signs, traffic signals, rail crossings, roundabouts).
          */
         fun parseOverpassCorridorJson(rawJson: String): Pair<List<RallyRoadSegment>, List<RallyRoadSign>> {
