@@ -944,10 +944,18 @@ class RadarEngineController(private val appContext: Context) {
         return ok
     }
 
-    private fun findNearestVotableThreat() = _engineState.value.activeThreats
-        .filter { it.canVote && !it.sabreAlertId.isNullOrBlank() && !it.acknowledged && it.distanceMeters <= 2.5 * MILE_TO_METERS }
-        .sortedWith(compareByDescending<com.openradar.core.engine.model.MapThreat> { it.kind == ThreatKind.POLICE }.thenBy { it.distanceMeters })
-        .firstOrNull()
+    private fun findNearestVotableThreat(): com.openradar.core.engine.model.MapThreat? {
+        val candidates = _engineState.value.activeThreats
+            .filter { it.canVote && !it.sabreAlertId.isNullOrBlank() && !it.acknowledged }
+        return candidates
+            .filter { it.inPathOfTravel && it.distanceMeters <= 2.5 * MILE_TO_METERS }
+            .sortedWith(compareByDescending<com.openradar.core.engine.model.MapThreat> { it.kind == ThreatKind.POLICE }.thenBy { it.distanceMeters })
+            .firstOrNull()
+            ?: candidates
+                .filter { it.distanceMeters <= 400.0 }
+                .sortedWith(compareByDescending<com.openradar.core.engine.model.MapThreat> { it.kind == ThreatKind.POLICE }.thenBy { it.distanceMeters })
+                .firstOrNull()
+    }
 
     private fun navigateByVoiceQuery(query: String) {
         val trimmed = query.trim()
@@ -1525,6 +1533,15 @@ class RadarEngineController(private val appContext: Context) {
             }
         }
 
+        val activeRouteAhead = _navigationState.value.takeIf { it.isActive }?.route?.geometry?.let { geom ->
+            RallyPacenoteEngine.trimPolylineFromDriver(pos, geom, cfg.alerts.policeRangeMiles * MILE_TO_METERS + 500.0)
+        }
+        val forwardPath = when {
+            !activeRouteAhead.isNullOrEmpty() && activeRouteAhead.size >= 2 -> activeRouteAhead
+            _rallyState.value.forwardPath.size >= 2 -> _rallyState.value.forwardPath
+            else -> emptyList()
+        }
+
         val fused = ThreatFusionEngine.fuse(
             driverPos = pos,
             driverBearingDeg = bearingDeg,
@@ -1537,6 +1554,7 @@ class RadarEngineController(private val appContext: Context) {
             acknowledgedIds = acknowledgedThreatIds,
             unitMetric = metric,
             nowMs = nowMs,
+            forwardPath = forwardPath,
         )
 
         // Record local sightings & alert session log for unmuted enforcement threats

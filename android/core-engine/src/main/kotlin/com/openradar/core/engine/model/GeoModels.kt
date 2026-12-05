@@ -189,6 +189,7 @@ data class MapThreat(
     val sabreAlertId: String? = null,
     val canVote: Boolean = false,
     val confirmations: Int = 0,
+    val inPathOfTravel: Boolean = true,
 )
 
 data class EngineState(

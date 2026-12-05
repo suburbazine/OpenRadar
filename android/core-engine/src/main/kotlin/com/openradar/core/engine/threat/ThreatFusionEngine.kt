@@ -8,7 +8,12 @@ import com.openradar.core.engine.model.ThreatSeverity
 import com.openradar.core.engine.model.normalizeSignedDeltaDeg
 import com.openradar.core.engine.settings.AlertFilterSettings
 import java.util.Locale
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.max
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 data class AircraftTrack(
     val hex: String,
@@ -126,6 +131,7 @@ object ThreatFusionEngine {
         acknowledgedIds: Set<String> = emptySet(),
         unitMetric: Boolean = false,
         nowMs: Long = System.currentTimeMillis(),
+        forwardPath: List<GeoPoint> = emptyList(),
     ): List<MapThreat> {
         val effCameraRange = filters?.let { it.cameraRangeMiles * MILE_TO_METERS } ?: maxCameraRangeMeters
         val effPoliceRange = filters?.let { it.policeRangeMiles * MILE_TO_METERS } ?: maxPoliceRangeMeters
@@ -134,6 +140,7 @@ object ThreatFusionEngine {
         val activationMph = filters?.activationSpeedMph ?: 0
         val belowActivationSpeed = activationMph > 0 && driverSpeedMph < activationMph
         val maxAgeMs = (filters?.maxReportAgeMinutes ?: 45) * 60_000L
+        val pathLengthMeters = polylineLengthMeters(forwardPath)
 
         val out = mutableListOf<MapThreat>()
 
@@ -179,12 +186,29 @@ object ThreatFusionEngine {
             )
         }
 
-        // 2. Crowdsourced Police & Road Hazards
+        // 2. Crowdsourced Police & Road Hazards (strict path-of-travel gating — never notify behind or off-path!)
         for (cs in crowdsourced) {
-            val isOpposite = cs.oppositeSide || (
-                cs.headingDeg != null &&
-                    abs(normalizeSignedDeltaDeg(driverBearingDeg, cs.headingDeg)) > 135.0
-                )
+            val dist = driverPos.distanceMetersTo(cs.position)
+            if (dist > effPoliceRange) continue
+
+            val bearingTo = driverPos.bearingDegreesTo(cs.position)
+            val relBearing = normalizeSignedDeltaDeg(driverBearingDeg, bearingTo)
+            val parked = driverSpeedMph < 3.0
+
+            val pathEval = evaluatePathOfTravel(
+                driverPos = driverPos,
+                driverBearingDeg = driverBearingDeg,
+                driverSpeedMph = driverSpeedMph,
+                targetPos = cs.position,
+                targetHeadingDeg = cs.headingDeg,
+                explicitOpposite = cs.oppositeSide,
+                allowOpposite = cs.kind == ThreatKind.POLICE && (filters?.alertPoliceOpposite ?: true),
+                aheadConeDeg = aheadCone,
+                forwardPath = forwardPath,
+                pathLengthMeters = pathLengthMeters,
+            )
+
+            val isOpposite = pathEval.isOpposite
             if (filters != null) {
                 if (cs.timestampMs > 0L && (nowMs - cs.timestampMs) > maxAgeMs) continue
                 val allowed = when (cs.kind) {
@@ -200,28 +224,24 @@ object ThreatFusionEngine {
                 if (!allowed) continue
             }
 
-            val dist = driverPos.distanceMetersTo(cs.position)
-            if (dist > effPoliceRange) continue
-            val bearingTo = driverPos.bearingDegreesTo(cs.position)
-            val relBearing = normalizeSignedDeltaDeg(driverBearingDeg, bearingTo)
-            val parked = driverSpeedMph < 3.0
-            val ahead = parked || abs(relBearing) <= aheadCone
-            if (!ahead && dist > 1.0 * MILE_TO_METERS) continue
+            val inPath = pathEval.inPathOfTravel
+            // Keep off-path / parked alerts only as quiet nearby map markers; drop far behind-you clutter while moving
+            if (!inPath && !parked && (abs(relBearing) > 105.0 || dist > 1.2 * MILE_TO_METERS)) continue
 
             val id = "cs_${cs.id}"
             val ack = id in acknowledgedIds
             val sev = when {
-                cs.kind == ThreatKind.POLICE && ahead && dist <= 1.2 * MILE_TO_METERS -> ThreatSeverity.HIGH
-                cs.kind == ThreatKind.POLICE && ahead -> ThreatSeverity.MEDIUM
-                cs.kind == ThreatKind.ACCIDENT && ahead && dist <= 1.0 * MILE_TO_METERS -> ThreatSeverity.MEDIUM
+                cs.kind == ThreatKind.POLICE && inPath && dist <= 1.2 * MILE_TO_METERS -> ThreatSeverity.HIGH
+                cs.kind == ThreatKind.POLICE && inPath -> ThreatSeverity.MEDIUM
+                cs.kind == ThreatKind.ACCIDENT && inPath && dist <= 1.0 * MILE_TO_METERS -> ThreatSeverity.MEDIUM
                 else -> ThreatSeverity.ADVISORY
             }
             val dots = when {
-                cs.kind == ThreatKind.POLICE && ahead && dist <= 0.8 * MILE_TO_METERS -> 5
-                cs.kind == ThreatKind.POLICE && ahead && dist <= 2.0 * MILE_TO_METERS -> 4
-                cs.kind == ThreatKind.POLICE -> 3
-                cs.kind == ThreatKind.ACCIDENT -> 3
-                else -> (cs.confidence.coerceIn(1, 3))
+                cs.kind == ThreatKind.POLICE && inPath && dist <= 0.8 * MILE_TO_METERS -> 5
+                cs.kind == ThreatKind.POLICE && inPath && dist <= 2.0 * MILE_TO_METERS -> 4
+                cs.kind == ThreatKind.POLICE && inPath -> 3
+                cs.kind == ThreatKind.ACCIDENT && inPath -> 3
+                else -> (cs.confidence.coerceIn(1, 2))
             }
             val baseSub = formatDistanceDirection(dist, relBearing, unitMetric)
             val sub = buildString {
@@ -240,12 +260,13 @@ object ThreatFusionEngine {
                     distanceMeters = dist,
                     relativeBearingDeg = relBearing,
                     active = true,
-                    muted = ack || belowActivationSpeed,
+                    muted = ack || belowActivationSpeed || !inPath,
                     acknowledged = ack,
                     severityDots = dots,
                     sabreAlertId = cs.sabreAlertId,
                     canVote = cs.canVote && cs.sabreAlertId != null,
                     confirmations = cs.confirmations,
+                    inPathOfTravel = inPath,
                 ),
             )
         }
@@ -262,8 +283,20 @@ object ThreatFusionEngine {
             val bearingTo = driverPos.bearingDegreesTo(cam.position)
             val relBearing = normalizeSignedDeltaDeg(driverBearingDeg, bearingTo)
             val parked = driverSpeedMph < 3.0
-            val ahead = parked || abs(relBearing) <= aheadCone.coerceAtMost(55.0)
-            if (!ahead && dist > 400.0) continue
+            val camPath = evaluatePathOfTravel(
+                driverPos = driverPos,
+                driverBearingDeg = driverBearingDeg,
+                driverSpeedMph = driverSpeedMph,
+                targetPos = cam.position,
+                targetHeadingDeg = cam.bearingDeg,
+                explicitOpposite = false,
+                allowOpposite = false,
+                aheadConeDeg = aheadCone.coerceAtMost(50.0),
+                forwardPath = forwardPath,
+                pathLengthMeters = pathLengthMeters,
+            )
+            val inPath = camPath.inPathOfTravel
+            if (!inPath && !parked && dist > 400.0) continue
 
             val id = "cam_${cam.id}"
             val ack = id in acknowledgedIds
@@ -288,7 +321,7 @@ object ThreatFusionEngine {
                     append(" ($spdTxt)")
                 }
             }
-            val closeAhead = ahead && dist <= 800.0
+            val closeAhead = inPath && dist <= 800.0
             out.add(
                 MapThreat(
                     id = id,
@@ -300,9 +333,10 @@ object ThreatFusionEngine {
                     distanceMeters = dist,
                     relativeBearingDeg = relBearing,
                     active = true,
-                    muted = ack || belowActivationSpeed,
+                    muted = ack || belowActivationSpeed || !inPath,
                     acknowledged = ack,
                     severityDots = if (closeAhead && !isAlpr) 3 else 2,
+                    inPathOfTravel = inPath,
                 ),
             )
         }
@@ -356,14 +390,164 @@ object ThreatFusionEngine {
             }
         }
 
-        // Sort: unmuted/unacknowledged first, then highest severity, then most severity dots, then closest distance
+        // Sort: unmuted/in-path first, then highest severity, then most severity dots, then closest distance
         return out.sortedWith(
-            compareBy<MapThreat> { it.muted || it.acknowledged }
+            compareBy<MapThreat> { it.muted || it.acknowledged || !it.inPathOfTravel }
                 .thenBy { it.severity.ordinal }
                 .thenByDescending { it.severityDots }
                 .thenBy { it.distanceMeters },
         )
     }
+
+    private data class PathEvalResult(
+        val inPathOfTravel: Boolean,
+        val isOpposite: Boolean,
+    )
+
+    private data class PathProjection(
+        val distToPathMeters: Double,
+        val alongPathMeters: Double,
+        val localBearingDeg: Double,
+    )
+
+    /**
+     * Evaluates whether a spatial report/camera is genuinely ahead in the driver's path of travel.
+     *
+     * - While parked (< 3 mph): never notifies (no defined path of travel).
+     * - When a forward route/road polyline covers the target's distance: requires matching within
+     *   a tight 55 m corridor ahead along the polyline AND aligned road heading (rejecting cross
+     *   streets, overpasses, and parallel roads).
+     * - When free-driving without a path polyline: strictly rejects anything behind/beside the
+     *   vehicle (`forwardM <= 20 m` or `|relBearing| > 75°`), enforces a tapered lateral corridor
+     *   (never a multi-mile-wide cone), and rejects perpendicular cross-street headings (`50°..130°`).
+     */
+    private fun evaluatePathOfTravel(
+        driverPos: GeoPoint,
+        driverBearingDeg: Double,
+        driverSpeedMph: Double,
+        targetPos: GeoPoint,
+        targetHeadingDeg: Double?,
+        explicitOpposite: Boolean,
+        allowOpposite: Boolean,
+        aheadConeDeg: Double,
+        forwardPath: List<GeoPoint>,
+        pathLengthMeters: Double,
+    ): PathEvalResult {
+        val rawHeadingDiff = targetHeadingDeg?.let { abs(normalizeSignedDeltaDeg(driverBearingDeg, it)) }
+        val defaultOpposite = explicitOpposite || (rawHeadingDiff != null && rawHeadingDiff >= 130.0)
+
+        // When parked (< 3 mph), GPS bearing is unreliable and there is no active path of travel
+        if (driverSpeedMph < 3.0) {
+            return PathEvalResult(inPathOfTravel = false, isOpposite = defaultOpposite)
+        }
+
+        val dist = driverPos.distanceMetersTo(targetPos)
+        val bearingTo = driverPos.bearingDegreesTo(targetPos)
+        val relBearing = normalizeSignedDeltaDeg(driverBearingDeg, bearingTo)
+        val absRel = abs(relBearing)
+
+        // 1. If we have a forward road / active navigation route covering this range, match strictly to it
+        if (forwardPath.size >= 2 && dist <= pathLengthMeters + 80.0) {
+            val proj = projectOntoForwardPath(targetPos, forwardPath)
+            if (proj != null) {
+                val localHeadingDiff = targetHeadingDeg?.let { abs(normalizeSignedDeltaDeg(proj.localBearingDeg, it)) }
+                val isOpp = explicitOpposite || (localHeadingDiff != null && localHeadingDiff >= 130.0)
+                val isPerpendicular = localHeadingDiff != null && localHeadingDiff in 50.0..130.0
+
+                // Must be ahead along our route/road (not behind us), inside the 55 m road corridor,
+                // not on a crossing street, and either same-direction or allowed opposite-side police
+                val aheadAlongPath = proj.alongPathMeters >= 15.0 && !(proj.alongPathMeters < 80.0 && absRel > 95.0)
+                val onRoadCorridor = proj.distToPathMeters <= ROUTE_CORRIDOR_WIDTH_METERS
+                val directionOk = !isPerpendicular && (!isOpp || allowOpposite)
+                return PathEvalResult(
+                    inPathOfTravel = aheadAlongPath && onRoadCorridor && directionOk,
+                    isOpposite = isOpp,
+                )
+            }
+        }
+
+        // 2. Dead-reckoning path-of-travel corridor (when free-driving or beyond traced road length)
+        val relRad = absRel * PI / 180.0
+        val forwardM = dist * cos(relRad)
+        val crossTrackM = dist * sin(relRad)
+
+        // Strictly reject anything behind or beside the driver
+        if (forwardM <= 20.0 || absRel > 75.0) {
+            return PathEvalResult(inPathOfTravel = false, isOpposite = defaultOpposite)
+        }
+
+        // Reject perpendicular cross-street / overpass traffic when WzSabre provides alert heading
+        val isPerpendicular = rawHeadingDiff != null && rawHeadingDiff in 50.0..130.0
+        if (isPerpendicular) {
+            return PathEvalResult(inPathOfTravel = false, isOpposite = false)
+        }
+        if (defaultOpposite && !allowOpposite) {
+            return PathEvalResult(inPathOfTravel = false, isOpposite = true)
+        }
+
+        // Tapered forward corridor: tracks road curves closely without alerting on parallel highways
+        val effectiveCone = aheadConeDeg.coerceIn(15.0, 45.0)
+        val corridorOk = when {
+            dist <= 160.0 -> absRel <= effectiveCone.coerceAtLeast(35.0) && crossTrackM <= 75.0
+            dist <= 450.0 -> absRel <= effectiveCone.coerceAtMost(32.0) && crossTrackM <= 150.0
+            else -> {
+                val maxCrossTrack = max(150.0, dist * 0.20).coerceAtMost(500.0)
+                absRel <= effectiveCone.coerceAtMost(26.0) && crossTrackM <= maxCrossTrack
+            }
+        }
+        return PathEvalResult(inPathOfTravel = corridorOk, isOpposite = defaultOpposite)
+    }
+
+    private fun polylineLengthMeters(points: List<GeoPoint>): Double {
+        if (points.size < 2) return 0.0
+        var total = 0.0
+        for (i in 0 until points.lastIndex) {
+            total += points[i].distanceMetersTo(points[i + 1])
+        }
+        return total
+    }
+
+    private fun projectOntoForwardPath(target: GeoPoint, path: List<GeoPoint>): PathProjection? {
+        if (path.size < 2) return null
+        val cosLat = cos(target.lat * PI / 180.0).coerceAtLeast(0.1)
+        val mLat = 111_320.0
+        val mLon = 111_320.0 * cosLat
+
+        var bestDist = Double.MAX_VALUE
+        var bestAlong = 0.0
+        var bestBearing = 0.0
+        var accAlong = 0.0
+
+        for (i in 0 until path.lastIndex) {
+            val a = path[i]
+            val b = path[i + 1]
+            val segLen = a.distanceMetersTo(b)
+            if (segLen < 0.5) continue
+
+            val ax = (a.lon - target.lon) * mLon
+            val ay = (a.lat - target.lat) * mLat
+            val bx = (b.lon - target.lon) * mLon
+            val by = (b.lat - target.lat) * mLat
+            val dx = bx - ax
+            val dy = by - ay
+            val lenSq = dx * dx + dy * dy
+            val t = if (lenSq > 1e-6) (-(ax * dx + ay * dy) / lenSq).coerceIn(0.0, 1.0) else 0.0
+            val px = ax + dx * t
+            val py = ay + dy * t
+            val d = sqrt(px * px + py * py)
+            if (d < bestDist) {
+                bestDist = d
+                bestAlong = accAlong + segLen * t
+                bestBearing = a.bearingDegreesTo(b)
+            }
+            accAlong += segLen
+        }
+        return if (bestDist.isFinite() && bestDist < Double.MAX_VALUE) {
+            PathProjection(bestDist, bestAlong, bestBearing)
+        } else null
+    }
+
+    private const val ROUTE_CORRIDOR_WIDTH_METERS = 55.0
 
     private fun formatDistance(meters: Double, metric: Boolean): String {
         return if (metric) {

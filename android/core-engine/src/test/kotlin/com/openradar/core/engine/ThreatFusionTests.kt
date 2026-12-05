@@ -53,4 +53,113 @@ class ThreatFusionTests {
         assertEquals(ThreatSeverity.CRITICAL, fused[0].severity)
         assertTrue("Muted K-band must sort after unmuted threats", fused.last().muted)
     }
+
+    @Test
+    fun sabreReports_neverNotifyWhenBehindOffPathPerpendicularOrParked_butNotifyAlongForwardPath() {
+        val driver = GeoPoint(40.0, -83.0)
+
+        val aheadInPath = CrowdsourcedAlertRecord(
+            id = "ahead_ok",
+            kind = ThreatKind.POLICE,
+            position = driver.offsetBy(0.9 * MILE_TO_METERS, 2.0),
+            title = "Police Ahead",
+            headingDeg = 3.0,
+            sabreAlertId = "sabre_1",
+            canVote = true,
+        )
+        val directlyBehind = CrowdsourcedAlertRecord(
+            id = "behind",
+            kind = ThreatKind.POLICE,
+            position = driver.offsetBy(0.35 * MILE_TO_METERS, 180.0),
+            title = "Police Behind",
+            headingDeg = 0.0,
+            sabreAlertId = "sabre_2",
+            canVote = true,
+        )
+        val parallelRoad = CrowdsourcedAlertRecord(
+            id = "parallel",
+            kind = ThreatKind.POLICE,
+            position = driver.offsetBy(1.0 * MILE_TO_METERS, 0.0).offsetBy(700.0, 90.0), // 700 m east on parallel hwy
+            title = "Police Parallel Hwy",
+            headingDeg = 0.0,
+            sabreAlertId = "sabre_3",
+            canVote = true,
+        )
+        val crossStreet = CrowdsourcedAlertRecord(
+            id = "cross",
+            kind = ThreatKind.POLICE,
+            position = driver.offsetBy(500.0, 0.0),
+            title = "Police Overpass",
+            headingDeg = 90.0, // Eastbound cross street while driving North
+            sabreAlertId = "sabre_4",
+            canVote = true,
+        )
+        val oppositeHazard = CrowdsourcedAlertRecord(
+            id = "opp_car",
+            kind = ThreatKind.STOPPED_VEHICLE,
+            position = driver.offsetBy(600.0, 0.0),
+            title = "Stopped Vehicle",
+            headingDeg = 180.0, // Opposite side non-police hazard
+            sabreAlertId = "sabre_5",
+            canVote = true,
+        )
+
+        val movingFused = ThreatFusionEngine.fuse(
+            driverPos = driver,
+            driverBearingDeg = 0.0,
+            crowdsourced = listOf(aheadInPath, directlyBehind, parallelRoad, crossStreet, oppositeHazard),
+            driverSpeedMph = 65.0,
+        )
+
+        // Only the ahead in-path police alert should be unmuted & notification-eligible
+        val notifiable = movingFused.filter { it.inPathOfTravel && !it.muted }
+        assertEquals(1, notifiable.size)
+        assertEquals("cs_ahead_ok", notifiable.first().id)
+
+        // Directly behind, parallel highway, cross street, and opposite-side non-police hazard must NEVER notify
+        assertTrue("Behind report must not notify", movingFused.none { it.id == "cs_behind" && (it.inPathOfTravel || !it.muted) })
+        assertTrue("Parallel highway report must not notify", movingFused.none { it.id == "cs_parallel" && (it.inPathOfTravel || !it.muted) })
+        assertTrue("Cross street report must not notify", movingFused.none { it.id == "cs_cross" && (it.inPathOfTravel || !it.muted) })
+        assertTrue("Opposite non-police hazard must not notify", movingFused.none { it.id == "cs_opp_car" && (it.inPathOfTravel || !it.muted) })
+
+        // While parked (< 3 mph), reports remain muted & non-notifiable
+        val parkedFused = ThreatFusionEngine.fuse(
+            driverPos = driver,
+            driverBearingDeg = 0.0,
+            crowdsourced = listOf(aheadInPath, directlyBehind),
+            driverSpeedMph = 0.0,
+        )
+        assertTrue("Parked mode must not trigger notifications", parkedFused.none { it.inPathOfTravel || !it.muted })
+
+        // Active curved navigation route: turns East after 500 m North -> catches cop on the East leg, rejects off-route cop
+        val bend = driver.offsetBy(500.0, 0.0)
+        val eastEnd = bend.offsetBy(1_000.0, 90.0)
+        val route = listOf(driver, bend, eastEnd)
+        val copOnEastLeg = CrowdsourcedAlertRecord(
+            id = "on_route",
+            kind = ThreatKind.POLICE,
+            position = bend.offsetBy(600.0, 90.0),
+            title = "Police Around Bend",
+            headingDeg = 90.0,
+            sabreAlertId = "sabre_6",
+        )
+        val copStraightPastBend = CrowdsourcedAlertRecord(
+            id = "off_route",
+            kind = ThreatKind.POLICE,
+            position = bend.offsetBy(400.0, 0.0), // Straight past where our route turns right!
+            title = "Police Off Route",
+            headingDeg = 0.0,
+            sabreAlertId = "sabre_7",
+        )
+        val routedFused = ThreatFusionEngine.fuse(
+            driverPos = driver,
+            driverBearingDeg = 0.0,
+            crowdsourced = listOf(copOnEastLeg, copStraightPastBend),
+            driverSpeedMph = 55.0,
+            forwardPath = route,
+        )
+        val routedNotifiable = routedFused.filter { it.inPathOfTravel && !it.muted }
+        assertEquals(1, routedNotifiable.size)
+        assertEquals("cs_on_route", routedNotifiable.first().id)
+    }
 }

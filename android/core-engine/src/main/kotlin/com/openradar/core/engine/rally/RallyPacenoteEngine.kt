@@ -803,7 +803,7 @@ class RallyPacenoteEngine {
             return matched
         }
 
-        private fun trimPolylineFromDriver(
+        fun trimPolylineFromDriver(
             driverPos: GeoPoint,
             pts: List<GeoPoint>,
             maxMeters: Double,

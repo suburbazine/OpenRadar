@@ -414,10 +414,10 @@ fun TacticalHudScreen(
                 )
             }
 
-            // Active spatial alert badges with 1-5 severity dots (Rally Co-Pilot now lives in the left tactical rail)
+            // Active spatial alert badges (strictly in-path threats — never notify behind or off-path!)
             val maxThreatBadges = if (navigationState.isActive) 2 else 3
             val spatialThreats = engineState.activeThreats
-                .filter { it.kind != ThreatKind.RADAR && it.kind != ThreatKind.LASER && !it.acknowledged }
+                .filter { it.kind != ThreatKind.RADAR && it.kind != ThreatKind.LASER && !it.acknowledged && it.inPathOfTravel }
                 .take(maxThreatBadges)
             spatialThreats.forEach { threat ->
                 TacticalAlertBadge(
