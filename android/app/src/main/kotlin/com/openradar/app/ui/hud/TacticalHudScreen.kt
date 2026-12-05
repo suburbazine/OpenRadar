@@ -5,6 +5,12 @@ import android.net.Uri
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
@@ -41,6 +47,7 @@ import androidx.compose.material.icons.filled.Terrain
 import androidx.compose.material.icons.filled.WaterDrop
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
@@ -62,6 +69,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -80,6 +88,9 @@ import com.openradar.core.engine.model.MapThreat
 import com.openradar.core.engine.model.ThreatKind
 import com.openradar.core.engine.model.ThreatSeverity
 import com.openradar.core.engine.settings.BackButtonAction
+import com.openradar.core.engine.settings.SpeedLimitPosition
+import com.openradar.core.engine.settings.SpeedingEvaluator
+import com.openradar.core.engine.settings.SpeedingTier
 import com.openradar.core.engine.viewport.HudLayoutMode
 import com.openradar.core.engine.viewport.ViewportCenteringSolver
 import com.openradar.core.radar.RadarBand
@@ -93,6 +104,7 @@ private val PanelBg = Color(0xE60B111C)
 private val PanelBorder = Color(0xFF1E2D45)
 private val AccentCyan = Color(0xFF00D4FF)
 private val AccentGreen = Color(0xFF22C55E)
+private val AccentYellow = Color(0xFFFACC15)
 private val AccentAmber = Color(0xFFF59E0B)
 private val AccentRed = Color(0xFFEF4444)
 private val TextPrimary = Color(0xFFF8FAFC)
@@ -195,7 +207,9 @@ fun TacticalHudScreen(
                     railWidthDp = layoutSpec.railWidthDp,
                     dense = layoutSpec.denseTypography,
                     topClearanceDp = settings.display.topLeftOverlayClearanceDp,
-                    speedingOffset = settings.display.speedingAlertOffsetMph,
+                    cautionOffset = settings.display.speedingCautionOffsetMph,
+                    severeOffset = settings.display.speedingAlertOffsetMph,
+                    speedLimitPosition = settings.display.speedLimitPosition,
                     showStreet = settings.display.showStreetName,
                     onToggleMute = controller::toggleMute,
                     onToggleTheme = controller::toggleDarkTheme,
@@ -267,7 +281,8 @@ fun TacticalHudScreen(
                 BottomTacticalCard(
                     state = engineState,
                     cardHeightDp = layoutSpec.bottomCardHeightDp,
-                    speedingOffset = settings.display.speedingAlertOffsetMph,
+                    cautionOffset = settings.display.speedingCautionOffsetMph,
+                    severeOffset = settings.display.speedingAlertOffsetMph,
                     onToggleMute = controller::toggleMute,
                     onToggleTheme = controller::toggleDarkTheme,
                     onOpenSettings = { showSettingsStudio = true },
@@ -615,32 +630,113 @@ private fun RadarBogeyBanner(
     }
 }
 
+private data class SpeedingBorderStyle(
+    val outerBorder: BorderStroke,
+    val podBorder: BorderStroke,
+    val podBg: Color,
+    val speedColor: Color,
+    val accentColor: Color?,
+)
+
+@Composable
+private fun rememberSpeedingBorderStyle(tier: SpeedingTier): SpeedingBorderStyle {
+    return when (tier) {
+        SpeedingTier.NONE -> SpeedingBorderStyle(
+            outerBorder = BorderStroke(1.dp, PanelBorder),
+            podBorder = BorderStroke(1.dp, Color(0xFF1F304A)),
+            podBg = Color(0xCC0D1626),
+            speedColor = TextPrimary,
+            accentColor = null,
+        )
+
+        SpeedingTier.CAUTION_YELLOW -> {
+            val transition = rememberInfiniteTransition(label = "speeding_caution_pulse")
+            val pulse by transition.animateFloat(
+                initialValue = 0.32f,
+                targetValue = 1.0f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 720, easing = FastOutSlowInEasing),
+                    repeatMode = RepeatMode.Reverse,
+                ),
+                label = "caution_alpha",
+            )
+            SpeedingBorderStyle(
+                outerBorder = BorderStroke(2.2.dp, AccentYellow.copy(alpha = pulse)),
+                podBorder = BorderStroke(2.dp, AccentYellow.copy(alpha = (pulse * 0.95f).coerceIn(0.32f, 1f))),
+                podBg = Color(0xCC1A1809).copy(alpha = 0.84f + 0.10f * pulse),
+                speedColor = AccentYellow,
+                accentColor = AccentYellow,
+            )
+        }
+
+        SpeedingTier.SEVERE_RED -> {
+            val transition = rememberInfiniteTransition(label = "speeding_severe_pulse")
+            val pulse by transition.animateFloat(
+                initialValue = 0.28f,
+                targetValue = 1.0f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 380, easing = FastOutSlowInEasing),
+                    repeatMode = RepeatMode.Reverse,
+                ),
+                label = "severe_alpha",
+            )
+            SpeedingBorderStyle(
+                outerBorder = BorderStroke(2.8.dp, AccentRed.copy(alpha = pulse)),
+                podBorder = BorderStroke(2.4.dp, AccentRed.copy(alpha = pulse)),
+                podBg = Color(0xCC240B0E).copy(alpha = 0.85f + 0.12f * pulse),
+                speedColor = AccentRed,
+                accentColor = AccentRed,
+            )
+        }
+    }
+}
+
 @Composable
 private fun LeftTacticalSideRail(
     state: EngineState,
     railWidthDp: Float,
     dense: Boolean,
     topClearanceDp: Int,
-    speedingOffset: Int,
+    cautionOffset: Int,
+    severeOffset: Int,
+    speedLimitPosition: SpeedLimitPosition,
     showStreet: Boolean,
     onToggleMute: () -> Unit,
     onToggleTheme: () -> Unit,
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val speed = if (state.unitMetric) {
+        state.pose?.speedKph?.roundToInt() ?: 0
+    } else {
+        state.pose?.speedMph?.roundToInt() ?: 0
+    }
+    val psl = state.postedSpeedLimitMps?.let {
+        (it * if (state.unitMetric) MPS_TO_KPH else MPS_TO_MPH).roundToInt()
+    }
+    val speedingTier = SpeedingEvaluator.evaluate(
+        currentSpeed = speed,
+        speedLimit = psl,
+        cautionOffset = cautionOffset,
+        severeOffset = severeOffset,
+    )
+    val overDelta = if (psl != null && speed > psl) speed - psl else 0
+    val pulseStyle = rememberSpeedingBorderStyle(speedingTier)
+
     Surface(
         modifier = modifier.width(railWidthDp.dp),
         shape = RoundedCornerShape(14.dp),
         color = PanelBg,
-        border = BorderStroke(1.dp, PanelBorder),
+        border = pulseStyle.outerBorder,
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(start = 10.dp, end = 10.dp, top = (8 + topClearanceDp.coerceIn(0, 80)).dp, bottom = 8.dp),
+                .padding(start = 8.dp, end = 8.dp, top = (8 + topClearanceDp.coerceIn(0, 80)).dp, bottom = 6.dp),
             verticalArrangement = Arrangement.SpaceBetween,
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            // Top Telemetry Header (GPS Lock + Detector Link)
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -662,86 +758,142 @@ private fun LeftTacticalSideRail(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                HorizontalDivider(color = PanelBorder.copy(alpha = 0.7f), modifier = Modifier.padding(top = 3.dp))
             }
 
+            // Center Speed + Tucked Speed Limit Pod (fills left rail cleanly with zero wasted space)
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
-                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.Center,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(vertical = 6.dp),
             ) {
-                val speed = if (state.unitMetric) {
-                    state.pose?.speedKph?.roundToInt() ?: 0
-                } else {
-                    state.pose?.speedMph?.roundToInt() ?: 0
-                }
-                val psl = state.postedSpeedLimitMps?.let {
-                    (it * if (state.unitMetric) MPS_TO_KPH else MPS_TO_MPH).roundToInt()
-                }
-                val speeding = psl != null && speed >= psl + speedingOffset
-
-                Text(
-                    text = "$speed",
-                    color = if (speeding) AccentRed else TextPrimary,
-                    fontSize = if (dense) 42.sp else 52.sp,
-                    fontWeight = FontWeight.Black,
-                    fontFamily = FontFamily.Monospace,
-                    lineHeight = if (dense) 44.sp else 54.sp,
-                )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = pulseStyle.podBg,
+                    border = pulseStyle.podBorder,
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text(
-                        if (state.unitMetric) "KM/H" else "MPH",
-                        color = TextMuted,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    if (psl != null) PslSignBadge(psl)
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(if (dense) 6.dp else 8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 6.dp, vertical = if (dense) 8.dp else 10.dp),
+                    ) {
+                        val speedBlock: @Composable () -> Unit = {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(
+                                    text = "$speed",
+                                    color = pulseStyle.speedColor,
+                                    fontSize = if (dense) 44.sp else 54.sp,
+                                    fontWeight = FontWeight.Black,
+                                    fontFamily = FontFamily.Monospace,
+                                    lineHeight = if (dense) 44.sp else 54.sp,
+                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        text = if (state.unitMetric) "KM/H" else "MPH",
+                                        color = pulseStyle.accentColor ?: TextMuted,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 0.8.sp,
+                                    )
+                                    if (speedingTier != SpeedingTier.NONE && overDelta > 0) {
+                                        val deltaAccent = pulseStyle.accentColor ?: AccentRed
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(4.dp))
+                                                .background(deltaAccent.copy(alpha = 0.22f))
+                                                .border(1.dp, deltaAccent.copy(alpha = 0.85f), RoundedCornerShape(4.dp))
+                                                .padding(horizontal = 5.dp, vertical = 1.dp),
+                                        ) {
+                                            Text(
+                                                text = "+$overDelta",
+                                                color = deltaAccent,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Black,
+                                                fontFamily = FontFamily.Monospace,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        val limitBlock: @Composable () -> Unit = {
+                            PslSignCard(
+                                limitValue = psl,
+                                dense = dense,
+                                speedingTier = speedingTier,
+                            )
+                        }
+
+                        if (speedLimitPosition == SpeedLimitPosition.ABOVE) {
+                            limitBlock()
+                            speedBlock()
+                        } else {
+                            speedBlock()
+                            limitBlock()
+                        }
+                    }
                 }
 
                 if (showStreet && !state.currentStreetName.isNullOrBlank()) {
-                    Spacer(Modifier.height(4.dp))
+                    Spacer(Modifier.height(6.dp))
                     Text(
                         text = state.currentStreetName!!,
                         color = TextMuted,
-                        fontSize = 10.sp,
-                        maxLines = 1,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        textAlign = TextAlign.Center,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
+                        lineHeight = 13.sp,
                     )
                 }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceEvenly,
-            ) {
-                IconButton(onClick = onToggleMute, modifier = Modifier.size(34.dp)) {
-                    Icon(
-                        imageVector = if (state.audioMuted) {
-                            Icons.AutoMirrored.Filled.VolumeOff
-                        } else {
-                            Icons.AutoMirrored.Filled.VolumeUp
-                        },
-                        contentDescription = "Mute",
-                        tint = if (state.audioMuted) AccentAmber else TextPrimary,
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
-                IconButton(onClick = onToggleTheme, modifier = Modifier.size(34.dp)) {
-                    Icon(
-                        imageVector = if (state.darkTheme) Icons.Default.LightMode else Icons.Default.DarkMode,
-                        contentDescription = "Theme",
-                        tint = TextPrimary,
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
-                IconButton(onClick = onOpenSettings, modifier = Modifier.size(34.dp)) {
-                    Icon(
-                        imageVector = Icons.Default.Settings,
-                        contentDescription = "Settings Studio",
-                        tint = AccentCyan,
-                        modifier = Modifier.size(18.dp),
-                    )
+            // Bottom Quick Controls
+            Column {
+                HorizontalDivider(color = PanelBorder.copy(alpha = 0.7f), modifier = Modifier.padding(bottom = 3.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                ) {
+                    IconButton(onClick = onToggleMute, modifier = Modifier.size(34.dp)) {
+                        Icon(
+                            imageVector = if (state.audioMuted) {
+                                Icons.AutoMirrored.Filled.VolumeOff
+                            } else {
+                                Icons.AutoMirrored.Filled.VolumeUp
+                            },
+                            contentDescription = "Mute",
+                            tint = if (state.audioMuted) AccentAmber else TextPrimary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    IconButton(onClick = onToggleTheme, modifier = Modifier.size(34.dp)) {
+                        Icon(
+                            imageVector = if (state.darkTheme) Icons.Default.LightMode else Icons.Default.DarkMode,
+                            contentDescription = "Theme",
+                            tint = TextPrimary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    IconButton(onClick = onOpenSettings, modifier = Modifier.size(34.dp)) {
+                        Icon(
+                            imageVector = Icons.Default.Settings,
+                            contentDescription = "Settings Studio",
+                            tint = AccentCyan,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
                 }
             }
         }
@@ -828,17 +980,31 @@ private fun TopStatusBanner(state: EngineState, modifier: Modifier = Modifier) {
 private fun BottomTacticalCard(
     state: EngineState,
     cardHeightDp: Float,
-    speedingOffset: Int,
+    cautionOffset: Int,
+    severeOffset: Int,
     onToggleMute: () -> Unit,
     onToggleTheme: () -> Unit,
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val speed = if (state.unitMetric) state.pose?.speedKph?.roundToInt() ?: 0 else state.pose?.speedMph?.roundToInt() ?: 0
+    val psl = state.postedSpeedLimitMps?.let {
+        (it * if (state.unitMetric) MPS_TO_KPH else MPS_TO_MPH).roundToInt()
+    }
+    val speedingTier = SpeedingEvaluator.evaluate(
+        currentSpeed = speed,
+        speedLimit = psl,
+        cautionOffset = cautionOffset,
+        severeOffset = severeOffset,
+    )
+    val overDelta = if (psl != null && speed > psl) speed - psl else 0
+    val pulseStyle = rememberSpeedingBorderStyle(speedingTier)
+
     Surface(
         modifier = modifier.height(cardHeightDp.dp),
         shape = RoundedCornerShape(16.dp),
         color = PanelBg,
-        border = BorderStroke(1.dp, PanelBorder),
+        border = pulseStyle.outerBorder,
     ) {
         Row(
             modifier = Modifier
@@ -848,23 +1014,39 @@ private fun BottomTacticalCard(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                val speed = if (state.unitMetric) state.pose?.speedKph?.roundToInt() ?: 0 else state.pose?.speedMph?.roundToInt() ?: 0
-                val psl = state.postedSpeedLimitMps?.let {
-                    (it * if (state.unitMetric) MPS_TO_KPH else MPS_TO_MPH).roundToInt()
-                }
-                val speeding = psl != null && speed >= psl + speedingOffset
                 Column {
                     Text(
                         text = "$speed",
-                        color = if (speeding) AccentRed else TextPrimary,
+                        color = pulseStyle.speedColor,
                         fontSize = 44.sp,
                         fontWeight = FontWeight.Black,
                         fontFamily = FontFamily.Monospace,
                         lineHeight = 46.sp,
                     )
-                    Text(if (state.unitMetric) "KM/H" else "MPH", color = TextMuted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            if (state.unitMetric) "KM/H" else "MPH",
+                            color = pulseStyle.accentColor ?: TextMuted,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        if (speedingTier != SpeedingTier.NONE && overDelta > 0) {
+                            Text(
+                                text = "+$overDelta",
+                                color = pulseStyle.accentColor ?: AccentRed,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Black,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                        }
+                    }
                 }
-                if (psl != null) PslSignBadge(psl)
+                if (psl != null) {
+                    PslSignCard(limitValue = psl, dense = true, speedingTier = speedingTier)
+                }
             }
 
             Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -987,22 +1169,76 @@ private fun GpsHealthDot(health: GpsHealthState) {
 }
 
 @Composable
-private fun PslSignBadge(limitValue: Int) {
+private fun PslSignCard(
+    limitValue: Int?,
+    dense: Boolean,
+    speedingTier: SpeedingTier,
+) {
+    if (limitValue == null) {
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(7.dp))
+                .background(Color(0xFF0A101C))
+                .border(1.dp, PanelBorder, RoundedCornerShape(7.dp))
+                .padding(horizontal = 10.dp, vertical = 4.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = "LIMIT  --",
+                color = TextMuted.copy(alpha = 0.7f),
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+                letterSpacing = 0.6.sp,
+            )
+        }
+        return
+    }
+
+    val outerRingColor = when (speedingTier) {
+        SpeedingTier.SEVERE_RED -> AccentRed
+        SpeedingTier.CAUTION_YELLOW -> AccentYellow
+        SpeedingTier.NONE -> Color(0xFF334155)
+    }
     Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(4.dp))
-            .background(Color.White)
-            .border(1.5.dp, Color.Black, RoundedCornerShape(4.dp))
-            .padding(horizontal = 6.dp, vertical = 2.dp),
+            .clip(RoundedCornerShape(8.dp))
+            .background(Color(0xFFF8FAFC))
+            .border(
+                width = if (speedingTier == SpeedingTier.NONE) 1.5.dp else 2.dp,
+                color = outerRingColor,
+                shape = RoundedCornerShape(8.dp),
+            )
+            .padding(2.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(
-            text = "$limitValue",
-            color = Color.Black,
-            fontSize = 14.sp,
-            fontWeight = FontWeight.Black,
-            fontFamily = FontFamily.Monospace,
-        )
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .border(1.5.dp, Color(0xFF0F172A), RoundedCornerShape(6.dp))
+                .padding(
+                    horizontal = if (dense) 12.dp else 14.dp,
+                    vertical = if (dense) 3.dp else 4.dp,
+                ),
+        ) {
+            Text(
+                text = "SPEED LIMIT",
+                color = Color(0xFF0F172A),
+                fontSize = if (dense) 7.sp else 8.sp,
+                fontWeight = FontWeight.ExtraBold,
+                letterSpacing = 0.5.sp,
+                lineHeight = 8.sp,
+            )
+            Text(
+                text = "$limitValue",
+                color = Color(0xFF020617),
+                fontSize = if (dense) 22.sp else 26.sp,
+                fontWeight = FontWeight.Black,
+                fontFamily = FontFamily.Monospace,
+                lineHeight = if (dense) 23.sp else 27.sp,
+            )
+        }
     }
 }
 

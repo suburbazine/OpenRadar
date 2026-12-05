@@ -7,8 +7,12 @@ import com.openradar.core.engine.model.ThreatKind
 import com.openradar.core.engine.risk.RiskScoreEstimator
 import com.openradar.core.engine.settings.AlertFilterSettings
 import com.openradar.core.engine.settings.LocalSightingRecord
+import com.openradar.core.engine.settings.MapDisplaySettings
 import com.openradar.core.engine.settings.OpenRadarSettings
 import com.openradar.core.engine.settings.SettingsCodec
+import com.openradar.core.engine.settings.SpeedLimitPosition
+import com.openradar.core.engine.settings.SpeedingEvaluator
+import com.openradar.core.engine.settings.SpeedingTier
 import com.openradar.core.engine.threat.CrowdsourcedAlertRecord
 import com.openradar.core.engine.threat.DetectorBogeyInput
 import com.openradar.core.engine.threat.FixedCameraRecord
@@ -97,5 +101,33 @@ class ParityEngineTests {
         val hot = RiskScoreEstimator.estimate(pos, emptyList(), history, now)
         assertTrue("Historical patrol corridor should increase risk score (${hot.score} > ${base.score})", hot.score > base.score + 2.0)
         assertEquals(6, hot.nearbyHistoricalCount)
+    }
+
+    @Test
+    fun speedingEvaluatorClassifiesYellowAndRedTiersAndRoundTripsSettings() {
+        assertEquals(SpeedingTier.NONE, SpeedingEvaluator.evaluate(75, null, cautionOffset = 5, severeOffset = 10))
+        assertEquals(SpeedingTier.NONE, SpeedingEvaluator.evaluate(65, 65, cautionOffset = 5, severeOffset = 10))
+        assertEquals(SpeedingTier.NONE, SpeedingEvaluator.evaluate(69, 65, cautionOffset = 5, severeOffset = 10))
+        assertEquals(SpeedingTier.CAUTION_YELLOW, SpeedingEvaluator.evaluate(70, 65, cautionOffset = 5, severeOffset = 10))
+        assertEquals(SpeedingTier.CAUTION_YELLOW, SpeedingEvaluator.evaluate(74, 65, cautionOffset = 5, severeOffset = 10))
+        assertEquals(SpeedingTier.SEVERE_RED, SpeedingEvaluator.evaluate(75, 65, cautionOffset = 5, severeOffset = 10))
+        assertEquals(SpeedingTier.SEVERE_RED, SpeedingEvaluator.evaluate(92, 65, cautionOffset = 5, severeOffset = 10))
+        // Red severe always takes precedence if thresholds are equal or inverted
+        assertEquals(SpeedingTier.SEVERE_RED, SpeedingEvaluator.evaluate(75, 65, cautionOffset = 12, severeOffset = 10))
+        // Driving right at limit never pulses even if legacy offset is 0
+        assertEquals(SpeedingTier.NONE, SpeedingEvaluator.evaluate(65, 65, cautionOffset = 0, severeOffset = 0))
+        assertEquals(SpeedingTier.SEVERE_RED, SpeedingEvaluator.evaluate(66, 65, cautionOffset = 0, severeOffset = 0))
+
+        val cfg = OpenRadarSettings(
+            display = MapDisplaySettings(
+                speedingCautionOffsetMph = 6,
+                speedingAlertOffsetMph = 14,
+                speedLimitPosition = SpeedLimitPosition.ABOVE,
+            ),
+        )
+        val parsed = SettingsCodec.parse(SettingsCodec.encode(cfg)).getOrThrow()
+        assertEquals(6, parsed.display.speedingCautionOffsetMph)
+        assertEquals(14, parsed.display.speedingAlertOffsetMph)
+        assertEquals(SpeedLimitPosition.ABOVE, parsed.display.speedLimitPosition)
     }
 }

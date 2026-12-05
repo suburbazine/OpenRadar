@@ -101,6 +101,7 @@ import com.openradar.core.engine.settings.DetectorDriverMode
 import com.openradar.core.engine.settings.FrequencyRule
 import com.openradar.core.engine.settings.FrequencyRuleAction
 import com.openradar.core.engine.settings.RainbowWeatherLayer
+import com.openradar.core.engine.settings.SpeedLimitPosition
 import com.openradar.core.engine.settings.ThemeMode
 import com.openradar.core.engine.settings.ToneProfile
 import com.openradar.core.engine.settings.UnitSystem
@@ -472,14 +473,58 @@ private fun DisplayAndThemePane(
             accent = Obsidian.Cyan,
         ) { v -> controller.updateSettings { it.copy(display = it.display.copy(topLeftOverlayClearanceDp = v.roundToInt())) } }
 
+        val speedUnit = if (d.unitSystem == UnitSystem.METRIC) "km/h" else "mph"
+        ObsidianChipSelector(
+            label = "Left Panel Speed Limit Placement",
+            options = listOf(
+                SpeedLimitPosition.BELOW to "Below Speed",
+                SpeedLimitPosition.ABOVE to "Above Speed",
+            ),
+            selected = d.speedLimitPosition,
+            accent = Obsidian.Cyan,
+        ) { pos ->
+            controller.updateSettings { it.copy(display = it.display.copy(speedLimitPosition = pos)) }
+        }
+
         ObsidianSliderRow(
-            title = "Speeding Highlight Threshold",
-            subtitle = "Turns speedometer red when exceeding PSL by this offset",
-            valueLabel = "+${d.speedingAlertOffsetMph} ${if (d.unitSystem == UnitSystem.METRIC) "km/h" else "mph"}",
+            title = "Yellow Caution Speeding Border",
+            subtitle = "Pulses the left panel border yellow when exceeding speed limit by this amount",
+            valueLabel = "+${d.speedingCautionOffsetMph} $speedUnit",
+            value = d.speedingCautionOffsetMph.toFloat(),
+            range = 1f..25f,
+            accent = Obsidian.Yellow,
+        ) { v ->
+            val nextCaution = v.roundToInt().coerceAtLeast(1)
+            controller.updateSettings {
+                val nextSevere = it.display.speedingAlertOffsetMph.coerceAtLeast(nextCaution)
+                it.copy(
+                    display = it.display.copy(
+                        speedingCautionOffsetMph = nextCaution,
+                        speedingAlertOffsetMph = nextSevere,
+                    ),
+                )
+            }
+        }
+
+        ObsidianSliderRow(
+            title = "Red Severe Speeding Border",
+            subtitle = "Pulses faster crimson red & highlights digits when exceeding limit by this amount",
+            valueLabel = "+${d.speedingAlertOffsetMph} $speedUnit",
             value = d.speedingAlertOffsetMph.toFloat(),
-            range = 0f..25f,
+            range = 1f..30f,
             accent = Obsidian.Crimson,
-        ) { v -> controller.updateSettings { it.copy(display = it.display.copy(speedingAlertOffsetMph = v.roundToInt())) } }
+        ) { v ->
+            val nextSevere = v.roundToInt().coerceAtLeast(1)
+            controller.updateSettings {
+                val nextCaution = it.display.speedingCautionOffsetMph.coerceAtMost(nextSevere)
+                it.copy(
+                    display = it.display.copy(
+                        speedingCautionOffsetMph = nextCaution,
+                        speedingAlertOffsetMph = nextSevere,
+                    ),
+                )
+            }
+        }
 
         ObsidianToggleRow("Show Concentric Range Rings", "0.5 / 1.0 / 2.0 mi GPU radar rings", d.showRangeRings, Obsidian.Cyan) { on ->
             controller.updateSettings { it.copy(display = it.display.copy(showRangeRings = on)) }

@@ -25,6 +25,43 @@ enum class BackButtonAction {
 }
 
 @Serializable
+enum class SpeedLimitPosition {
+    ABOVE,
+    BELOW,
+}
+
+enum class SpeedingTier {
+    NONE,
+    CAUTION_YELLOW,
+    SEVERE_RED,
+}
+
+object SpeedingEvaluator {
+    /**
+     * Classifies speeding severity against the posted speed limit using two configurable
+     * over-limit thresholds (in active display units: MPH or KM/H).
+     * Severe (red) always takes precedence when both thresholds are crossed or equal.
+     */
+    fun evaluate(
+        currentSpeed: Int,
+        speedLimit: Int?,
+        cautionOffset: Int,
+        severeOffset: Int,
+    ): SpeedingTier {
+        if (speedLimit == null || speedLimit <= 0) return SpeedingTier.NONE
+        val over = currentSpeed - speedLimit
+        if (over <= 0) return SpeedingTier.NONE
+        val safeSevere = severeOffset.coerceAtLeast(1)
+        val safeCaution = cautionOffset.coerceAtLeast(1)
+        return when {
+            over >= safeSevere -> SpeedingTier.SEVERE_RED
+            over >= safeCaution -> SpeedingTier.CAUTION_YELLOW
+            else -> SpeedingTier.NONE
+        }
+    }
+}
+
+@Serializable
 enum class DetectorDriverMode {
     UNIDEN_BLE,
     VALENTINE_V1G2_BLE,
@@ -73,7 +110,9 @@ data class MapDisplaySettings(
     val rangeRingMiles: List<Double> = listOf(0.5, 1.0, 2.0),
     val mapTiltDeg: Float = 60f,
     val zoomBias: Float = 0f,
-    val speedingAlertOffsetMph: Int = 10,
+    val speedingCautionOffsetMph: Int = 5, // Pulsing yellow border threshold over PSL
+    val speedingAlertOffsetMph: Int = 10,  // Pulsing red border threshold over PSL
+    val speedLimitPosition: SpeedLimitPosition = SpeedLimitPosition.BELOW,
     val showRiskScoreGauge: Boolean = true,
     val showStreetName: Boolean = true,
     val topLeftOverlayClearanceDp: Int = 52, // Clears StingerLauncher 800x480 clock pill
