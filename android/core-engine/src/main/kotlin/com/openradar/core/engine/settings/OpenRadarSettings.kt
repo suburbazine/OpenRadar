@@ -275,7 +275,7 @@ data class RallyCopilotSettings(
     val callStopSigns: Boolean = true,
     val callYieldAndSignals: Boolean = true,
     val callIntersections: Boolean = true,
-    val lookaheadSeconds: Float = 7.5f, // Scales callout lead distance with vehicle speed
+    val lookaheadSeconds: Float = 4.5f, // Scales callout lead distance with vehicle speed (severity-capped)
     val maxCalloutGrade: Int = 5, // 1=only sharpest, 6=all gentle sweeps
     val targetLateralG: Float = 0.40f, // Used for corner advisory speed calculation
 )

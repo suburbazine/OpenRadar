@@ -1534,7 +1534,12 @@ class RadarEngineController(private val appContext: Context) {
         }
 
         val activeRouteAhead = _navigationState.value.takeIf { it.isActive }?.route?.geometry?.let { geom ->
-            RallyPacenoteEngine.trimPolylineFromDriver(pos, geom, cfg.alerts.policeRangeMiles * MILE_TO_METERS + 500.0)
+            RallyPacenoteEngine.trimPolylineFromDriver(
+                driverPos = pos,
+                pts = geom,
+                maxMeters = cfg.alerts.policeRangeMiles * MILE_TO_METERS + 500.0,
+                driverBearingDeg = bearingDeg,
+            )
         }
         val forwardPath = when {
             !activeRouteAhead.isNullOrEmpty() && activeRouteAhead.size >= 2 -> activeRouteAhead
@@ -1757,7 +1762,10 @@ class RadarEngineController(private val appContext: Context) {
                         if (tick % 3 == 0 && settings.value.rally.enabled && rallyFetchJob?.isActive != true) {
                             rallyFetchJob = launch(Dispatchers.IO) {
                                 liveRallyCorridor = rallyCorridorProvider.fetchCorridor(pose.position)
-                                evaluateNavigationAndRally(pose, force = true)
+                                val latestPose = _engineState.value.pose
+                                if (latestPose != null && latestPose.position.isValid()) {
+                                    evaluateNavigationAndRally(latestPose, force = true)
+                                }
                             }
                         }
 
@@ -1772,10 +1780,11 @@ class RadarEngineController(private val appContext: Context) {
 
     private fun evaluateNavigationAndRally(pose: KinematicPose, force: Boolean) {
         val nowMs = System.currentTimeMillis()
-        if (!force && (nowMs - lastNavRallyEvalMs) < 450L) return
+        val cfg = settings.value
+        val minIntervalMs = if (cfg.rally.enabled) 250L else 450L
+        if (!force && (nowMs - lastNavRallyEvalMs) < minIntervalMs) return
         lastNavRallyEvalMs = nowMs
 
-        val cfg = settings.value
         val metric = cfg.display.unitSystem == UnitSystem.METRIC
 
         // 1. Active Turn-by-Turn Navigation evaluation + CarPlay HUD Bridge update

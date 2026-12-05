@@ -2234,12 +2234,13 @@ private fun NavigationAndRallyPane(
             accent = Obsidian.Amber,
         ) { on -> controller.updateSettings { it.copy(rally = it.rally.copy(callIntersections = on)) } }
 
+        val clampedLookahead = rally.lookaheadSeconds.coerceIn(2.5f, 7.0f)
         ObsidianSliderRow(
             title = "Speed-Adaptive Lead Time",
-            subtitle = "How many seconds ahead the co-driver calls upcoming corners & signs",
-            valueLabel = String.format(Locale.US, "%.1f s", rally.lookaheadSeconds),
-            value = rally.lookaheadSeconds,
-            range = 4f..12f,
+            subtitle = "How many seconds ahead the co-driver calls upcoming corners & signs (tighter for gentle bends)",
+            valueLabel = String.format(Locale.US, "%.1f s", clampedLookahead),
+            value = clampedLookahead,
+            range = 2.5f..7.0f,
             accent = Obsidian.Amber,
         ) { v -> controller.updateSettings { it.copy(rally = it.rally.copy(lookaheadSeconds = v)) } }
 

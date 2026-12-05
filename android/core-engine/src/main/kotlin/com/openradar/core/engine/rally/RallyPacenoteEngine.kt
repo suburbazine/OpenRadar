@@ -1,10 +1,11 @@
 package com.openradar.core.engine.rally
 
 import com.openradar.core.engine.model.GeoPoint
+import com.openradar.core.engine.model.MILE_TO_METERS
 import com.openradar.core.engine.model.MPS_TO_MPH
-import com.openradar.core.engine.navigation.NavigationGuidanceEngine
 import com.openradar.core.engine.settings.RallyCopilotSettings
 import kotlinx.serialization.Serializable
+import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -147,6 +148,7 @@ class RallyPacenoteEngine {
     private var lastVoiceAtMs: Long = 0L
     private var previousVoiceAtMs: Long = 0L
 
+    @Synchronized
     fun reset() {
         recentAnnouncements.clear()
         lastVoiceAtMs = 0L
@@ -154,6 +156,7 @@ class RallyPacenoteEngine {
     }
 
     /** Reverts announcement tracking if TTS was temporarily unavailable or suppressed by a critical radar alert. */
+    @Synchronized
     fun revertAnnouncement(callout: RallyVoiceCallout) {
         if (callout.key.endsWith(":close")) {
             val baseId = callout.key.removeSuffix(":close")
@@ -169,6 +172,7 @@ class RallyPacenoteEngine {
         val voiceCallout: RallyVoiceCallout? = null,
     )
 
+    @Synchronized
     fun evaluate(
         driverPos: GeoPoint,
         driverBearingDeg: Double,
@@ -187,11 +191,17 @@ class RallyPacenoteEngine {
 
         // 1. Acquire forward path (route polyline takes priority when navigating; otherwise trace OSM road ahead)
         val traced: TracedForwardRoad = if (!routeAheadPoints.isNullOrEmpty() && routeAheadPoints.size >= 3) {
+            val trimmedRoute = trimPolylineFromDriver(
+                driverPos = driverPos,
+                pts = routeAheadPoints,
+                maxMeters = MAX_LOOKAHEAD_METERS,
+                driverBearingDeg = driverBearingDeg,
+            )
             TracedForwardRoad(
-                points = trimPolylineFromDriver(driverPos, routeAheadPoints, MAX_LOOKAHEAD_METERS),
+                points = trimmedRoute,
                 roadName = null,
                 geometricIntersections = detectIntersectionsAlongPath(
-                    trimPolylineFromDriver(driverPos, routeAheadPoints, MAX_LOOKAHEAD_METERS),
+                    trimmedRoute,
                     corridorSegments,
                     driverPos,
                 ),
@@ -228,7 +238,7 @@ class RallyPacenoteEngine {
 
         // 4. Merge, sort by distance ahead, and deduplicate overlapping signs
         val combined = (curves + signCallouts)
-            .filter { it.distanceMeters in 15.0..MAX_LOOKAHEAD_METERS }
+            .filter { it.distanceMeters in 10.0..MAX_LOOKAHEAD_METERS }
             .sortedBy { it.distanceMeters }
 
         val peakImmediateRate = combined.firstOrNull { it.category == RallyCalloutCategory.CURVE && it.distanceMeters <= 120.0 }
@@ -265,7 +275,7 @@ class RallyPacenoteEngine {
         nowMs: Long,
     ): RallyVoiceCallout? {
         val primary = callouts.firstOrNull() ?: return null
-        val leadDistMeters = (speedMps * settings.lookaheadSeconds.coerceIn(3f, 10f)).coerceIn(85.0, 300.0)
+        val leadDistMeters = computeVoiceLeadDistanceMeters(primary, speedMps, settings.lookaheadSeconds)
         if (primary.distanceMeters > leadDistMeters) return null
 
         val existing = findMatchingAnnouncement(primary, nowMs)
@@ -275,7 +285,7 @@ class RallyPacenoteEngine {
             val isCriticalAhead = primary.signKind == RallySignKind.STOP_SIGN ||
                 (primary.category == RallyCalloutCategory.CURVE && primary.grade <= 2)
             if (isCriticalAhead &&
-                primary.distanceMeters <= 75.0 &&
+                primary.distanceMeters <= 55.0 &&
                 (nowMs - existing.announcedAtMs) > 3_500L &&
                 !existing.closeReminded
             ) {
@@ -306,11 +316,15 @@ class RallyPacenoteEngine {
             announcedAtMs = nowMs,
         )
 
-        // Chain at most ONE immediately following curve into the same phrase if it is very close (<= 75 m gap)
+        // Chain at most ONE immediately following curve into the same phrase when the straight
+        // gap after exiting `primary` is short (<= 55 m / ~180 ft)
+        val primaryEndDist = primary.distanceMeters + primary.curveLengthMeters
         val chained = callouts.getOrNull(1)?.takeIf { next ->
+            val straightGap = next.distanceMeters - primaryEndDist
             next.category == RallyCalloutCategory.CURVE &&
                 findMatchingAnnouncement(next, nowMs) == null &&
-                (next.distanceMeters - primary.distanceMeters) in 15.0..75.0
+                (next.distanceMeters - primary.distanceMeters) >= 15.0 &&
+                straightGap <= 55.0
         }
         val chainedId = chained?.let { next ->
             val cid = buildAnnouncementId(next, nowMs + 1L)
@@ -327,7 +341,7 @@ class RallyPacenoteEngine {
 
         previousVoiceAtMs = lastVoiceAtMs
         lastVoiceAtMs = nowMs
-        val spoken = formatRallySpeech(primary, chained, settings, unitMetric)
+        val spoken = formatRallySpeech(primary, chained, speedMps, settings, unitMetric)
         val urgent = primary.severityRank >= 5
         return RallyVoiceCallout(key = primaryId, spokenText = spoken, urgent = urgent, chainedKey = chainedId)
     }
@@ -355,10 +369,14 @@ class RallyPacenoteEngine {
     private fun formatRallySpeech(
         primary: RallyCallout,
         chained: RallyCallout?,
+        speedMps: Double,
         settings: RallyCopilotSettings,
         unitMetric: Boolean,
     ): String {
-        val distText = NavigationGuidanceEngine.formatSpokenDistance(primary.distanceMeters, unitMetric)
+        // Compensate lightly for TTS synth + phrase-lead latency (~0.35 s, capped at 10 m)
+        // so the spoken distance matches where the car actually is when the words are heard.
+        val spokenMeters = (primary.distanceMeters - min(10.0, speedMps.coerceAtLeast(0.0) * 0.35)).coerceAtLeast(0.0)
+        val distText = formatRallySpokenDistance(spokenMeters, unitMetric)
         val sb = StringBuilder()
 
         if (primary.category == RallyCalloutCategory.SIGN_OR_JUNCTION) {
@@ -389,15 +407,110 @@ class RallyPacenoteEngine {
 
     companion object {
         private const val MAX_LOOKAHEAD_METERS = 1_100.0
-        private const val RESAMPLE_STEP_METERS = 12.0
-        private const val DEDUP_SPATIAL_RADIUS_METERS = 75.0
+        private const val RESAMPLE_STEP_METERS = 8.0
+        private const val DEDUP_SPATIAL_RADIUS_METERS = 40.0
         private const val MIN_CALLOUT_GAP_MS = 3_200L
+
+        data class SegmentProjection(
+            val point: GeoPoint,
+            val crossTrackMeters: Double,
+            val t: Double,
+            val alongSegMeters: Double,
+            val segLenMeters: Double,
+        )
 
         data class TracedForwardRoad(
             val points: List<GeoPoint>,
             val roadName: String?,
             val geometricIntersections: List<RallyRoadSign>,
         )
+
+        /**
+         * Severity-aware voice callout lead distance so sharp hazards are announced earlier
+         * while gentle bends are never called 700–1,000 ft prematurely.
+         */
+        fun computeVoiceLeadDistanceMeters(
+            callout: RallyCallout,
+            speedMps: Double,
+            lookaheadSeconds: Float,
+        ): Double {
+            val effectiveLookahead = lookaheadSeconds.coerceIn(2.5f, 7.0f).toDouble()
+            val v = speedMps.coerceAtLeast(0.0)
+            val isCritical = callout.severityRank >= 5 ||
+                (callout.category == RallyCalloutCategory.CURVE && callout.grade <= 2)
+            val isModerate = (callout.category == RallyCalloutCategory.CURVE && callout.grade in 3..4) ||
+                callout.signKind == RallySignKind.YIELD_SIGN ||
+                callout.signKind == RallySignKind.ROUNDABOUT ||
+                callout.signKind == RallySignKind.T_JUNCTION
+            return when {
+                isCritical -> (v * effectiveLookahead).coerceIn(55.0, 175.0)
+                isModerate -> (v * effectiveLookahead * 0.80).coerceIn(45.0, 140.0)
+                else -> (v * effectiveLookahead * 0.65).coerceIn(38.0, 110.0)
+            }
+        }
+
+        /**
+         * High-precision spoken distance formatter for Rally Co-Pilot.
+         * Avoids coarse 100 ft floor clamping on close calls and avoids the broad
+         * "a quarter mile" bucket (0.20–0.40 mi) that can be off by hundreds of feet.
+         */
+        fun formatRallySpokenDistance(meters: Double, metric: Boolean): String {
+            val m = meters.coerceAtLeast(0.0)
+            return if (metric) {
+                when {
+                    m < 12.0 -> "now"
+                    m < 95.0 -> "${max(10, (m / 10.0).roundToInt() * 10)} meters"
+                    m <= 950.0 -> "${((m / 25.0).roundToInt() * 25)} meters"
+                    m <= 1_050.0 -> "1 kilometer"
+                    else -> String.format(Locale.US, "%.1f kilometers", m / 1_000.0)
+                }
+            } else {
+                val feet = m * 3.28084
+                val miles = m / MILE_TO_METERS
+                when {
+                    feet < 38.0 -> "now"
+                    feet <= 262.0 -> "${max(50, (feet / 25.0).roundToInt() * 25)} feet"
+                    feet <= 1_025.0 -> "${((feet / 50.0).roundToInt() * 50)} feet"
+                    miles in 0.235..0.265 -> "a quarter mile"
+                    miles in 0.475..0.525 -> "half a mile"
+                    miles in 0.95..1.05 -> "one mile"
+                    else -> String.format(Locale.US, "%.1f miles", miles)
+                }
+            }
+        }
+
+        /**
+         * Projects [pos] perpendicularly onto segment [a] -> [b] in local flat-earth meters.
+         */
+        fun projectOntoSegment(pos: GeoPoint, a: GeoPoint, b: GeoPoint): SegmentProjection {
+            val cosLat = cos(pos.lat * PI / 180.0).coerceAtLeast(0.1)
+            val mLat = 111_320.0
+            val mLon = 111_320.0 * cosLat
+            val abx = (b.lon - a.lon) * mLon
+            val aby = (b.lat - a.lat) * mLat
+            val apx = (pos.lon - a.lon) * mLon
+            val apy = (pos.lat - a.lat) * mLat
+            val abLenSq = abx * abx + aby * aby
+            if (abLenSq < 1e-4) {
+                val cross = sqrt(apx * apx + apy * apy)
+                return SegmentProjection(a, cross, 0.0, 0.0, 0.0)
+            }
+            val t = ((apx * abx + apy * aby) / abLenSq).coerceIn(0.0, 1.0)
+            val projPt = GeoPoint(
+                lat = a.lat + (b.lat - a.lat) * t,
+                lon = a.lon + (b.lon - a.lon) * t,
+            )
+            val dx = apx - abx * t
+            val dy = apy - aby * t
+            val segLen = sqrt(abLenSq)
+            return SegmentProjection(
+                point = projPt,
+                crossTrackMeters = sqrt(dx * dx + dy * dy),
+                t = t,
+                alongSegMeters = t * segLen,
+                segLenMeters = segLen,
+            )
+        }
 
         /**
          * Uniformly resamples a polyline every [stepMeters] so Menger curvature is invariant
@@ -475,22 +588,31 @@ class RallyPacenoteEngine {
             if (pts.size < 5) return emptyList()
 
             val n = pts.size
+            val cumDist = DoubleArray(n)
+            for (k in 1 until n) {
+                cumDist[k] = cumDist[k - 1] + pts[k - 1].distanceMetersTo(pts[k])
+            }
+
             val rawKappa = DoubleArray(n)
-            // Use 2-step stencil (24 m chord) to suppress tiny GPS/OSM micro-jitter
+            // 1-step boundary curvature preserves very close turn-ins (10-24 m ahead)
+            rawKappa[1] = signedCurvatureRadPerMeter(pts[0], pts[1], pts[2])
+            // 2-step stencil (16 m half-chord) suppresses tiny OSM node micro-jitter
             for (i in 2 until n - 2) {
                 rawKappa[i] = signedCurvatureRadPerMeter(pts[i - 2], pts[i], pts[i + 2])
             }
-            // 3-point moving average smoothing
+            rawKappa[n - 2] = signedCurvatureRadPerMeter(pts[n - 3], pts[n - 2], pts[n - 1])
+
+            // Zero-phase [0.25, 0.5, 0.25] smoothing
             val kappa = DoubleArray(n)
-            for (i in 2 until n - 2) {
+            for (i in 1 until n - 1) {
                 kappa[i] = (rawKappa[i - 1] + 2.0 * rawKappa[i] + rawKappa[i + 1]) / 4.0
             }
 
-            // Threshold curvature corresponding to Grade 6 (~460 m radius => |k| >= 0.00215)
+            // Threshold curvature corresponding to Grade 6 (~460 m radius => |k| >= 0.00217)
             val entryThresh = 1.0 / 460.0
             val out = mutableListOf<RallyCallout>()
-            var i = 2
-            while (i < n - 2) {
+            var i = 1
+            while (i < n - 1) {
                 val k = kappa[i]
                 if (abs(k) < entryThresh) {
                     i++
@@ -499,22 +621,26 @@ class RallyPacenoteEngine {
                 val dirSign = sign(k)
                 val startIdx = i
                 var endIdx = i
-                while (endIdx + 1 < n - 2 && sign(kappa[endIdx + 1]) == dirSign && abs(kappa[endIdx + 1]) >= entryThresh * 0.65) {
+                while (endIdx + 1 < n - 1 && sign(kappa[endIdx + 1]) == dirSign && abs(kappa[endIdx + 1]) >= entryThresh * 0.65) {
                     endIdx++
                 }
 
-                val curveLen = (endIdx - startIdx + 1) * RESAMPLE_STEP_METERS
                 var peakAbsK = 0.0
+                var peakIdx = startIdx
                 var firstHalfPeak = 0.0
                 var secondHalfPeak = 0.0
                 var totalSweepRad = 0.0
                 val midIdx = (startIdx + endIdx) / 2
                 for (j in startIdx..endIdx) {
                     val ak = abs(kappa[j])
-                    if (ak > peakAbsK) peakAbsK = ak
+                    if (ak > peakAbsK) {
+                        peakAbsK = ak
+                        peakIdx = j
+                    }
                     if (j <= midIdx && ak > firstHalfPeak) firstHalfPeak = ak
                     if (j >= midIdx && ak > secondHalfPeak) secondHalfPeak = ak
-                    totalSweepRad += ak * RESAMPLE_STEP_METERS
+                    val ds = (cumDist[(j + 1).coerceAtMost(n - 1)] - cumDist[(j - 1).coerceAtLeast(0)]) * 0.5
+                    totalSweepRad += ak * ds
                 }
 
                 val sweepDeg = totalSweepRad * (180.0 / PI)
@@ -522,6 +648,47 @@ class RallyPacenoteEngine {
                     val minRadiusM = (1.0 / peakAbsK).coerceIn(8.0, 900.0)
                     val grade = classifyWrcGrade(minRadiusM, sweepDeg)
                     if (grade <= settings.maxCalloutGrade.coerceIn(1, 6)) {
+                        // A symmetric stencil + [0.25, 0.5, 0.25] filter crosses ~45-50% of local
+                        // curve curvature right at the true geometric turn-in / turn-exit point.
+                        val entryRefPeak = max(firstHalfPeak, peakAbsK * 0.45)
+                        val turnInThresh = max(entryThresh, min(entryRefPeak, peakAbsK) * 0.45)
+                        var entryIdx = peakIdx
+                        for (j in startIdx..peakIdx) {
+                            if (abs(kappa[j]) >= turnInThresh) {
+                                entryIdx = j
+                                break
+                            }
+                        }
+
+                        val (distAhead, entryPos) = if (entryIdx > 0 && abs(kappa[entryIdx - 1]) < turnInThresh) {
+                            val kPrev = abs(kappa[entryIdx - 1])
+                            val kCurr = abs(kappa[entryIdx])
+                            val frac = if (kCurr > kPrev + 1e-6) {
+                                ((turnInThresh - kPrev) / (kCurr - kPrev)).coerceIn(0.0, 1.0)
+                            } else 1.0
+                            val d = cumDist[entryIdx - 1] + (cumDist[entryIdx] - cumDist[entryIdx - 1]) * frac
+                            val aPt = pts[entryIdx - 1]
+                            val bPt = pts[entryIdx]
+                            val p = GeoPoint(
+                                lat = aPt.lat + (bPt.lat - aPt.lat) * frac,
+                                lon = aPt.lon + (bPt.lon - aPt.lon) * frac,
+                            )
+                            d to p
+                        } else {
+                            cumDist[entryIdx] to pts[entryIdx]
+                        }
+
+                        val exitRefPeak = max(secondHalfPeak, peakAbsK * 0.45)
+                        val turnExitThresh = max(entryThresh, min(exitRefPeak, peakAbsK) * 0.45)
+                        var exitIdx = peakIdx
+                        for (j in endIdx downTo peakIdx) {
+                            if (abs(kappa[j]) >= turnExitThresh) {
+                                exitIdx = j
+                                break
+                            }
+                        }
+                        val curveLen = (cumDist[exitIdx] - distAhead).coerceAtLeast(RESAMPLE_STEP_METERS)
+
                         val direction = if (dirSign < 0.0) RallyTurnDirection.LEFT else RallyTurnDirection.RIGHT
                         val modifier = when {
                             firstHalfPeak > 1e-4 && secondHalfPeak > firstHalfPeak * 1.38 && curveLen >= 36.0 ->
@@ -532,9 +699,8 @@ class RallyPacenoteEngine {
                             else -> RallyCurveModifier.NONE
                         }
 
-                        val distAhead = startIdx * RESAMPLE_STEP_METERS
-                        val approachFrom = pts[(startIdx - 1).coerceAtLeast(0)]
-                        val approachTo = pts[(startIdx + 1).coerceAtMost(n - 1)]
+                        val approachFrom = pts[(entryIdx - 2).coerceAtLeast(0)]
+                        val approachTo = if (entryIdx > 0) pts[entryIdx] else pts[1]
                         val entryBearing = approachFrom.bearingDegreesTo(approachTo)
                         val turnRateDegPerSec = (speedMps / minRadiusM) * (180.0 / PI)
                         val latAccel = settings.targetLateralG.coerceIn(0.25f, 0.65f) * 9.81
@@ -559,9 +725,9 @@ class RallyPacenoteEngine {
                         }
 
                         out += RallyCallout(
-                            id = "curve_${startIdx}_$badge",
+                            id = "curve_${entryIdx}_$badge",
                             category = RallyCalloutCategory.CURVE,
-                            position = pts[startIdx],
+                            position = entryPos,
                             distanceMeters = distAhead,
                             badgeCode = badge,
                             title = baseTitle + modSuffix,
@@ -649,71 +815,94 @@ class RallyPacenoteEngine {
         ): TracedForwardRoad {
             if (segments.isEmpty()) return TracedForwardRoad(emptyList(), null, emptyList())
 
-            // Find best initial segment + vertex aligned with driver heading
+            // Project driver perpendicularly onto every road edge (handles arbitrarily long OSM edges)
             var bestSeg: RallyRoadSegment? = null
-            var bestIdx = 0
+            var bestEdgeIdx = 0
             var bestForward = true
+            var bestProj: SegmentProjection? = null
+            var bestEdgeHeading = driverBearingDeg
             var bestScore = Double.MAX_VALUE
 
             for (seg in segments) {
                 val pts = seg.points
                 if (pts.size < 2) continue
                 for (i in 0 until pts.size - 1) {
-                    val mid = GeoPoint((pts[i].lat + pts[i + 1].lat) / 2.0, (pts[i].lon + pts[i + 1].lon) / 2.0)
-                    val dist = driverPos.distanceMetersTo(mid)
-                    if (dist > 60.0) continue
+                    val proj = projectOntoSegment(driverPos, pts[i], pts[i + 1])
+                    if (proj.crossTrackMeters > 45.0 || proj.segLenMeters < 0.5) continue
                     val fwdBearing = pts[i].bearingDegreesTo(pts[i + 1])
                     val revBearing = (fwdBearing + 180.0) % 360.0
                     val fwdDiff = angleDiffDeg(driverBearingDeg, fwdBearing)
                     val revDiff = angleDiffDeg(driverBearingDeg, revBearing)
                     val (useFwd, diff) = if (fwdDiff <= revDiff) true to fwdDiff else false to revDiff
                     if (diff > 65.0) continue
-                    val score = dist + diff * 0.55
+                    // Slight preference for interior edge over already-passed endpoint at shared vertices
+                    val endPenalty = if ((useFwd && proj.t >= 0.999) || (!useFwd && proj.t <= 0.001)) 0.5 else 0.0
+                    val score = proj.crossTrackMeters + diff * 0.55 + endPenalty
                     if (score < bestScore) {
                         bestScore = score
                         bestSeg = seg
-                        bestIdx = if (useFwd) i else i + 1
+                        bestEdgeIdx = i
                         bestForward = useFwd
+                        bestProj = proj
+                        bestEdgeHeading = if (useFwd) fwdBearing else revBearing
                     }
                 }
             }
 
             val startSeg = bestSeg ?: return TracedForwardRoad(emptyList(), null, emptyList())
+            val startProj = bestProj ?: return TracedForwardRoad(emptyList(), null, emptyList())
             val outPts = ArrayList<GeoPoint>()
             val visitedSegs = HashSet<Long>()
-            outPts.add(driverPos)
+            // Anchor on the projected road centerline to eliminate artificial GPS lateral kinks
+            outPts.add(startProj.point)
 
             var curSeg = startSeg
-            var curIdx = bestIdx
+            var curNextIdx = if (bestForward) bestEdgeIdx + 1 else bestEdgeIdx
             var curFwd = bestForward
+            var tailHeading = bestEdgeHeading
             var totalDist = 0.0
             val activeRoadName = startSeg.name ?: startSeg.ref
+
+            fun appendForwardPoint(pt: GeoPoint): Boolean {
+                val prev = outPts.last()
+                val d = prev.distanceMetersTo(pt)
+                if (d < 0.5) return false
+                if (totalDist + d >= maxDistMeters) {
+                    val remain = (maxDistMeters - totalDist).coerceAtLeast(0.0)
+                    val frac = (remain / d).coerceIn(0.0, 1.0)
+                    val cutoff = GeoPoint(
+                        lat = prev.lat + (pt.lat - prev.lat) * frac,
+                        lon = prev.lon + (pt.lon - prev.lon) * frac,
+                    )
+                    if (prev.distanceMetersTo(cutoff) >= 0.5) {
+                        tailHeading = prev.bearingDegreesTo(cutoff)
+                        outPts.add(cutoff)
+                    }
+                    totalDist = maxDistMeters
+                    return true
+                }
+                tailHeading = prev.bearingDegreesTo(pt)
+                outPts.add(pt)
+                totalDist += d
+                return false
+            }
 
             var hops = 0
             while (totalDist < maxDistMeters && hops < 24) {
                 visitedSegs.add(curSeg.id)
                 val pts = curSeg.points
                 if (curFwd) {
-                    for (j in (curIdx + 1) until pts.size) {
-                        val prev = outPts.last()
-                        val d = prev.distanceMetersTo(pts[j])
-                        outPts.add(pts[j])
-                        totalDist += d
-                        if (totalDist >= maxDistMeters) break
+                    for (j in curNextIdx until pts.size) {
+                        if (appendForwardPoint(pts[j])) break
                     }
                 } else {
-                    for (j in (curIdx - 1) downTo 0) {
-                        val prev = outPts.last()
-                        val d = prev.distanceMetersTo(pts[j])
-                        outPts.add(pts[j])
-                        totalDist += d
-                        if (totalDist >= maxDistMeters) break
+                    for (j in curNextIdx downTo 0) {
+                        if (appendForwardPoint(pts[j])) break
                     }
                 }
-                if (totalDist >= maxDistMeters || outPts.size < 2) break
+                if (totalDist >= maxDistMeters) break
 
                 val tail = outPts.last()
-                val tailHeading = outPts[outPts.size - 2].bearingDegreesTo(tail)
                 // Find best continuing segment connected near tail
                 var nextChoice: Triple<RallyRoadSegment, Int, Boolean>? = null
                 var nextBestScore = Double.MAX_VALUE
@@ -728,8 +917,18 @@ class RallyPacenoteEngine {
                         endDist <= 22.0 -> Triple(false, cPts.lastIndex, endDist)
                         else -> continue
                     }
-                    val nextPt = if (useFwd) cPts[1] else cPts[cPts.lastIndex - 1]
-                    val nextHeading = cPts[idx].bearingDegreesTo(nextPt)
+                    val anchor = cPts[idx]
+                    // Compute heading across at least 4 m so tiny OSM connector nodes don't skew angle
+                    val lookPt = if (useFwd) {
+                        var k = 1
+                        while (k < cPts.lastIndex && anchor.distanceMetersTo(cPts[k]) < 4.0) k++
+                        cPts[k]
+                    } else {
+                        var k = cPts.lastIndex - 1
+                        while (k > 0 && anchor.distanceMetersTo(cPts[k]) < 4.0) k--
+                        cPts[k]
+                    }
+                    val nextHeading = anchor.bearingDegreesTo(lookPt)
                     val hdgDiff = angleDiffDeg(tailHeading, nextHeading)
                     if (hdgDiff > 65.0) continue
                     val sameNameBonus = if (!activeRoadName.isNullOrBlank() && (cand.name == activeRoadName || cand.ref == activeRoadName)) -25.0 else 0.0
@@ -741,9 +940,13 @@ class RallyPacenoteEngine {
                 }
 
                 if (nextChoice == null) break
-                curSeg = nextChoice.first
-                curIdx = nextChoice.second
-                curFwd = nextChoice.third
+                val (nextSeg, connIdx, nextFwd) = nextChoice
+                if (tail.distanceMetersTo(nextSeg.points[connIdx]) > 1.5) {
+                    if (appendForwardPoint(nextSeg.points[connIdx])) break
+                }
+                curSeg = nextSeg
+                curFwd = nextFwd
+                curNextIdx = if (nextFwd) 1 else nextSeg.points.lastIndex - 1
                 hops++
             }
 
@@ -799,7 +1002,10 @@ class RallyPacenoteEngine {
             settings: RallyCopilotSettings,
         ): List<RallyCallout> {
             if (path.size < 2 || corridorSigns.isEmpty()) return emptyList()
-            val resampled = resamplePolyline(path, 15.0)
+            val cumDist = DoubleArray(path.size)
+            for (i in 1 until path.size) {
+                cumDist[i] = cumDist[i - 1] + path[i - 1].distanceMetersTo(path[i])
+            }
             val matched = mutableListOf<RallyCallout>()
 
             for (sign in corridorSigns) {
@@ -814,14 +1020,14 @@ class RallyPacenoteEngine {
 
                 var bestDistToPath = Double.MAX_VALUE
                 var bestAlong = 0.0
-                for (idx in resampled.indices) {
-                    val d = resampled[idx].distanceMetersTo(sign.position)
-                    if (d < bestDistToPath) {
-                        bestDistToPath = d
-                        bestAlong = idx * 15.0
+                for (i in 0 until path.size - 1) {
+                    val proj = projectOntoSegment(sign.position, path[i], path[i + 1])
+                    if (proj.crossTrackMeters < bestDistToPath) {
+                        bestDistToPath = proj.crossTrackMeters
+                        bestAlong = cumDist[i] + proj.alongSegMeters
                     }
                 }
-                if (bestDistToPath > 28.0 || bestAlong < 18.0) continue
+                if (bestDistToPath > 25.0 || bestAlong < 10.0) continue
 
                 // Deduplicate same sign kind within 45 m along path
                 if (matched.any { it.signKind == sign.kind && abs(it.distanceMeters - bestAlong) < 45.0 }) {
@@ -860,23 +1066,50 @@ class RallyPacenoteEngine {
             driverPos: GeoPoint,
             pts: List<GeoPoint>,
             maxMeters: Double,
+            driverBearingDeg: Double = Double.NaN,
         ): List<GeoPoint> {
             if (pts.size < 2) return pts
-            var bestIdx = 0
-            var bestD = Double.MAX_VALUE
-            for (i in pts.indices) {
-                val d = driverPos.distanceMetersTo(pts[i])
-                if (d < bestD) {
-                    bestD = d
-                    bestIdx = i
+            var bestEdge = 0
+            var bestProj = projectOntoSegment(driverPos, pts[0], pts[1])
+            var bestScore = Double.MAX_VALUE
+
+            for (i in 0 until pts.size - 1) {
+                val proj = projectOntoSegment(driverPos, pts[i], pts[i + 1])
+                val hdgPenalty = if (!driverBearingDeg.isNaN() && proj.segLenMeters >= 1.0) {
+                    val segBearing = pts[i].bearingDegreesTo(pts[i + 1])
+                    angleDiffDeg(driverBearingDeg, segBearing) * 0.45
+                } else 0.0
+                val endPenalty = if (proj.t >= 0.999 && i < pts.size - 2) 0.5 else 0.0
+                val score = proj.crossTrackMeters + hdgPenalty + endPenalty
+                if (score < bestScore) {
+                    bestScore = score
+                    bestEdge = i
+                    bestProj = proj
                 }
             }
+
             val out = ArrayList<GeoPoint>()
-            out.add(driverPos)
+            out.add(bestProj.point)
             var acc = 0.0
-            for (i in (bestIdx + 1) until pts.size) {
-                acc += out.last().distanceMetersTo(pts[i])
-                out.add(pts[i])
+            for (i in (bestEdge + 1) until pts.size) {
+                val prev = out.last()
+                val next = pts[i]
+                val d = prev.distanceMetersTo(next)
+                if (d < 0.5 && i < pts.lastIndex) continue
+                if (acc + d >= maxMeters && d > 0.5) {
+                    val remain = (maxMeters - acc).coerceAtLeast(0.0)
+                    val frac = (remain / d).coerceIn(0.0, 1.0)
+                    val cutoff = GeoPoint(
+                        lat = prev.lat + (next.lat - prev.lat) * frac,
+                        lon = prev.lon + (next.lon - prev.lon) * frac,
+                    )
+                    if (prev.distanceMetersTo(cutoff) >= 0.5) {
+                        out.add(cutoff)
+                    }
+                    break
+                }
+                out.add(next)
+                acc += d
                 if (acc >= maxMeters) break
             }
             return out

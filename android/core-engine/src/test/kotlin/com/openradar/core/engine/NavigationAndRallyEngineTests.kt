@@ -295,4 +295,222 @@ class NavigationAndRallyEngineTests {
         val geoHot = HudGeoJsonBuilder.buildRallyCalloutsGeoJson(listOf(curve), currentSpeedMph = 60.0)
         assertTrue(geoHot.contains("\"icon\":\"rally_arrow_L_85_CRITICAL\""))
     }
+
+    @Test
+    fun rallyPacenoteEngine_longOsmEdgeAccurateTurnInDistancesAndNoFarEarlyCalls() {
+        val origin = GeoPoint(39.4614, -82.5356)
+        // Single 400 m straight OSM edge (far > old 60 m midpoint cutoff) into a 90 deg Left curve (R = 50 m)
+        val turnIn = origin.offsetBy(400.0, 0.0)
+        val pts = ArrayList<GeoPoint>()
+        pts.add(origin)
+        pts.add(turnIn)
+        var cur = turnIn
+        var hdg = 0.0
+        // 10 steps of ~7.85 m, turning -9 deg/step => 90 deg left arc with R = 50 m
+        for (k in 1..10) {
+            hdg = (hdg - 9.0 + 360.0) % 360.0
+            cur = cur.offsetBy(7.85, hdg)
+            pts.add(cur)
+        }
+        // Exit straight 200 m west
+        pts.add(cur.offsetBy(200.0, hdg))
+        val roadSeg = RallyRoadSegment(id = 101L, name = "Rural SR-56", highway = "secondary", points = pts)
+
+        val engine = RallyPacenoteEngine()
+        val legacySettings = RallyCopilotSettings(
+            enabled = true,
+            voiceCalloutsEnabled = true,
+            speakTurnRateDegPerSec = false,
+            lookaheadSeconds = 7.5f, // Legacy saved value must still respect severity ceiling
+            maxCalloutGrade = 5,
+        )
+
+        // 1. Driver 100 m along the 400 m edge -> true distance to turn-in = 300 m
+        val pos300mOut = origin.offsetBy(100.0, 0.0)
+        val farRes = engine.evaluate(
+            driverPos = pos300mOut,
+            driverBearingDeg = 0.0,
+            speedMps = 31.3, // 70 mph
+            routeAheadPoints = null,
+            corridorSegments = listOf(roadSeg),
+            corridorSigns = emptyList(),
+            settings = legacySettings,
+            unitMetric = false,
+            dataSourceLabel = "Offline",
+            nowMs = 1_000L,
+        )
+        val farCurve = farRes.state.upcomingCallouts.firstOrNull { it.category == RallyCalloutCategory.CURVE }
+        assertNotNull("Must stay locked on 400 m straight OSM edge", farCurve)
+        assertEquals("True turn-in distance at 300 m should not be smeared early", 300.0, farCurve!!.distanceMeters, 12.0)
+        assertNull("Must NOT call corner 300 m (~984 ft) away even at 70 mph", farRes.voiceCallout)
+
+        // 2. Driver 300 m along edge -> true distance to turn-in = 100 m (~328 ft) at 55 mph with default 4.5s lead
+        val defaultSettings = RallyCopilotSettings(
+            enabled = true,
+            voiceCalloutsEnabled = true,
+            speakTurnRateDegPerSec = false,
+            maxCalloutGrade = 5,
+        )
+        val pos100mOut = origin.offsetBy(300.0, 0.0)
+        val callRes = engine.evaluate(
+            driverPos = pos100mOut,
+            driverBearingDeg = 0.0,
+            speedMps = 24.6, // 55 mph
+            routeAheadPoints = null,
+            corridorSegments = listOf(roadSeg),
+            corridorSigns = emptyList(),
+            settings = defaultSettings,
+            unitMetric = false,
+            dataSourceLabel = "Offline",
+            nowMs = 5_000L,
+        )
+        val midCurve = callRes.state.upcomingCallouts.firstOrNull { it.category == RallyCalloutCategory.CURVE }
+        assertNotNull(midCurve)
+        assertEquals(100.0, midCurve!!.distanceMeters, 12.0)
+        assertNotNull("Expected callout inside 55 mph lead window (~111 m)", callRes.voiceCallout)
+        assertTrue(
+            "Expected ~300 feet spoken distance (not quarter mile / 150 ft), got: ${callRes.voiceCallout!!.spokenText}",
+            callRes.voiceCallout!!.spokenText.contains("300 feet") || callRes.voiceCallout!!.spokenText.contains("250 feet"),
+        )
+
+        // 3. Close call at 45 m (~148 ft) on fresh engine -> accurate geometric & spoken distance
+        val closeEngine = RallyPacenoteEngine()
+        val pos45mOut = origin.offsetBy(355.0, 0.0)
+        val closeRes = closeEngine.evaluate(
+            driverPos = pos45mOut,
+            driverBearingDeg = 0.0,
+            speedMps = 11.2, // 25 mph
+            routeAheadPoints = null,
+            corridorSegments = listOf(roadSeg),
+            corridorSigns = emptyList(),
+            settings = defaultSettings,
+            unitMetric = false,
+            dataSourceLabel = "Offline",
+            nowMs = 10_000L,
+        )
+        val closeCurve = closeRes.state.upcomingCallouts.firstOrNull { it.category == RallyCalloutCategory.CURVE }
+        assertNotNull(closeCurve)
+        assertEquals("Close call turn-in distance must match ~45 m", 45.0, closeCurve!!.distanceMeters, 10.0)
+        assertNotNull(closeRes.voiceCallout)
+        assertTrue(
+            "Expected 125 or 150 feet on 45 m close call, got: ${closeRes.voiceCallout!!.spokenText}",
+            closeRes.voiceCallout!!.spokenText.contains("125 feet") || closeRes.voiceCallout!!.spokenText.contains("150 feet"),
+        )
+
+        // 4. Very close call at 22 m (~72 ft) -> must NOT clamp to 100 feet!
+        val veryCloseEngine = RallyPacenoteEngine()
+        val pos22mOut = origin.offsetBy(378.0, 0.0)
+        val veryCloseRes = veryCloseEngine.evaluate(
+            driverPos = pos22mOut,
+            driverBearingDeg = 0.0,
+            speedMps = 8.9, // 20 mph
+            routeAheadPoints = null,
+            corridorSegments = listOf(roadSeg),
+            corridorSigns = emptyList(),
+            settings = defaultSettings,
+            unitMetric = false,
+            dataSourceLabel = "Offline",
+            nowMs = 12_000L,
+        )
+        val veryCloseCurve = veryCloseRes.state.upcomingCallouts.firstOrNull { it.category == RallyCalloutCategory.CURVE }
+        assertNotNull(veryCloseCurve)
+        assertEquals("Very close turn-in distance must match ~22 m", 22.0, veryCloseCurve!!.distanceMeters, 8.0)
+        assertNotNull(veryCloseRes.voiceCallout)
+        assertFalse(
+            "Must NEVER clamp 22 m close call to '100 feet': ${veryCloseRes.voiceCallout!!.spokenText}",
+            veryCloseRes.voiceCallout!!.spokenText.contains("100 feet"),
+        )
+        assertTrue(
+            "Expected 50 or 75 feet on 22 m close call, got: ${veryCloseRes.voiceCallout!!.spokenText}",
+            veryCloseRes.voiceCallout!!.spokenText.contains("50 feet") || veryCloseRes.voiceCallout!!.spokenText.contains("75 feet"),
+        )
+    }
+
+    @Test
+    fun rallyPacenoteEngine_trimPolylineFromDriverNeverSkipsCornerVertexPastMidpoint() {
+        val a = GeoPoint(39.9600, -83.0000)
+        val b = a.offsetBy(200.0, 0.0) // 200 m north
+        val c = b.offsetBy(200.0, 90.0) // 200 m east
+        val driver = a.offsetBy(150.0, 0.0) // 75% along A->B (closer to B than A)
+
+        val trimmed = RallyPacenoteEngine.trimPolylineFromDriver(
+            driverPos = driver,
+            pts = listOf(a, b, c),
+            maxMeters = 500.0,
+            driverBearingDeg = 0.0,
+        )
+        assertEquals("Expected projected start, preserved corner B, and endpoint C", 3, trimmed.size)
+        assertEquals("First point should be projected on segment at driver", 0.0, trimmed[0].distanceMetersTo(driver), 1.5)
+        assertEquals("Corner vertex B must NOT be skipped", 0.0, trimmed[1].distanceMetersTo(b), 1.5)
+        assertEquals("Distance to corner B must be exact ~50 m", 50.0, trimmed[0].distanceMetersTo(trimmed[1]), 1.5)
+    }
+
+    @Test
+    fun rallyPacenoteEngine_gentleCurveWaitsForTighterLeadWindowAndSpokenDistanceIsPrecise() {
+        // Gentle Grade 5 sweeper (R ~ 230 m) 135 m ahead: must NOT fire at 135 m even at 65 mph with 7.5s setting
+        val origin = GeoPoint(39.4614, -82.5356)
+        val pts = ArrayList<GeoPoint>()
+        var cur = origin
+        var hdg = 0.0
+        pts.add(cur)
+        val turnIn = origin.offsetBy(135.0, 0.0)
+        pts.add(turnIn)
+        cur = turnIn
+        // 15 steps of 10 m, +2.5 deg/step => 37.5 deg right sweep, R ~ 229 m (Grade 5)
+        for (k in 1..15) {
+            hdg = (hdg + 2.5) % 360.0
+            cur = cur.offsetBy(10.0, hdg)
+            pts.add(cur)
+        }
+        pts.add(cur.offsetBy(150.0, hdg))
+        val seg = RallyRoadSegment(id = 202L, name = "Sweeper Rd", points = pts)
+
+        val engine = RallyPacenoteEngine()
+        val settings = RallyCopilotSettings(enabled = true, voiceCalloutsEnabled = true, lookaheadSeconds = 7.5f, maxCalloutGrade = 5)
+        val farGentle = engine.evaluate(
+            driverPos = origin,
+            driverBearingDeg = 0.0,
+            speedMps = 29.0, // 65 mph
+            routeAheadPoints = null,
+            corridorSegments = listOf(seg),
+            corridorSigns = emptyList(),
+            settings = settings,
+            unitMetric = false,
+            dataSourceLabel = "Offline",
+            nowMs = 1_000L,
+        )
+        assertNull("Gentle Grade 5 sweeper at 135 m must wait until <= 110 m ceiling", farGentle.voiceCallout)
+
+        // Advance 45 m -> now ~90 m ahead -> fires cleanly
+        val inRangeGentle = engine.evaluate(
+            driverPos = origin.offsetBy(45.0, 0.0),
+            driverBearingDeg = 0.0,
+            speedMps = 29.0,
+            routeAheadPoints = null,
+            corridorSegments = listOf(seg),
+            corridorSigns = emptyList(),
+            settings = settings,
+            unitMetric = false,
+            dataSourceLabel = "Offline",
+            nowMs = 3_000L,
+        )
+        assertNotNull("Gentle Grade 5 sweeper inside 110 m window should fire", inRangeGentle.voiceCallout)
+
+        // High-precision spoken distance formatter checks (Imperial & Metric)
+        assertEquals("now", RallyPacenoteEngine.formatRallySpokenDistance(10.0, metric = false))
+        assertEquals("50 feet", RallyPacenoteEngine.formatRallySpokenDistance(16.0, metric = false))
+        assertEquals("75 feet", RallyPacenoteEngine.formatRallySpokenDistance(23.0, metric = false))
+        assertEquals("125 feet", RallyPacenoteEngine.formatRallySpokenDistance(38.0, metric = false))
+        assertEquals("150 feet", RallyPacenoteEngine.formatRallySpokenDistance(45.0, metric = false))
+        assertEquals("300 feet", RallyPacenoteEngine.formatRallySpokenDistance(91.0, metric = false))
+        assertEquals("0.2 miles", RallyPacenoteEngine.formatRallySpokenDistance(360.0, metric = false))
+        assertEquals("a quarter mile", RallyPacenoteEngine.formatRallySpokenDistance(402.0, metric = false))
+        assertEquals("0.4 miles", RallyPacenoteEngine.formatRallySpokenDistance(580.0, metric = false))
+
+        assertEquals("now", RallyPacenoteEngine.formatRallySpokenDistance(10.0, metric = true))
+        assertEquals("20 meters", RallyPacenoteEngine.formatRallySpokenDistance(21.0, metric = true))
+        assertEquals("60 meters", RallyPacenoteEngine.formatRallySpokenDistance(58.0, metric = true))
+        assertEquals("150 meters", RallyPacenoteEngine.formatRallySpokenDistance(150.0, metric = true))
+        assertEquals("1 kilometer", RallyPacenoteEngine.formatRallySpokenDistance(1_000.0, metric = true))
+    }
 }
