@@ -14,6 +14,7 @@ import com.openradar.core.data.roads.RoadsAndCamerasProvider
 import com.openradar.core.data.settings.SettingsRepository
 import com.openradar.core.data.update.GitHubReleaseUpdater
 import com.openradar.core.data.update.UpdateState
+import com.openradar.core.data.weather.ResolvedWeatherTiles
 import com.openradar.core.data.weather.WeatherTileResolver
 import com.openradar.core.engine.kinematics.KinematicInterpolator
 import com.openradar.core.engine.model.EngineState
@@ -32,6 +33,7 @@ import com.openradar.core.engine.settings.LocalSightingRecord
 import com.openradar.core.engine.settings.OpenRadarSettings
 import com.openradar.core.engine.settings.ThemeMode
 import com.openradar.core.engine.settings.UnitSystem
+import com.openradar.core.engine.settings.WeatherSettings
 import com.openradar.core.engine.threat.AircraftTrack
 import com.openradar.core.engine.threat.CrowdsourcedAlertRecord
 import com.openradar.core.engine.threat.DetectorBogeyInput
@@ -134,6 +136,15 @@ class RadarEngineController(private val appContext: Context) {
 
     private val _resolvedWeatherTileUrl = MutableStateFlow<String?>(null)
     val resolvedWeatherTileUrl: StateFlow<String?> = _resolvedWeatherTileUrl.asStateFlow()
+
+    private val _weatherResolution = MutableStateFlow(ResolvedWeatherTiles())
+    val weatherResolution: StateFlow<ResolvedWeatherTiles> = _weatherResolution.asStateFlow()
+
+    private val _weatherRefreshing = MutableStateFlow(false)
+    val weatherRefreshing: StateFlow<Boolean> = _weatherRefreshing.asStateFlow()
+
+    private var weatherRefreshJob: Job? = null
+    @Volatile private var lastWeatherResolveKey: String = ""
 
     private val _floatingHudRunning = MutableStateFlow(false)
     val floatingHudRunning: StateFlow<Boolean> = _floatingHudRunning.asStateFlow()
@@ -481,7 +492,11 @@ class RadarEngineController(private val appContext: Context) {
         updateSettings {
             it.copy(display = it.display.copy(weatherOverlayEnabled = next))
         }
-        if (next) refreshWeatherUrlAsync()
+        if (next) refreshWeatherUrlAsync(forceRefresh = false)
+    }
+
+    fun refreshWeatherNow() {
+        refreshWeatherUrlAsync(forceRefresh = true)
     }
 
     fun toggleHeatmapOverlay() {
@@ -656,6 +671,15 @@ class RadarEngineController(private val appContext: Context) {
         } else {
             customExCamCameras = emptyList()
             _exCamCount.value = 0
+        }
+
+        // 5b. Weather provider / Rainbow API configuration sync (ignore pure opacity tweaks)
+        val wxKey = weatherResolveKey(cfg.weather)
+        if (!initial && wxKey != lastWeatherResolveKey) {
+            lastWeatherResolveKey = wxKey
+            refreshWeatherUrlAsync(forceRefresh = false)
+        } else if (initial) {
+            lastWeatherResolveKey = wxKey
         }
 
         // 6. Resolve Theme (Manual or Astronomical Sunrise/Sunset)
@@ -955,7 +979,9 @@ class RadarEngineController(private val appContext: Context) {
                         }
 
                         if (tick % 150 == 0 && _engineState.value.weatherOverlayEnabled) {
-                            _resolvedWeatherTileUrl.value = weatherTileResolver.resolveTileUrl(manifest.weather)
+                            val resolved = weatherTileResolver.resolve(manifest.weather, settings.value.weather)
+                            _weatherResolution.value = resolved
+                            _resolvedWeatherTileUrl.value = resolved.tileUrl
                         }
 
                         recomputeThreatFusion(pose.position, pose.bearingDeg, force = true)
@@ -975,10 +1001,25 @@ class RadarEngineController(private val appContext: Context) {
         }
     }
 
-    private fun refreshWeatherUrlAsync() {
-        scope.launch(Dispatchers.IO) {
-            val manifest = manifestRepository.state.value.manifest
-            _resolvedWeatherTileUrl.value = weatherTileResolver.resolveTileUrl(manifest.weather)
+    private fun weatherResolveKey(w: WeatherSettings): String =
+        "${w.provider}|${w.rainbowApiKey.trim()}|${w.rainbowLayer}|${w.rainbowColorScheme}|${w.rainbowForecastMinutes}"
+
+    private fun refreshWeatherUrlAsync(forceRefresh: Boolean = false) {
+        weatherRefreshJob?.cancel()
+        weatherRefreshJob = scope.launch(Dispatchers.IO) {
+            _weatherRefreshing.value = true
+            try {
+                val manifest = manifestRepository.state.value.manifest
+                val resolved = weatherTileResolver.resolve(
+                    manifestSource = manifest.weather,
+                    weatherSettings = settings.value.weather,
+                    forceRefresh = forceRefresh,
+                )
+                _weatherResolution.value = resolved
+                _resolvedWeatherTileUrl.value = resolved.tileUrl
+            } finally {
+                _weatherRefreshing.value = false
+            }
         }
     }
 }

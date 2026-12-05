@@ -38,7 +38,10 @@ import androidx.compose.material.icons.filled.Map
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Radar
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DrawerValue
@@ -69,6 +72,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -87,15 +92,19 @@ import com.openradar.app.ui.obsidian.ObsidianSliderRow
 import com.openradar.app.ui.obsidian.ObsidianStatusPill
 import com.openradar.app.ui.obsidian.ObsidianToggleRow
 import com.openradar.core.data.update.UpdateState
+import com.openradar.core.data.weather.ResolvedWeatherTiles
+import com.openradar.core.data.weather.WeatherTileResolver
 import com.openradar.core.engine.model.GpsHealthState
 import com.openradar.core.engine.settings.AudioStreamMode
 import com.openradar.core.engine.settings.BackButtonAction
 import com.openradar.core.engine.settings.DetectorDriverMode
 import com.openradar.core.engine.settings.FrequencyRule
 import com.openradar.core.engine.settings.FrequencyRuleAction
+import com.openradar.core.engine.settings.RainbowWeatherLayer
 import com.openradar.core.engine.settings.ThemeMode
 import com.openradar.core.engine.settings.ToneProfile
 import com.openradar.core.engine.settings.UnitSystem
+import com.openradar.core.engine.settings.WeatherProviderMode
 import com.openradar.core.radar.DetectorConnectionState
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -151,6 +160,8 @@ fun ObsidianSettingsStudio(
     val sightings by controller.sightings.collectAsState()
     val alertLog by controller.alertLog.collectAsState()
     val updateState by controller.updateState.collectAsState()
+    val weatherResolution by controller.weatherResolution.collectAsState()
+    val weatherRefreshing by controller.weatherRefreshing.collectAsState()
 
     var activeCategory by rememberSaveable { mutableStateOf(SettingsCategory.DISPLAY) }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
@@ -311,7 +322,16 @@ fun ObsidianSettingsStudio(
             ) {
                 when (activeCategory) {
                     SettingsCategory.DISPLAY -> DisplayAndThemePane(controller, settings)
-                    SettingsCategory.OVERLAYS -> OverlaysAndRiskPane(controller, settings, engineState, sightings.size)
+                    SettingsCategory.OVERLAYS -> OverlaysAndRiskPane(
+                        controller = controller,
+                        settings = settings,
+                        engineState = engineState,
+                        historicalCount = sightings.size,
+                        weatherResolution = weatherResolution,
+                        weatherRefreshing = weatherRefreshing,
+                        manifestWeatherIsRainbow = manifestState.manifest.weather?.type.equals(WeatherTileResolver.TYPE_RAINBOW_AI, ignoreCase = true) ||
+                            manifestState.manifest.weather?.urlTemplate?.contains("api.rainbow.ai", ignoreCase = true) == true,
+                    )
                     SettingsCategory.ALERTS -> AlertsAndFiltersPane(controller, settings)
                     SettingsCategory.DETECTORS -> RadarDetectorsPane(controller, settings, detectorStatus)
                     SettingsCategory.LOCKOUTS -> GpsLockoutsPane(controller, settings, lockoutEntries)
@@ -495,8 +515,12 @@ private fun OverlaysAndRiskPane(
     settings: com.openradar.core.engine.settings.OpenRadarSettings,
     engineState: com.openradar.core.engine.model.EngineState,
     historicalCount: Int,
+    weatherResolution: ResolvedWeatherTiles,
+    weatherRefreshing: Boolean,
+    manifestWeatherIsRainbow: Boolean,
 ) {
     val d = settings.display
+    val w = settings.weather
     val riskColor = when {
         engineState.riskScore >= 7.0 -> Obsidian.Crimson
         engineState.riskScore >= 4.0 -> Obsidian.Amber
@@ -521,7 +545,12 @@ private fun OverlaysAndRiskPane(
         ObsidianToggleRow("3D Terrain Relief", "AWS Terrarium DEM hillshade layer", d.terrainOverlayEnabled, Obsidian.Emerald) {
             controller.toggleTerrainOverlay()
         }
-        ObsidianToggleRow("Live Weather Radar", "RainViewer GPU-overzoom or IEM NEXRAD Doppler", d.weatherOverlayEnabled, Obsidian.Cyan) {
+        ObsidianToggleRow(
+            title = "Live Weather Radar",
+            subtitle = "Active source: ${weatherResolution.providerLabel} (z${weatherResolution.maxZoom})",
+            checked = d.weatherOverlayEnabled,
+            accent = Obsidian.Cyan,
+        ) {
             controller.toggleWeatherOverlay()
         }
         ObsidianToggleRow("Enforcement Heatmap Overlay", "Render manifest heatmap XYZ tiles when configured", d.heatmapOverlayEnabled, Obsidian.Orange) {
@@ -529,6 +558,193 @@ private fun OverlaysAndRiskPane(
         }
         ObsidianToggleRow("Show Predictive Risk Score Gauge", "Display 0–10 patrol risk badge on the HUD", d.showRiskScoreGauge, Obsidian.Teal) { on ->
             controller.updateSettings { it.copy(display = it.display.copy(showRiskScoreGauge = on)) }
+        }
+    }
+
+    // Weather Provider & Rainbow.ai API Studio Card
+    var rainbowKeyDraft by remember(w.rainbowApiKey) { mutableStateOf(w.rainbowApiKey) }
+    var showRainbowKey by remember { mutableStateOf(false) }
+    val showRainbowControls = w.provider == WeatherProviderMode.RAINBOW_AI ||
+        (w.provider == WeatherProviderMode.MANIFEST && manifestWeatherIsRainbow)
+
+    val wxStatusLabel: String
+    val wxStatusColor: Color
+    val snapEpochSec = weatherResolution.snapshotEpochSec
+    when {
+        weatherRefreshing -> {
+            wxStatusLabel = "SYNCING..."
+            wxStatusColor = Obsidian.Amber
+        }
+        weatherResolution.errorMessage != null -> {
+            wxStatusLabel = "ACTION NEEDED"
+            wxStatusColor = Obsidian.Crimson
+        }
+        snapEpochSec != null -> {
+            val fmt = remember {
+                SimpleDateFormat("HH:mm 'UTC'", Locale.US).apply {
+                    timeZone = java.util.TimeZone.getTimeZone("UTC")
+                }
+            }
+            wxStatusLabel = "LIVE · ${fmt.format(Date(snapEpochSec * 1000L))}"
+            wxStatusColor = Obsidian.Emerald
+        }
+        weatherResolution.isReady -> {
+            wxStatusLabel = "READY · z${weatherResolution.maxZoom}"
+            wxStatusColor = Obsidian.Emerald
+        }
+        else -> {
+            wxStatusLabel = "IDLE"
+            wxStatusColor = Obsidian.TextSecondary
+        }
+    }
+
+    ObsidianSectionCard(accentBarColor = Obsidian.Cyan) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Weather Radar Source & Rainbow.ai API", color = Obsidian.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
+                Text(
+                    weatherResolution.errorMessage ?: "${weatherResolution.providerLabel} · Native max zoom z${weatherResolution.maxZoom}",
+                    color = if (weatherResolution.errorMessage != null) Obsidian.Amber else Obsidian.TextSecondary,
+                    fontSize = 11.sp,
+                )
+            }
+            ObsidianStatusPill(wxStatusLabel, wxStatusColor)
+        }
+
+        ObsidianChipSelector(
+            label = "Weather Provider",
+            options = listOf(
+                WeatherProviderMode.MANIFEST to "Manifest Default",
+                WeatherProviderMode.RAINBOW_AI to "Rainbow.ai API",
+                WeatherProviderMode.IEM_NEXRAD to "IEM NEXRAD (US)",
+                WeatherProviderMode.RAINVIEWER to "RainViewer (z7)",
+            ),
+            selected = w.provider,
+            accent = Obsidian.Cyan,
+        ) { provider ->
+            controller.updateSettings { it.copy(weather = it.weather.copy(provider = provider)) }
+        }
+
+        ObsidianSliderRow(
+            title = "Weather Overlay Opacity",
+            valueLabel = "${(w.overlayOpacity * 100f).roundToInt()}%",
+            value = w.overlayOpacity,
+            range = 0.15f..0.95f,
+            accent = Obsidian.Cyan,
+        ) { opacity ->
+            controller.updateSettings { it.copy(weather = it.weather.copy(overlayOpacity = opacity)) }
+        }
+
+        if (showRainbowControls) {
+            HorizontalDivider(color = Obsidian.Border)
+
+            OutlinedTextField(
+                value = rainbowKeyDraft,
+                onValueChange = { rainbowKeyDraft = it },
+                label = { Text("Rainbow.ai API Key / Token", fontSize = 11.5.sp) },
+                placeholder = { Text("Paste Primary Key from developer.rainbow.ai", fontSize = 11.5.sp) },
+                singleLine = true,
+                visualTransformation = if (showRainbowKey) VisualTransformation.None else PasswordVisualTransformation(),
+                trailingIcon = {
+                    IconButton(onClick = { showRainbowKey = !showRainbowKey }) {
+                        Icon(
+                            imageVector = if (showRainbowKey) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                            contentDescription = if (showRainbowKey) "Hide key" else "Show key",
+                            tint = Obsidian.TextSecondary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                Button(
+                    onClick = {
+                        val trimmed = rainbowKeyDraft.trim()
+                        controller.updateSettings {
+                            it.copy(
+                                display = it.display.copy(weatherOverlayEnabled = true),
+                                weather = it.weather.copy(
+                                    provider = WeatherProviderMode.RAINBOW_AI,
+                                    rainbowApiKey = trimmed,
+                                ),
+                            )
+                        }
+                        controller.refreshWeatherNow()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Obsidian.Cyan, contentColor = Color(0xFF03131D)),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("Save Key & Enable", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                }
+                OutlinedButton(
+                    onClick = { controller.refreshWeatherNow() },
+                    enabled = !weatherRefreshing,
+                ) {
+                    Icon(Icons.Default.Refresh, null, tint = Obsidian.Cyan, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Refresh", color = Obsidian.TextPrimary, fontSize = 12.sp)
+                }
+            }
+
+            ObsidianChipSelector(
+                label = "Rainbow.ai Layer",
+                options = RainbowWeatherLayer.entries.map { it to it.displayName },
+                selected = w.rainbowLayer,
+                accent = Obsidian.Cyan,
+            ) { layer ->
+                controller.updateSettings { it.copy(weather = it.weather.copy(rainbowLayer = layer)) }
+            }
+
+            if (w.rainbowLayer.supportsColor) {
+                ObsidianChipSelector(
+                    label = "Rainbow.ai Color Palette",
+                    options = WeatherTileResolver.RAINBOW_COLOR_PALETTES,
+                    selected = w.rainbowColorScheme,
+                    accent = Obsidian.Teal,
+                ) { scheme ->
+                    controller.updateSettings { it.copy(weather = it.weather.copy(rainbowColorScheme = scheme)) }
+                }
+            }
+
+            if (w.rainbowLayer.supportsForecast) {
+                ObsidianChipSelector(
+                    label = "Nowcast / Forecast Offset",
+                    options = listOf(
+                        0 to "Live (0m)",
+                        10 to "+10m",
+                        20 to "+20m",
+                        30 to "+30m",
+                        60 to "+1h",
+                        120 to "+2h",
+                    ),
+                    selected = w.rainbowForecastMinutes,
+                    accent = Obsidian.Cyan,
+                ) { mins ->
+                    controller.updateSettings { it.copy(weather = it.weather.copy(rainbowForecastMinutes = mins)) }
+                }
+            }
+
+            Text(
+                "Uses Rainbow.ai Tiles API (/tiles/v1/snapshot + precip/radars/clouds). Snapshot checks do not count against Rainbow.ai's monthly tile allowance.",
+                color = Obsidian.TextSecondary,
+                fontSize = 10.5.sp,
+            )
+        } else {
+            OutlinedButton(
+                onClick = { controller.refreshWeatherNow() },
+                enabled = !weatherRefreshing,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Icon(Icons.Default.Refresh, null, tint = Obsidian.Cyan, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Refresh Weather Metadata", color = Obsidian.TextPrimary, fontSize = 12.sp)
+            }
         }
     }
 }

@@ -158,6 +158,44 @@ data class AudioSettings(
 )
 
 @Serializable
+enum class WeatherProviderMode {
+    MANIFEST,
+    RAINBOW_AI,
+    IEM_NEXRAD,
+    RAINVIEWER,
+}
+
+@Serializable
+enum class RainbowWeatherLayer(
+    val apiName: String,
+    val displayName: String,
+    val defaultMaxZoom: Int,
+    val supportsForecast: Boolean,
+    val supportsColor: Boolean,
+) {
+    PRECIP("precip", "Precip (z12)", 12, true, true),
+    PRECIP_GLOBAL("precip-global", "Global Precip (z7)", 7, true, true),
+    RADARS("radars", "Radar Only (z7)", 7, false, true),
+    CLOUDS("clouds", "Clouds (z7)", 7, false, false),
+    ;
+
+    companion object {
+        fun fromApiName(raw: String?): RainbowWeatherLayer =
+            entries.firstOrNull { it.apiName.equals(raw?.trim(), ignoreCase = true) } ?: PRECIP
+    }
+}
+
+@Serializable
+data class WeatherSettings(
+    val provider: WeatherProviderMode = WeatherProviderMode.MANIFEST,
+    val rainbowApiKey: String = "",
+    val rainbowLayer: RainbowWeatherLayer = RainbowWeatherLayer.PRECIP,
+    val rainbowColorScheme: Int = 2, // 0=Rainbow, 1=TWC, 2=Dark Sky, 3=Meteored, 4=NEXRAD, 5=RainViewer, 6=Selex, 7=Titan, 8=Univ Blue, 9=RV TWC
+    val rainbowForecastMinutes: Int = 0, // 0..240 in 10-minute increments (0 = live)
+    val overlayOpacity: Float = 0.60f,
+)
+
+@Serializable
 data class AutomationSettings(
     val directRaceBoxBleEnabled: Boolean = true,
     val autoStartOnBluetooth: Boolean = false,
@@ -212,6 +250,7 @@ data class OpenRadarSettings(
     val alerts: AlertFilterSettings = AlertFilterSettings(),
     val detector: DetectorSettings = DetectorSettings(),
     val audio: AudioSettings = AudioSettings(),
+    val weather: WeatherSettings = WeatherSettings(),
     val automation: AutomationSettings = AutomationSettings(),
     val profiles: List<SettingsProfile> = defaultProfiles(),
 ) {

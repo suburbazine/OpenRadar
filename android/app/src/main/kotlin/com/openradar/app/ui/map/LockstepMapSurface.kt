@@ -62,6 +62,7 @@ fun LockstepMapSurface(
     terrainUrl: String?,
     weatherTileUrl: String?,
     weatherMaxZoom: Int,
+    weatherOpacity: Float = 0.60f,
     heatmapUrl: String?,
     heatmapOpacity: Float,
     mapTiltDeg: Float = 60f,
@@ -81,6 +82,7 @@ fun LockstepMapSurface(
     val latestTerrainUrl by rememberUpdatedState(terrainUrl)
     val latestWeatherUrl by rememberUpdatedState(weatherTileUrl)
     val latestWeatherMaxZoom by rememberUpdatedState(weatherMaxZoom)
+    val latestWeatherOpacity by rememberUpdatedState(weatherOpacity)
     val latestHeatmapUrl by rememberUpdatedState(heatmapUrl)
     val latestHeatmapOpacity by rememberUpdatedState(heatmapOpacity)
     val latestMapTilt by rememberUpdatedState(mapTiltDeg)
@@ -160,6 +162,7 @@ fun LockstepMapSurface(
                 weatherEnabled = latestState.weatherOverlayEnabled,
                 weatherUrl = latestWeatherUrl,
                 weatherMaxZoom = latestWeatherMaxZoom,
+                weatherOpacity = latestWeatherOpacity,
                 heatmapUrl = if (latestState.heatmapOverlayEnabled) latestHeatmapUrl else null,
                 heatmapOpacity = latestHeatmapOpacity,
             )
@@ -171,6 +174,13 @@ fun LockstepMapSurface(
     LaunchedEffect(mapLibreMap, engineState.buildings3dEnabled) {
         mapLibreMap?.style?.getLayer(LAYER_BUILDINGS_3D)?.setProperties(
             PropertyFactory.visibility(if (engineState.buildings3dEnabled) Property.VISIBLE else Property.NONE),
+        )
+    }
+
+    // Adjust live weather radar opacity without reloading the entire GL style
+    LaunchedEffect(mapLibreMap, weatherOpacity) {
+        mapLibreMap?.style?.getLayer(LAYER_WEATHER)?.setProperties(
+            PropertyFactory.rasterOpacity(weatherOpacity.coerceIn(0.15f, 0.95f)),
         )
     }
 
@@ -307,6 +317,7 @@ private fun installHudLayers(
     weatherEnabled: Boolean,
     weatherUrl: String?,
     weatherMaxZoom: Int,
+    weatherOpacity: Float,
     heatmapUrl: String?,
     heatmapOpacity: Float,
 ) {
@@ -331,15 +342,20 @@ private fun installHudLayers(
         }
     }
 
-    // 2. Optional Weather Radar Raster Overlay (RainViewer / IEM NEXRAD / custom XYZ)
+    // 2. Optional Weather Radar Raster Overlay (Rainbow.ai / RainViewer / IEM NEXRAD / custom XYZ)
     if (weatherEnabled && !weatherUrl.isNullOrBlank()) {
         runCatching {
-            // RainViewer free tiles cap native zoom at z=7 (z>=8 returns "Zoom level not supported").
-            // Clamping TileSet.maxZoom lets MapLibre smoothly GPU-overzoom z=7 tiles at highway zooms.
-            val safeMaxZoom = if (weatherUrl.contains("rainviewer.com", ignoreCase = true)) {
-                weatherMaxZoom.coerceIn(1, 7)
-            } else {
-                weatherMaxZoom.coerceIn(1, 14)
+            // Respect native provider max zooms so MapLibre smoothly GPU-overzooms at highway zoom:
+            // - RainViewer free & Rainbow.ai radars/clouds/precip-global cap at z=7
+            // - Rainbow.ai precip caps at z=12
+            val lowerUrl = weatherUrl.lowercase()
+            val safeMaxZoom = when {
+                lowerUrl.contains("rainviewer.com") -> weatherMaxZoom.coerceIn(1, 7)
+                lowerUrl.contains("api.rainbow.ai/tiles/v1/radars/") ||
+                    lowerUrl.contains("api.rainbow.ai/tiles/v1/clouds/") ||
+                    lowerUrl.contains("api.rainbow.ai/tiles/v1/precip-global/") -> weatherMaxZoom.coerceIn(1, 7)
+                lowerUrl.contains("api.rainbow.ai/tiles/v1/precip/") -> weatherMaxZoom.coerceIn(1, 12)
+                else -> weatherMaxZoom.coerceIn(1, 14)
             }
             val wxTileSet = TileSet("2.1.0", weatherUrl).apply {
                 minZoom = 1f
@@ -347,7 +363,7 @@ private fun installHudLayers(
             }
             style.addSource(RasterSource(SRC_WEATHER, wxTileSet, 256))
             val wxLayer = RasterLayer(LAYER_WEATHER, SRC_WEATHER).withProperties(
-                PropertyFactory.rasterOpacity(0.55f),
+                PropertyFactory.rasterOpacity(weatherOpacity.coerceIn(0.15f, 0.95f)),
                 PropertyFactory.rasterFadeDuration(0f),
             )
             if (style.getLayer("road-minor") != null) {

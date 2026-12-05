@@ -537,6 +537,7 @@
             <label for="weatherMode">Weather Radar Layer</label>
             <select id="weatherMode">
               <option value="rainviewer">RainViewer Global Radar (z7 GPU-Overzoom)</option>
+              <option value="rainbow_ai">Rainbow.ai Weather API (High-Res Precip z12)</option>
               <option value="iem_nexrad">IEM NEXRAD US Doppler (High-Zoom z12)</option>
               <option value="custom">Custom XYZ Weather Raster</option>
               <option value="disabled">Disabled</option>
@@ -550,6 +551,52 @@
               <option value="disabled">Disabled</option>
             </select>
           </div>
+        </div>
+        <div id="weatherRainbowWrap" class="hidden">
+          <div class="grid-2">
+            <div class="field">
+              <label for="rainbowLayer">Rainbow.ai Layer</label>
+              <select id="rainbowLayer">
+                <option value="precip">Precipitation Nowcast (precip · z12)</option>
+                <option value="precip-global">Global Precipitation (precip-global · z7)</option>
+                <option value="radars">Raw Weather Radars (radars · z7)</option>
+                <option value="clouds">Cloud Cover (clouds · z7)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="rainbowColor">Rainbow.ai Color Palette</label>
+              <select id="rainbowColor">
+                <option value="0">0 — Rainbow (Default)</option>
+                <option value="1">1 — TWC</option>
+                <option value="2" selected>2 — Dark Sky</option>
+                <option value="3">3 — Meteored</option>
+                <option value="4">4 — NEXRAD Level III</option>
+                <option value="5">5 — RainViewer</option>
+                <option value="6">6 — Selex</option>
+                <option value="7">7 — Titan</option>
+                <option value="8">8 — Universal Blue</option>
+                <option value="9">9 — RainViewer TWC</option>
+              </select>
+            </div>
+          </div>
+          <div class="grid-2">
+            <div class="field">
+              <label for="rainbowForecast">Forecast Offset</label>
+              <select id="rainbowForecast">
+                <option value="0" selected>Live (0 min)</option>
+                <option value="600">+10 min</option>
+                <option value="1200">+20 min</option>
+                <option value="1800">+30 min</option>
+                <option value="3600">+1 hour</option>
+                <option value="7200">+2 hours</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="rainbowApiKey">Optional API Key (leave blank for public manifests)</label>
+              <input type="text" id="rainbowApiKey" placeholder="Leave blank &amp; enter key in OpenRadar Settings" />
+            </div>
+          </div>
+          <div class="hint">Tip: Leave API Key blank if hosting a public manifest — OpenRadar automatically falls back to the user's private Rainbow.ai key saved in Settings → Overlays &amp; Risk.</div>
         </div>
         <div id="weatherCustomWrap">
           <div class="field">
@@ -725,7 +772,8 @@
       $('camerasUrlLabel').textContent = cm === 'pmtiles_local' ? 'Local Android File Path' : 'Cameras PMTiles URL';
 
       const wm = $('weatherMode').value;
-      $('weatherCustomWrap').style.display = wm === 'disabled' ? 'none' : 'block';
+      $('weatherRainbowWrap').classList.toggle('hidden', wm !== 'rainbow_ai');
+      $('weatherCustomWrap').style.display = (wm === 'disabled' || wm === 'rainbow_ai') ? 'none' : 'block';
 
       const tm = $('terrainMode').value;
       $('terrainCustomWrap').style.display = tm === 'disabled' ? 'none' : 'block';
@@ -805,7 +853,22 @@
       };
 
       let weather = null;
-      if ($('weatherMode').value !== 'disabled') {
+      const wm = $('weatherMode').value;
+      if (wm === 'rainbow_ai') {
+        const layer = $('rainbowLayer').value || 'precip';
+        const maxZ = layer === 'precip' ? 12 : 7;
+        const apiKeyVal = $('rainbowApiKey').value.trim() || null;
+        weather = {
+          type: 'rainbow_ai',
+          urlTemplate: '',
+          metadataUrl: `https://api.rainbow.ai/tiles/v1/snapshot?layer=${layer}`,
+          maxZoom: maxZ,
+          apiKey: apiKeyVal,
+          layer,
+          colorScheme: parseInt($('rainbowColor').value, 10) || 0,
+          forecastOffsetSec: parseInt($('rainbowForecast').value, 10) || 0,
+        };
+      } else if (wm !== 'disabled') {
         weather = {
           type: 'xyz_raster',
           urlTemplate: $('weatherUrl').value.trim(),
@@ -884,7 +947,11 @@
       if (m.aircraft.wsRelayUrl && !m.aircraft.wsRelayUrl.startsWith('ws://') && !m.aircraft.wsRelayUrl.startsWith('wss://')) {
         errs.push('wsRelayUrl must begin with wss:// or ws://.');
       }
-      if (m.weather && !m.weather.urlTemplate.includes('{z}')) {
+      if (m.weather && m.weather.type === 'rainbow_ai') {
+        if (!m.weather.apiKey) {
+          warns.push('Rainbow.ai manifest leaves apiKey blank (recommended for shared packs — enter your key in OpenRadar Settings → Overlays & Risk).');
+        }
+      } else if (m.weather && !m.weather.urlTemplate.includes('{z}')) {
         warns.push('Weather raster template is missing {z}/{x}/{y} XYZ placeholders.');
       }
       if (m.heatmap && !m.heatmap.urlTemplate.includes('{z}')) {
@@ -1179,6 +1246,12 @@ curl -s "${base}/adsb/health"
 
       if (!m.weather) {
         $('weatherMode').value = 'disabled';
+      } else if (m.weather.type === 'rainbow_ai' || (m.weather.urlTemplate || '').includes('api.rainbow.ai')) {
+        $('weatherMode').value = 'rainbow_ai';
+        $('rainbowLayer').value = m.weather.layer || 'precip';
+        $('rainbowColor').value = String(m.weather.colorScheme ?? 2);
+        $('rainbowForecast').value = String(m.weather.forecastOffsetSec ?? 0);
+        $('rainbowApiKey').value = m.weather.apiKey || '';
       } else {
         $('weatherMode').value = m.weather.urlTemplate === DEFAULTS.rainViewerUrl
           ? 'rainviewer'

@@ -113,6 +113,7 @@ fun TacticalHudScreen(
     val manifestState by controller.manifestState.collectAsState()
     val detectorStatus by controller.detectorStatus.collectAsState()
     val resolvedWeatherUrl by controller.resolvedWeatherTileUrl.collectAsState()
+    val weatherResolution by controller.weatherResolution.collectAsState()
     val floatingHudRunning by controller.floatingHudRunning.collectAsState()
     val updateState by controller.updateState.collectAsState()
 
@@ -174,7 +175,8 @@ fun TacticalHudScreen(
             styleUri = activeStyleUri,
             terrainUrl = manifestState.manifest.terrainHillshade?.urlTemplate,
             weatherTileUrl = resolvedWeatherUrl,
-            weatherMaxZoom = manifestState.manifest.weather?.maxZoom ?: 7,
+            weatherMaxZoom = weatherResolution.maxZoom,
+            weatherOpacity = settings.weather.overlayOpacity,
             heatmapUrl = manifestState.manifest.heatmap?.urlTemplate,
             heatmapOpacity = manifestState.manifest.heatmap?.opacity ?: 0.55f,
             mapTiltDeg = settings.display.mapTiltDeg,

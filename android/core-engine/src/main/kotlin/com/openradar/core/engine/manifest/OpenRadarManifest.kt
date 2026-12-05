@@ -96,10 +96,15 @@ data class CrowdsourcedSource(
 
 @Serializable
 data class WeatherSource(
-    val type: String = "xyz_raster",
-    val urlTemplate: String,
+    val type: String = "xyz_raster", // "xyz_raster" or "rainbow_ai"
+    val urlTemplate: String = "",
     val metadataUrl: String? = null,
     val maxZoom: Int = 7,
+    val apiKey: String? = null,
+    val layer: String? = null, // Rainbow.ai: "precip", "precip-global", "radars", "clouds"
+    val colorScheme: Int? = null, // Rainbow.ai: 0..9
+    val forecastOffsetSec: Int? = null, // Rainbow.ai: 0..14400 in 600s steps
+    val opacity: Float? = null,
 )
 
 @Serializable

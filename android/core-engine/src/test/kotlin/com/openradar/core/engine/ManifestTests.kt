@@ -2,6 +2,11 @@ package com.openradar.core.engine
 
 import com.openradar.core.engine.manifest.ManifestCodec
 import com.openradar.core.engine.manifest.OpenRadarManifest
+import com.openradar.core.engine.settings.OpenRadarSettings
+import com.openradar.core.engine.settings.RainbowWeatherLayer
+import com.openradar.core.engine.settings.SettingsCodec
+import com.openradar.core.engine.settings.WeatherProviderMode
+import com.openradar.core.engine.settings.WeatherSettings
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -47,5 +52,52 @@ class ManifestTests {
     fun unsupportedSchemaVersion_returnsFailure() {
         val bad = """{"schemaVersion": 99, "name": "Future"}"""
         assertTrue(ManifestCodec.parse(bad).isFailure)
+    }
+
+    @Test
+    fun rainbowAiManifestAndWeatherSettings_roundTripAndRemainBackwardCompatible() {
+        val rainbowManifestJson = """
+            {
+              "schemaVersion": 1,
+              "name": "Rainbow Weather Pack",
+              "weather": {
+                "type": "rainbow_ai",
+                "layer": "precip",
+                "colorScheme": 4,
+                "forecastOffsetSec": 1200,
+                "maxZoom": 12
+              }
+            }
+        """.trimIndent()
+        val parsed = ManifestCodec.parse(rainbowManifestJson).getOrThrow()
+        assertEquals("rainbow_ai", parsed.weather?.type)
+        assertEquals("precip", parsed.weather?.layer)
+        assertEquals(4, parsed.weather?.colorScheme)
+        assertEquals(1200, parsed.weather?.forecastOffsetSec)
+        assertEquals(12, parsed.weather?.maxZoom)
+
+        // Old settings JSON without a "weather" block still parses cleanly with defaults
+        val legacySettings = SettingsCodec.parse("""{"schemaVersion":1,"activeProfileId":"default"}""").getOrThrow()
+        assertEquals(WeatherProviderMode.MANIFEST, legacySettings.weather.provider)
+        assertEquals("", legacySettings.weather.rainbowApiKey)
+
+        // Full Rainbow weather settings round-trip cleanly
+        val custom = OpenRadarSettings(
+            weather = WeatherSettings(
+                provider = WeatherProviderMode.RAINBOW_AI,
+                rainbowApiKey = "rb-secret-token-123",
+                rainbowLayer = RainbowWeatherLayer.RADARS,
+                rainbowColorScheme = 1,
+                rainbowForecastMinutes = 30,
+                overlayOpacity = 0.75f,
+            ),
+        )
+        val roundTripped = SettingsCodec.parse(SettingsCodec.encode(custom)).getOrThrow()
+        assertEquals(WeatherProviderMode.RAINBOW_AI, roundTripped.weather.provider)
+        assertEquals("rb-secret-token-123", roundTripped.weather.rainbowApiKey)
+        assertEquals(RainbowWeatherLayer.RADARS, roundTripped.weather.rainbowLayer)
+        assertEquals(1, roundTripped.weather.rainbowColorScheme)
+        assertEquals(30, roundTripped.weather.rainbowForecastMinutes)
+        assertEquals(0.75f, roundTripped.weather.overlayOpacity, 0.001f)
     }
 }
