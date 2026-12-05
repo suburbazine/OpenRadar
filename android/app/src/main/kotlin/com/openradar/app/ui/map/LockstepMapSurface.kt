@@ -106,6 +106,7 @@ fun LockstepMapSurface(
     var freePanMode by remember { mutableStateOf(false) }
     var lastUserGestureMs by remember { mutableStateOf(0L) }
     var loadedStyleUri by remember { mutableStateOf<String?>(null) }
+    var styleReadyNonce by remember { mutableStateOf(0) }
     var lastThreatsSig by remember { mutableStateOf("") }
 
     val mapView = remember {
@@ -138,15 +139,13 @@ fun LockstepMapSurface(
         }
     }
 
-    // Reload style whenever Day/Night, basemap URL, or raster overlay configuration changes
+    // Reload base style ONLY when Day/Night, basemap URL, terrain, or heatmap changes
+    // (Weather radar hot-swaps in-place without tearing down the GL style!)
     LaunchedEffect(
         mapLibreMap,
         styleUri,
         engineState.terrainOverlayEnabled,
         terrainUrl,
-        engineState.weatherOverlayEnabled,
-        weatherTileUrl,
-        weatherMaxZoom,
         engineState.heatmapOverlayEnabled,
         heatmapUrl,
     ) {
@@ -155,9 +154,6 @@ fun LockstepMapSurface(
             styleUri,
             engineState.terrainOverlayEnabled,
             terrainUrl,
-            engineState.weatherOverlayEnabled,
-            weatherTileUrl,
-            weatherMaxZoom,
             engineState.heatmapOverlayEnabled,
             heatmapUrl,
         ).joinToString("|")
@@ -189,7 +185,27 @@ fun LockstepMapSurface(
             style.getSourceAs<GeoJsonSource>(SRC_RALLY_CALLOUTS)
                 ?.setGeoJson(HudGeoJsonBuilder.buildRallyCalloutsGeoJson(latestRallyCallouts))
             lastThreatsSig = ""
+            styleReadyNonce++
         }
+    }
+
+    // Hot-swap Weather Radar source & layer in-place whenever snapshot, provider, zoom, or toggle changes
+    LaunchedEffect(
+        mapLibreMap,
+        styleReadyNonce,
+        engineState.weatherOverlayEnabled,
+        weatherTileUrl,
+        weatherMaxZoom,
+    ) {
+        val st = mapLibreMap?.style ?: return@LaunchedEffect
+        if (!st.isFullyLoaded) return@LaunchedEffect
+        syncWeatherLayer(
+            style = st,
+            weatherEnabled = engineState.weatherOverlayEnabled,
+            weatherUrl = weatherTileUrl,
+            weatherMaxZoom = weatherMaxZoom,
+            weatherOpacity = latestWeatherOpacity,
+        )
     }
 
     // Update Navigation route polyline & destination pin live on GPU
@@ -389,36 +405,13 @@ private fun installHudLayers(
     }
 
     // 2. Optional Weather Radar Raster Overlay (Rainbow.ai / RainViewer / IEM NEXRAD / custom XYZ)
-    if (weatherEnabled && !weatherUrl.isNullOrBlank()) {
-        runCatching {
-            // Respect native provider max zooms so MapLibre smoothly GPU-overzooms at highway zoom:
-            // - RainViewer free & Rainbow.ai radars/clouds/precip-global cap at z=7
-            // - Rainbow.ai precip caps at z=12
-            val lowerUrl = weatherUrl.lowercase()
-            val safeMaxZoom = when {
-                lowerUrl.contains("rainviewer.com") -> weatherMaxZoom.coerceIn(1, 7)
-                lowerUrl.contains("api.rainbow.ai/tiles/v1/radars/") ||
-                    lowerUrl.contains("api.rainbow.ai/tiles/v1/clouds/") ||
-                    lowerUrl.contains("api.rainbow.ai/tiles/v1/precip-global/") -> weatherMaxZoom.coerceIn(1, 7)
-                lowerUrl.contains("api.rainbow.ai/tiles/v1/precip/") -> weatherMaxZoom.coerceIn(1, 12)
-                else -> weatherMaxZoom.coerceIn(1, 14)
-            }
-            val wxTileSet = TileSet("2.1.0", weatherUrl).apply {
-                minZoom = 1f
-                maxZoom = safeMaxZoom.toFloat()
-            }
-            style.addSource(RasterSource(SRC_WEATHER, wxTileSet, 256))
-            val wxLayer = RasterLayer(LAYER_WEATHER, SRC_WEATHER).withProperties(
-                PropertyFactory.rasterOpacity(weatherOpacity.coerceIn(0.15f, 0.95f)),
-                PropertyFactory.rasterFadeDuration(0f),
-            )
-            if (style.getLayer("road-minor") != null) {
-                style.addLayerBelow(wxLayer, "road-minor")
-            } else {
-                style.addLayer(wxLayer)
-            }
-        }
-    }
+    syncWeatherLayer(
+        style = style,
+        weatherEnabled = weatherEnabled,
+        weatherUrl = weatherUrl,
+        weatherMaxZoom = weatherMaxZoom,
+        weatherOpacity = weatherOpacity,
+    )
 
     // 3. Optional User-Supplied Enforcement Heatmap XYZ Overlay (from OpenRadarManifest)
     if (!heatmapUrl.isNullOrBlank()) {
@@ -541,6 +534,45 @@ private fun installHudLayers(
             PropertyFactory.iconRotate(Expression.get("bearing")),
         ),
     )
+}
+
+private fun syncWeatherLayer(
+    style: Style,
+    weatherEnabled: Boolean,
+    weatherUrl: String?,
+    weatherMaxZoom: Int,
+    weatherOpacity: Float,
+) {
+    runCatching { style.removeLayer(LAYER_WEATHER) }
+    runCatching { style.removeSource(SRC_WEATHER) }
+
+    if (!weatherEnabled || weatherUrl.isNullOrBlank()) return
+
+    runCatching {
+        val lowerUrl = weatherUrl.lowercase()
+        val safeMaxZoom = when {
+            lowerUrl.contains("rainviewer.com") -> weatherMaxZoom.coerceIn(1, 7)
+            lowerUrl.contains("api.rainbow.ai/tiles/v1/radars/") ||
+                lowerUrl.contains("api.rainbow.ai/tiles/v1/clouds/") -> weatherMaxZoom.coerceIn(1, 7)
+            lowerUrl.contains("api.rainbow.ai/tiles/v1/precip/") ||
+                lowerUrl.contains("api.rainbow.ai/tiles/v1/precip-global/") -> weatherMaxZoom.coerceIn(1, 12)
+            else -> weatherMaxZoom.coerceIn(1, 14)
+        }
+        val wxTileSet = TileSet("2.1.0", weatherUrl).apply {
+            minZoom = 1f
+            maxZoom = safeMaxZoom.toFloat()
+        }
+        style.addSource(RasterSource(SRC_WEATHER, wxTileSet, 256))
+        val wxLayer = RasterLayer(LAYER_WEATHER, SRC_WEATHER).withProperties(
+            PropertyFactory.rasterOpacity(weatherOpacity.coerceIn(0.15f, 0.95f)),
+            PropertyFactory.rasterFadeDuration(0f),
+        )
+        if (style.getLayer("road-minor") != null) {
+            style.addLayerBelow(wxLayer, "road-minor")
+        } else {
+            style.addLayer(wxLayer)
+        }
+    }
 }
 
 private fun createDriverArrowBitmap(): Bitmap {

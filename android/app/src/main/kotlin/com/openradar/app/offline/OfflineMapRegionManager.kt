@@ -203,7 +203,7 @@ class OfflineMapRegionManager(
                                         activeOfflineRegion = null
                                         offlineRegion.delete(object : OfflineRegion.OfflineRegionDeleteCallback {
                                             override fun onDelete() = Unit
-                                            override fun onError(e: String) = Unit
+                                            override fun onError(error: String) = Unit
                                         })
                                         if (allowFallbackStyle) {
                                             startMapLibreDownload(

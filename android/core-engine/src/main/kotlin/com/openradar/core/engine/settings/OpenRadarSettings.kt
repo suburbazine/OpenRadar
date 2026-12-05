@@ -212,10 +212,10 @@ enum class RainbowWeatherLayer(
     val supportsForecast: Boolean,
     val supportsColor: Boolean,
 ) {
-    PRECIP("precip", "Precip (z12)", 12, true, true),
-    PRECIP_GLOBAL("precip-global", "Global Precip (z7)", 7, true, true),
-    RADARS("radars", "Radar Only (z7)", 7, false, true),
-    CLOUDS("clouds", "Clouds (z7)", 7, false, false),
+    PRECIP("precip", "Precip (z12 max)", 12, true, true),
+    PRECIP_GLOBAL("precip-global", "Global Precip (z12 max)", 12, true, true),
+    RADARS("radars", "Radar Only (z7 max)", 7, false, true),
+    CLOUDS("clouds", "Clouds (z7 max)", 7, false, false),
     ;
 
     companion object {
@@ -231,6 +231,7 @@ data class WeatherSettings(
     val rainbowLayer: RainbowWeatherLayer = RainbowWeatherLayer.PRECIP,
     val rainbowColorScheme: Int = 2, // 0=Rainbow, 1=TWC, 2=Dark Sky, 3=Meteored, 4=NEXRAD, 5=RainViewer, 6=Selex, 7=Titan, 8=Univ Blue, 9=RV TWC
     val rainbowForecastMinutes: Int = 0, // 0..240 in 10-minute increments (0 = live)
+    val rainbowMaxZoom: Int = 9, // 7=Economy, 9=Balanced (64x fewer tiles than z12), 12=Ultra
     val overlayOpacity: Float = 0.60f,
 )
 

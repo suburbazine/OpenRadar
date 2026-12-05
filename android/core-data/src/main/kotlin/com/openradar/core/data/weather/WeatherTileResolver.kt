@@ -21,6 +21,7 @@ data class ResolvedWeatherTiles(
     val maxZoom: Int = 7,
     val providerLabel: String = "Weather",
     val snapshotEpochSec: Long? = null,
+    val lastCheckedMs: Long = 0L,
     val errorMessage: String? = null,
 ) {
     val isReady: Boolean get() = !tileUrl.isNullOrBlank() && errorMessage == null
@@ -64,6 +65,7 @@ class WeatherTileResolver(
         weatherSettings: WeatherSettings? = null,
         nowMs: Long = System.currentTimeMillis(),
         forceRefresh: Boolean = false,
+        verifyTile: Boolean = false,
     ): ResolvedWeatherTiles {
         val mode = weatherSettings?.provider ?: WeatherProviderMode.MANIFEST
         return when (mode) {
@@ -74,15 +76,17 @@ class WeatherTileResolver(
                 forecastOffsetSec = (weatherSettings?.rainbowForecastMinutes ?: 0) * 60,
                 customUrlTemplate = null,
                 customMetaUrl = null,
-                explicitMaxZoom = null,
+                explicitMaxZoom = weatherSettings?.rainbowMaxZoom,
                 nowMs = nowMs,
                 forceRefresh = forceRefresh,
+                verifyTile = verifyTile,
             )
 
             WeatherProviderMode.IEM_NEXRAD -> ResolvedWeatherTiles(
                 tileUrl = IEM_NEXRAD_URL,
                 maxZoom = 12,
                 providerLabel = "IEM NEXRAD (US)",
+                lastCheckedMs = nowMs,
             )
 
             WeatherProviderMode.RAINVIEWER -> resolveStandardSource(
@@ -101,6 +105,7 @@ class WeatherTileResolver(
                 weatherSettings = weatherSettings,
                 nowMs = nowMs,
                 forceRefresh = forceRefresh,
+                verifyTile = verifyTile,
             )
         }
     }
@@ -110,10 +115,12 @@ class WeatherTileResolver(
         weatherSettings: WeatherSettings?,
         nowMs: Long,
         forceRefresh: Boolean,
+        verifyTile: Boolean,
     ): ResolvedWeatherTiles {
         if (source == null) {
             return ResolvedWeatherTiles(
                 providerLabel = "Disabled",
+                lastCheckedMs = nowMs,
                 errorMessage = "No weather layer configured in manifest",
             )
         }
@@ -132,6 +139,7 @@ class WeatherTileResolver(
             )
             val color = source.colorScheme ?: weatherSettings?.rainbowColorScheme ?: 2
             val forecastSec = source.forecastOffsetSec ?: ((weatherSettings?.rainbowForecastMinutes ?: 0) * 60)
+            val maxZ = source.maxZoom.takeIf { it in 1..14 } ?: weatherSettings?.rainbowMaxZoom
             return resolveRainbow(
                 apiKey = resolvedKey,
                 layer = layer,
@@ -139,9 +147,10 @@ class WeatherTileResolver(
                 forecastOffsetSec = forecastSec,
                 customUrlTemplate = source.urlTemplate.takeIf { it.isNotBlank() },
                 customMetaUrl = source.metadataUrl?.takeIf { it.isNotBlank() },
-                explicitMaxZoom = source.maxZoom.takeIf { it in 1..14 },
+                explicitMaxZoom = maxZ,
                 nowMs = nowMs,
                 forceRefresh = forceRefresh,
+                verifyTile = verifyTile,
             )
         }
 
@@ -158,10 +167,11 @@ class WeatherTileResolver(
         explicitMaxZoom: Int?,
         nowMs: Long,
         forceRefresh: Boolean,
+        verifyTile: Boolean,
     ): ResolvedWeatherTiles {
         val cleanKey = apiKey.trim()
-        val label = "Rainbow.ai · ${layer.displayName}"
         val targetMaxZoom = (explicitMaxZoom ?: layer.defaultMaxZoom).coerceIn(1, layer.defaultMaxZoom)
+        val label = "Rainbow.ai · ${layer.apiName} (z$targetMaxZoom)"
         val hasInlineToken = customUrlTemplate?.contains("token=", ignoreCase = true) == true &&
             !customUrlTemplate.contains("{token}")
 
@@ -169,6 +179,7 @@ class WeatherTileResolver(
             return ResolvedWeatherTiles(
                 maxZoom = targetMaxZoom,
                 providerLabel = label,
+                lastCheckedMs = nowMs,
                 errorMessage = "Rainbow.ai API key required",
             )
         }
@@ -183,7 +194,7 @@ class WeatherTileResolver(
         val cacheKey = "${layer.apiName}|$snapshotBase|${cleanKey.hashCode()}"
         val cached = cachedRainbowSnapshot
 
-        if (!forceRefresh && cached != null && cached.key == cacheKey && (nowMs - cached.fetchedAtMs) < CACHE_TTL_MS) {
+        if (!forceRefresh && cached != null && cached.key == cacheKey && (nowMs - cached.fetchedAtMs) < RAINBOW_SNAPSHOT_CACHE_TTL_MS) {
             val url = buildRainbowTileUrl(
                 snapshotSec = cached.snapshotSec,
                 layer = layer,
@@ -198,6 +209,7 @@ class WeatherTileResolver(
                 maxZoom = targetMaxZoom,
                 providerLabel = label,
                 snapshotEpochSec = cached.snapshotSec,
+                lastCheckedMs = nowMs,
             )
         }
 
@@ -214,11 +226,16 @@ class WeatherTileResolver(
                 baseUrl = rainbowBaseUrl,
                 customTemplate = customUrlTemplate,
             )
+            // Optional 1-tile health probe on manual Save/Refresh to catch 429 quota exhaustion
+            // (Rainbow /snapshot is free and returns 200 OK even after monthly tile quota is spent!)
+            val tileErr = if (verifyTile) probeRainbowTile(url) else null
             return ResolvedWeatherTiles(
-                tileUrl = url,
+                tileUrl = if (tileErr == null) url else null,
                 maxZoom = targetMaxZoom,
                 providerLabel = label,
                 snapshotEpochSec = snapshotSec,
+                lastCheckedMs = nowMs,
+                errorMessage = tileErr,
             )
         }
 
@@ -238,14 +255,39 @@ class WeatherTileResolver(
                 maxZoom = targetMaxZoom,
                 providerLabel = label,
                 snapshotEpochSec = cached.snapshotSec,
+                lastCheckedMs = nowMs,
             )
         }
 
         return ResolvedWeatherTiles(
             maxZoom = targetMaxZoom,
             providerLabel = label,
+            lastCheckedMs = nowMs,
             errorMessage = fetchOutcome.errorMessage ?: "Rainbow.ai snapshot failed",
         )
+    }
+
+    private fun probeRainbowTile(tileUrlTemplate: String): String? {
+        val sampleUrl = tileUrlTemplate
+            .replace("{z}", "0")
+            .replace("{x}", "0")
+            .replace("{y}", "0")
+        return try {
+            val req = Request.Builder()
+                .url(sampleUrl)
+                .header("User-Agent", "OpenRadar-Android/1.2")
+                .build()
+            client.newCall(req).execute().use { resp ->
+                when (resp.code) {
+                    in 200..299 -> null
+                    401, 403 -> "Rainbow.ai rejected tile fetch (HTTP ${resp.code}) — verify Tiles API key"
+                    429 -> "Rainbow.ai tile quota exceeded (HTTP 429) — monthly free allowance reached"
+                    else -> "Rainbow.ai tile error (HTTP ${resp.code})"
+                }
+            }
+        } catch (ex: Exception) {
+            "Rainbow.ai tile probe failed: ${ex.message ?: ex.javaClass.simpleName}"
+        }
     }
 
     private data class SnapshotFetchOutcome(
@@ -368,6 +410,7 @@ class WeatherTileResolver(
         const val IEM_NEXRAD_URL = "https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/nexrad-n0q-900913/{z}/{x}/{y}.png"
 
         private const val CACHE_TTL_MS = 5 * 60_000L
+        private const val RAINBOW_SNAPSHOT_CACHE_TTL_MS = 90_000L
         private const val STALE_FALLBACK_TTL_MS = 20 * 60_000L
 
         val RAINBOW_COLOR_PALETTES: List<Pair<Int, String>> = listOf(

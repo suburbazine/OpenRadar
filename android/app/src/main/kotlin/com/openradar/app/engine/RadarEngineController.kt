@@ -170,6 +170,7 @@ class RadarEngineController(private val appContext: Context) {
     val weatherRefreshing: StateFlow<Boolean> = _weatherRefreshing.asStateFlow()
 
     private var weatherRefreshJob: Job? = null
+    private var weatherLoopJob: Job? = null
     @Volatile private var lastWeatherResolveKey: String = ""
 
     private val _floatingHudRunning = MutableStateFlow(false)
@@ -400,8 +401,9 @@ class RadarEngineController(private val appContext: Context) {
         startSelectedDetectorDriver()
         startHealthWatchdog()
         startLiveDataLoop()
+        startWeatherRefreshLoop()
         startDynamicBeeperLoop()
-        refreshWeatherUrlAsync()
+        refreshWeatherUrlAsync(forceRefresh = false, verifyTile = false)
         if (!startupUpdateChecked && settings.value.automation.autoCheckUpdatesOnLaunch) {
             startupUpdateChecked = true
             checkForUpdates(
@@ -417,6 +419,8 @@ class RadarEngineController(private val appContext: Context) {
         watchdogJob = null
         dataLoopJob?.cancel()
         dataLoopJob = null
+        weatherLoopJob?.cancel()
+        weatherLoopJob = null
         beeperJob?.cancel()
         beeperJob = null
         simJob?.cancel()
@@ -725,11 +729,11 @@ class RadarEngineController(private val appContext: Context) {
         updateSettings {
             it.copy(display = it.display.copy(weatherOverlayEnabled = next))
         }
-        if (next) refreshWeatherUrlAsync(forceRefresh = false)
+        if (next) refreshWeatherUrlAsync(forceRefresh = true, verifyTile = false)
     }
 
     fun refreshWeatherNow() {
-        refreshWeatherUrlAsync(forceRefresh = true)
+        refreshWeatherUrlAsync(forceRefresh = true, verifyTile = true)
     }
 
     fun toggleHeatmapOverlay() {
@@ -1224,12 +1228,6 @@ class RadarEngineController(private val appContext: Context) {
                             liveCrowdsourced = crowdsourcedProvider.fetchAlerts(manifest.crowdsourced, pose.position)
                         }
 
-                        if (tick % 150 == 0 && _engineState.value.weatherOverlayEnabled) {
-                            val resolved = weatherTileResolver.resolve(manifest.weather, settings.value.weather)
-                            _weatherResolution.value = resolved
-                            _resolvedWeatherTileUrl.value = resolved.tileUrl
-                        }
-
                         if (tick % 3 == 0 && settings.value.rally.enabled) {
                             liveRallyCorridor = rallyCorridorProvider.fetchCorridor(pose.position)
                         }
@@ -1344,10 +1342,37 @@ class RadarEngineController(private val appContext: Context) {
         }
     }
 
-    private fun weatherResolveKey(w: WeatherSettings): String =
-        "${w.provider}|${w.rainbowApiKey.trim()}|${w.rainbowLayer}|${w.rainbowColorScheme}|${w.rainbowForecastMinutes}"
+    /**
+     * Independent weather snapshot poller running every 2 minutes whenever the weather
+     * overlay is enabled (decoupled from GPS lock, Demo Mode, and Overpass/ADS-B latency).
+     * Rainbow.ai `/tiles/v1/snapshot` checks do not consume monthly tile quota.
+     */
+    private fun startWeatherRefreshLoop() {
+        weatherLoopJob?.cancel()
+        weatherLoopJob = scope.launch(Dispatchers.IO) {
+            while (isActive) {
+                delay(120_000L)
+                if (_engineState.value.weatherOverlayEnabled) {
+                    val manifest = manifestRepository.state.value.manifest
+                    val resolved = weatherTileResolver.resolve(
+                        manifestSource = manifest.weather,
+                        weatherSettings = settings.value.weather,
+                        forceRefresh = true,
+                        verifyTile = false,
+                    )
+                    _weatherResolution.value = resolved
+                    if (resolved.tileUrl != _resolvedWeatherTileUrl.value) {
+                        _resolvedWeatherTileUrl.value = resolved.tileUrl
+                    }
+                }
+            }
+        }
+    }
 
-    private fun refreshWeatherUrlAsync(forceRefresh: Boolean = false) {
+    private fun weatherResolveKey(w: WeatherSettings): String =
+        "${w.provider}|${w.rainbowApiKey.trim()}|${w.rainbowLayer}|${w.rainbowColorScheme}|${w.rainbowForecastMinutes}|${w.rainbowMaxZoom}"
+
+    private fun refreshWeatherUrlAsync(forceRefresh: Boolean = false, verifyTile: Boolean = false) {
         weatherRefreshJob?.cancel()
         weatherRefreshJob = scope.launch(Dispatchers.IO) {
             _weatherRefreshing.value = true
@@ -1357,6 +1382,7 @@ class RadarEngineController(private val appContext: Context) {
                     manifestSource = manifest.weather,
                     weatherSettings = settings.value.weather,
                     forceRefresh = forceRefresh,
+                    verifyTile = verifyTile,
                 )
                 _weatherResolution.value = resolved
                 _resolvedWeatherTileUrl.value = resolved.tileUrl

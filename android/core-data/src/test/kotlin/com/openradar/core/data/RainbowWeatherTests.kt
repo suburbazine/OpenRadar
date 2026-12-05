@@ -112,7 +112,7 @@ class RainbowWeatherTests {
         val t0 = 1_700_000_000_000L
         val first = resolver.resolve(manifestSource = null, weatherSettings = cfg, nowMs = t0)
         assertTrue(first.isReady)
-        assertEquals(12, first.maxZoom)
+        assertEquals(9, first.maxZoom)
         assertEquals(1791889800L, first.snapshotEpochSec)
         assertEquals(
             "https://api.rainbow.ai/tiles/v1/precip/1791889800/600/{z}/{x}/{y}?color=2&token=my-rainbow-key",
@@ -124,16 +124,60 @@ class RainbowWeatherTests {
             seenUrls.first(),
         )
 
-        // Within 5 min TTL: uses cached snapshot, zero extra HTTP calls
-        val second = resolver.resolve(manifestSource = null, weatherSettings = cfg, nowMs = t0 + 120_000L)
+        // Within 90s TTL: uses cached snapshot, zero extra HTTP calls
+        val second = resolver.resolve(manifestSource = null, weatherSettings = cfg, nowMs = t0 + 45_000L)
         assertEquals(1, calls.get())
         assertEquals(1791889800L, second.snapshotEpochSec)
 
-        // Force refresh bypasses cache and fetches latest snapshot
-        val forced = resolver.resolve(manifestSource = null, weatherSettings = cfg, nowMs = t0 + 125_000L, forceRefresh = true)
+        // After 90s TTL (e.g. 2-min poll): automatically re-checks /snapshot for new 10-min frame
+        val polled = resolver.resolve(manifestSource = null, weatherSettings = cfg, nowMs = t0 + 120_000L)
         assertEquals(2, calls.get())
-        assertEquals(1791890400L, forced.snapshotEpochSec)
-        assertTrue(forced.tileUrl!!.contains("/1791890400/600/"))
+        assertEquals(1791890400L, polled.snapshotEpochSec)
+        assertTrue(polled.tileUrl!!.contains("/1791890400/600/"))
+
+        // Force refresh bypasses cache immediately
+        val forced = resolver.resolve(manifestSource = null, weatherSettings = cfg, nowMs = t0 + 125_000L, forceRefresh = true)
+        assertEquals(3, calls.get())
+        assertEquals(1791891000L, forced.snapshotEpochSec)
+    }
+
+    @Test
+    fun verifyTileProbe_detectsHttp429QuotaExhaustionEvenWhenSnapshotReturns200() {
+        val quotaClient = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                val url = chain.request().url.toString()
+                if (url.contains("/snapshot")) {
+                    Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body("""{"snapshot":1791889800}""".toResponseBody("application/json".toMediaType()))
+                        .build()
+                } else {
+                    Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(429)
+                        .message("Too Many Requests")
+                        .body("""{"error":"quota_exceeded"}""".toResponseBody("application/json".toMediaType()))
+                        .build()
+                }
+            })
+            .build()
+
+        val resolver = WeatherTileResolver(client = quotaClient)
+        val cfg = WeatherSettings(
+            provider = WeatherProviderMode.RAINBOW_AI,
+            rainbowApiKey = "spent-quota-key",
+            rainbowMaxZoom = 12,
+        )
+        val probed = resolver.resolve(null, cfg, forceRefresh = true, verifyTile = true)
+        assertFalse(probed.isReady)
+        assertNull(probed.tileUrl)
+        assertNotNull(probed.errorMessage)
+        assertTrue(probed.errorMessage!!.contains("429"))
+        assertEquals(12, probed.maxZoom)
     }
 
     @Test

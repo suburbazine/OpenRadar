@@ -786,6 +786,21 @@ private fun OverlaysAndRiskPane(
                 controller.updateSettings { it.copy(weather = it.weather.copy(rainbowLayer = layer)) }
             }
 
+            if (w.rainbowLayer == RainbowWeatherLayer.PRECIP || w.rainbowLayer == RainbowWeatherLayer.PRECIP_GLOBAL) {
+                ObsidianChipSelector(
+                    label = "Tile Zoom / Quota Mode (MapLibre GPU-overzooms smoothly)",
+                    options = listOf(
+                        7 to "z7 Economy",
+                        9 to "z9 Balanced",
+                        12 to "z12 Ultra",
+                    ),
+                    selected = w.rainbowMaxZoom.let { if (it <= 7) 7 else if (it <= 10) 9 else 12 },
+                    accent = Obsidian.Cyan,
+                ) { z ->
+                    controller.updateSettings { it.copy(weather = it.weather.copy(rainbowMaxZoom = z)) }
+                }
+            }
+
             if (w.rainbowLayer.supportsColor) {
                 ObsidianChipSelector(
                     label = "Rainbow.ai Color Palette",
@@ -816,7 +831,7 @@ private fun OverlaysAndRiskPane(
             }
 
             Text(
-                "Uses Rainbow.ai Tiles API (/tiles/v1/snapshot + precip/radars/clouds). Snapshot checks do not count against Rainbow.ai's monthly tile allowance.",
+                "Auto-polls /tiles/v1/snapshot every 2 min (0 quota cost) and hot-swaps new 10-min frames live. Tap Refresh to verify live tile HTTP status (catches 429 quota limits). z9 Balanced uses ~64× fewer tiles than z12.",
                 color = Obsidian.TextSecondary,
                 fontSize = 10.5.sp,
             )
