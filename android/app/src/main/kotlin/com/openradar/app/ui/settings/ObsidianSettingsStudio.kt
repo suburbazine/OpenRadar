@@ -5,8 +5,10 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.speech.tts.TextToSpeech
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
@@ -2212,6 +2214,61 @@ private fun NavigationAndRallyPane(
             accent = Obsidian.Amber,
         ) { accent ->
             controller.updateSettings { it.copy(audio = it.audio.copy(ttsVoiceAccent = accent)) }
+        }
+
+        val rallyCtx = LocalContext.current
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            OutlinedButton(
+                onClick = {
+                    val intents = listOf(
+                        Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA),
+                        Intent("com.android.settings.TTS_SETTINGS"),
+                        Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS),
+                        Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=com.google.android.tts")),
+                    )
+                    val ok = intents.any { i ->
+                        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        runCatching { rallyCtx.startActivity(i); true }.getOrDefault(false)
+                    }
+                    if (!ok) {
+                        Toast.makeText(rallyCtx, "No TTS voice pack manager found on this device", Toast.LENGTH_SHORT).show()
+                    }
+                },
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+            ) {
+                Text("Install Voices", color = Obsidian.Cyan, fontSize = 10.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+            }
+            OutlinedButton(
+                onClick = {
+                    val intents = listOf(
+                        Intent("com.android.settings.TTS_SETTINGS"),
+                        Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA),
+                        Intent(Settings.ACTION_SETTINGS),
+                    )
+                    val ok = intents.any { i ->
+                        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        runCatching { rallyCtx.startActivity(i); true }.getOrDefault(false)
+                    }
+                    if (!ok) {
+                        Toast.makeText(rallyCtx, "Unable to open Android TTS settings", Toast.LENGTH_SHORT).show()
+                    }
+                },
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+            ) {
+                Text("TTS Settings", color = Obsidian.Cyan, fontSize = 10.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+            }
+            OutlinedButton(
+                onClick = { controller.retryTtsEngine() },
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+            ) {
+                Text("Reload", color = Obsidian.Amber, fontSize = 10.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+            }
         }
 
         val clampedRate = settings.audio.ttsSpeechRate.coerceIn(0.95f, 1.35f)

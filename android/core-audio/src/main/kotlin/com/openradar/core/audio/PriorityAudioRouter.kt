@@ -349,7 +349,7 @@ class PriorityAudioRouter(context: Context) {
             activeTag != null &&
             !activeTag.equals(desiredTag, ignoreCase = true)
         ) {
-            "${cfg.ttsVoiceAccent.displayName} ($desiredTag) pack not installed — using $activeTag (download in Android TTS settings)"
+            "${cfg.ttsVoiceAccent.displayName} ($desiredTag) offline pack not installed — using $activeTag (tap Install Voices below)"
         } else null
 
         val result = VoiceApplyResult(supported = supported, activeLocaleTag = activeTag, fallbackNote = fallbackNote)
@@ -992,18 +992,24 @@ class PriorityAudioRouter(context: Context) {
             val installed = voices.filter { !it.notInstalled }
             if (installed.isEmpty()) return null
 
-            for (target in buildLocaleCandidates(accent, systemLocale)) {
-                val tLang = target.language.lowercase(Locale.US)
-                val tCountry = target.country.uppercase(Locale.US)
-                val matching = installed.filter { v ->
-                    v.language.equals(tLang, ignoreCase = true) &&
-                        (tCountry.isEmpty() || v.country.equals(tCountry, ignoreCase = true))
-                }
-                if (matching.isNotEmpty()) {
-                    return matching.maxWith(
-                        compareBy<VoiceCandidate> { scoreVoiceCandidate(it) }
-                            .thenByDescending { it.name },
-                    ).name
+            val candidates = buildLocaleCandidates(accent, systemLocale)
+            // Pass 1: Strictly prefer offline (!networkRequired) voices so Co-Pilot never goes silent in dead-signal canyons
+            val offlinePool = installed.filter { !it.networkRequired }
+            for (pool in listOf(offlinePool, installed)) {
+                if (pool.isEmpty()) continue
+                for (target in candidates) {
+                    val tLang = target.language.lowercase(Locale.US)
+                    val tCountry = target.country.uppercase(Locale.US)
+                    val matching = pool.filter { v ->
+                        v.language.equals(tLang, ignoreCase = true) &&
+                            (tCountry.isEmpty() || v.country.equals(tCountry, ignoreCase = true))
+                    }
+                    if (matching.isNotEmpty()) {
+                        return matching.maxWith(
+                            compareBy<VoiceCandidate> { scoreVoiceCandidate(it) }
+                                .thenByDescending { it.name },
+                        ).name
+                    }
                 }
             }
             return null

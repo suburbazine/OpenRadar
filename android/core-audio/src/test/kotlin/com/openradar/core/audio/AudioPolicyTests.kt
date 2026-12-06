@@ -187,16 +187,17 @@ class AudioPolicyTests {
             "en-au-x-aub-local",
             PriorityAudioRouter.pickCrispestVoiceName(TtsVoiceAccent.AUSTRALIAN, voices, Locale.US),
         )
-        // Falls back cleanly to en-AU -> en-US if en-GB is not installed
-        val noGbInstalled = voices.filterNot { it.country == "GB" && !it.notInstalled }
+        // Falls back cleanly to offline en-AU -> offline en-US when offline en-GB is not installed
+        // (never picks a network-only en-GB voice over an offline local voice!)
+        val noOfflineGb = voices.filterNot { it.country == "GB" && !it.notInstalled && !it.networkRequired }
         assertEquals(
             "en-au-x-aub-local",
-            PriorityAudioRouter.pickCrispestVoiceName(TtsVoiceAccent.BRITISH_WRC, noGbInstalled, Locale.US),
+            PriorityAudioRouter.pickCrispestVoiceName(TtsVoiceAccent.BRITISH_WRC, noOfflineGb, Locale.US),
         )
-        val usOnly = listOf(voices.first())
+        val usOfflinePlusGbNetwork = listOf(voices[0], voices[1])
         assertEquals(
             "en-us-x-sfg-local",
-            PriorityAudioRouter.pickCrispestVoiceName(TtsVoiceAccent.BRITISH_WRC, usOnly, Locale.US),
+            PriorityAudioRouter.pickCrispestVoiceName(TtsVoiceAccent.BRITISH_WRC, usOfflinePlusGbNetwork, Locale.US),
         )
     }
 
