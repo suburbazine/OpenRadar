@@ -304,10 +304,11 @@ class RallyPacenoteEngine {
                     } else {
                         advMph!!
                     }
+                    val phrase = formatSpokenCurvePhrase(primary)
                     val text = if (settings.speakAdvisorySpeed) {
-                        "${primary.title}, slow to $adv"
+                        "$phrase, slow to $adv"
                     } else {
-                        primary.title
+                        phrase
                     }
                     return RallyVoiceCallout("${existing.id}:close", text, urgent = true)
                 }
@@ -397,9 +398,9 @@ class RallyPacenoteEngine {
             val distText = formatRallySpokenDistance(spokenMeters, unitMetric)
             sb.append(primary.title).append(", ").append(distText)
         } else {
-            // Concise rally pacenote: turn direction + sharpness (+ modifier), no degrees,
-            // and speed warning ONLY when approaching faster than targetLateralG entry speed.
-            sb.append(primary.title)
+            // Concise rally pacenote: turn direction + sharpness (+ crisp comma-separated modifier),
+            // no degrees, and speed warning ONLY when approaching faster than targetLateralG entry speed.
+            sb.append(formatSpokenCurvePhrase(primary))
             val currentSpeedMph = speedMps.coerceAtLeast(0.0) * MPS_TO_MPH
             val advMph = primary.advisorySpeedMph
             if (settings.speakAdvisorySpeed &&
@@ -416,7 +417,7 @@ class RallyPacenoteEngine {
         }
 
         if (chained != null) {
-            sb.append(", into ").append(chained.title)
+            sb.append(", into ").append(formatSpokenCurvePhrase(chained))
         }
         return sb.toString()
     }
@@ -425,6 +426,23 @@ class RallyPacenoteEngine {
         const val MIN_TARGET_LATERAL_G = 0.25f
         const val MAX_TARGET_LATERAL_G = 1.10f
         private const val MAX_LOOKAHEAD_METERS = 1_100.0
+
+        /**
+         * Formats a curve callout for crisp TTS enunciation: inserts a brief comma pause before
+         * curve modifiers ("Left 3, tightens") so TTS articulates initial/medial consonants cleanly
+         * instead of slurring "three tightens" together.
+         */
+        fun formatSpokenCurvePhrase(callout: RallyCallout): String {
+            if (callout.category != RallyCalloutCategory.CURVE) return callout.title
+            val dirWord = if (callout.direction == RallyTurnDirection.LEFT) "Left" else "Right"
+            val base = if (callout.grade == 0) "Hairpin $dirWord" else "$dirWord ${callout.grade}"
+            return when (callout.modifier) {
+                RallyCurveModifier.TIGHTENS -> "$base, tightens"
+                RallyCurveModifier.OPENS -> "$base, opens"
+                RallyCurveModifier.LONG -> "$base, long"
+                RallyCurveModifier.NONE -> base
+            }
+        }
         private const val RESAMPLE_STEP_METERS = 8.0
         private const val DEDUP_SPATIAL_RADIUS_METERS = 40.0
         private const val MIN_CALLOUT_GAP_MS = 3_200L

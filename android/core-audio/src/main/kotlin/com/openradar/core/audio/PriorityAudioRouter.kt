@@ -18,6 +18,7 @@ import android.speech.tts.UtteranceProgressListener
 import com.openradar.core.engine.model.MapThreat
 import com.openradar.core.engine.settings.AudioSettings
 import com.openradar.core.engine.settings.AudioStreamMode
+import com.openradar.core.engine.settings.TtsVoiceAccent
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -37,7 +38,9 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 data class TtsEngineState(
@@ -74,13 +77,21 @@ class PriorityAudioRouter(context: Context) {
     var audioSettings: AudioSettings = AudioSettings()
         set(value) {
             val streamChanged = field.streamMode != value.streamMode
+            val voiceChanged = field.ttsVoiceAccent != value.ttsVoiceAccent ||
+                abs(field.ttsSpeechRate - value.ttsSpeechRate) > 0.005f
             field = value
             muted = value.masterMuted
             if (streamChanged) {
                 releaseDuckFocus()
             }
+            if (voiceChanged) {
+                synchronized(wavCacheLock) { wavCache.clear() }
+            }
             if (ttsReady) {
                 runCatching { tts?.setAudioAttributes(buildAudioAttributes(value.streamMode)) }
+                if (voiceChanged) {
+                    applyVoiceConfig(tts, value)
+                }
             }
         }
 
@@ -185,9 +196,10 @@ class PriorityAudioRouter(context: Context) {
                     ttsInitInProgress = false
                     if (status == TextToSpeech.SUCCESS) {
                         val engine = instance ?: tts
-                        val langRes = selectBestLanguage(engine)
+                        val cfg = audioSettings
+                        val voiceResult = applyVoiceConfig(engine, cfg, updateState = false)
                         val enginePkg = runCatching { engine?.defaultEngine }.getOrNull()
-                        runCatching { engine?.setAudioAttributes(buildAudioAttributes(audioSettings.streamMode)) }
+                        runCatching { engine?.setAudioAttributes(buildAudioAttributes(cfg.streamMode)) }
                         runCatching {
                             engine?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                                 override fun onStart(utteranceId: String?) = Unit
@@ -232,14 +244,18 @@ class PriorityAudioRouter(context: Context) {
                         }
                         ttsReady = true
                         val friendlyEngine = enginePkg?.substringAfterLast('.')?.uppercase(Locale.US) ?: "SYSTEM"
-                        val langWarn = if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
-                            "Voice data missing for locale"
-                        } else null
+                        val activeTag = voiceResult.activeLocaleTag
+                        val labelSuffix = if (activeTag != null) "$friendlyEngine · $activeTag" else friendlyEngine
+                        val langWarn = when {
+                            !voiceResult.supported -> "Voice data missing for locale"
+                            voiceResult.fallbackNote != null -> voiceResult.fallbackNote
+                            else -> null
+                        }
                         _ttsState.value = TtsEngineState(
                             ready = true,
                             initializing = false,
                             engineName = enginePkg,
-                            statusLabel = if (langWarn == null) "Ready ($friendlyEngine)" else "No voice data ($friendlyEngine)",
+                            statusLabel = if (voiceResult.supported) "Ready ($labelSuffix)" else "No voice data ($friendlyEngine)",
                             lastError = langWarn,
                         )
                         val pending = pendingGuidanceSpeech
@@ -271,18 +287,82 @@ class PriorityAudioRouter(context: Context) {
         }
     }
 
-    private fun selectBestLanguage(engine: TextToSpeech?): Int {
-        if (engine == null) return TextToSpeech.LANG_NOT_SUPPORTED
-        val candidates = listOf(Locale.US, Locale.getDefault(), Locale.ENGLISH).distinct()
-        var lastCode = TextToSpeech.LANG_NOT_SUPPORTED
-        for (locale in candidates) {
-            val code = runCatching { engine.setLanguage(locale) }.getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
-            lastCode = code
-            if (code != TextToSpeech.LANG_MISSING_DATA && code != TextToSpeech.LANG_NOT_SUPPORTED) {
-                return code
+    private data class VoiceApplyResult(
+        val supported: Boolean,
+        val activeLocaleTag: String?,
+        val fallbackNote: String? = null,
+    )
+
+    private fun applyVoiceConfig(
+        engine: TextToSpeech?,
+        cfg: AudioSettings,
+        updateState: Boolean = true,
+    ): VoiceApplyResult {
+        if (engine == null) return VoiceApplyResult(supported = false, activeLocaleTag = null)
+        val rate = cfg.ttsSpeechRate.coerceIn(MIN_SPEECH_RATE, MAX_SPEECH_RATE)
+        runCatching { engine.setSpeechRate(rate) }
+        runCatching { engine.setPitch(CRISP_VOICE_PITCH) }
+
+        val desiredTag = cfg.ttsVoiceAccent.languageTag
+        var activeLocale: Locale? = null
+        var supported = false
+
+        // Prefer an installed, offline, high-quality voice matching the chosen crisp accent
+        val rawVoices = runCatching { engine.voices }.getOrNull().orEmpty()
+        if (rawVoices.isNotEmpty()) {
+            val candidates = rawVoices.map { v ->
+                VoiceCandidate(
+                    name = v.name,
+                    language = v.locale?.language.orEmpty(),
+                    country = v.locale?.country.orEmpty(),
+                    quality = v.quality,
+                    latency = v.latency,
+                    networkRequired = v.isNetworkConnectionRequired,
+                    notInstalled = v.features?.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED) == true,
+                )
+            }
+            val bestName = pickCrispestVoiceName(cfg.ttsVoiceAccent, candidates)
+            val chosen = bestName?.let { n -> rawVoices.firstOrNull { it.name == n } }
+            if (chosen != null) {
+                val res = runCatching { engine.setVoice(chosen) }.getOrDefault(TextToSpeech.ERROR)
+                if (res == TextToSpeech.SUCCESS) {
+                    supported = true
+                    activeLocale = chosen.locale
+                }
             }
         }
-        return lastCode
+
+        if (!supported) {
+            for (locale in buildLocaleCandidates(cfg.ttsVoiceAccent)) {
+                val code = runCatching { engine.setLanguage(locale) }.getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
+                if (code != TextToSpeech.LANG_MISSING_DATA && code != TextToSpeech.LANG_NOT_SUPPORTED) {
+                    supported = true
+                    activeLocale = locale
+                    break
+                }
+            }
+        }
+
+        val activeTag = activeLocale?.toLanguageTag()?.takeIf { it.isNotBlank() }
+        val fallbackNote = if (supported &&
+            desiredTag.isNotBlank() &&
+            activeTag != null &&
+            !activeTag.equals(desiredTag, ignoreCase = true)
+        ) {
+            "${cfg.ttsVoiceAccent.displayName} ($desiredTag) pack not installed — using $activeTag (download in Android TTS settings)"
+        } else null
+
+        val result = VoiceApplyResult(supported = supported, activeLocaleTag = activeTag, fallbackNote = fallbackNote)
+        if (updateState && ttsReady) {
+            val cur = _ttsState.value
+            val friendlyEngine = cur.engineName?.substringAfterLast('.')?.uppercase(Locale.US) ?: "SYSTEM"
+            val labelSuffix = if (activeTag != null) "$friendlyEngine · $activeTag" else friendlyEngine
+            _ttsState.value = cur.copy(
+                statusLabel = if (supported) "Ready ($labelSuffix)" else "No voice data ($friendlyEngine)",
+                lastError = if (!supported) "Voice data missing for locale" else fallbackNote,
+            )
+        }
+        return result
     }
 
     fun onThreatsUpdated(threats: List<MapThreat>, nowMs: Long = System.currentTimeMillis()) {
@@ -402,7 +482,7 @@ class PriorityAudioRouter(context: Context) {
         val cfg = audioSettings
         if (muted || cfg.masterMuted) return false
         return speakGuidance(
-            text = "Left 3 tightens, into Right 2",
+            text = "Left 3, tightens, into Right 2",
             urgent = true,
             ignoreCriticalWindow = true,
         )
@@ -581,7 +661,9 @@ class PriorityAudioRouter(context: Context) {
     private suspend fun synthesizeSpeechPcm(text: String): DecodedWavPcm? {
         val engine = tts ?: return null
         if (!ttsReady) return null
-        val cacheKey = "${_ttsState.value.engineName.orEmpty()}|$text"
+        val cfg = audioSettings
+        val rateBucket = (cfg.ttsSpeechRate.coerceIn(MIN_SPEECH_RATE, MAX_SPEECH_RATE) * 100f).roundToInt()
+        val cacheKey = "${_ttsState.value.engineName.orEmpty()}|${cfg.ttsVoiceAccent.name}|$rateBucket|$text"
         synchronized(wavCacheLock) {
             wavCache[cacheKey]?.let { return it }
         }
@@ -865,10 +947,83 @@ class PriorityAudioRouter(context: Context) {
         }
     }
 
+    internal data class VoiceCandidate(
+        val name: String,
+        val language: String,
+        val country: String,
+        val quality: Int,
+        val latency: Int,
+        val networkRequired: Boolean,
+        val notInstalled: Boolean,
+    )
+
     companion object {
         private const val NAV_CHANNEL_WARMUP_MS = 65L
         private const val SYNTH_TIMEOUT_MS = 2_500L
         private const val MAX_CACHED_PHRASES = 24
+        internal const val MIN_SPEECH_RATE = 0.85f
+        internal const val MAX_SPEECH_RATE = 1.50f
+        private const val CRISP_VOICE_PITCH = 1.02f
+
+        /** Ordered locale preference for crisp enunciation (defaults to British WRC en-GB). */
+        internal fun buildLocaleCandidates(
+            accent: TtsVoiceAccent,
+            systemLocale: Locale = Locale.getDefault(),
+        ): List<Locale> {
+            val au = Locale.forLanguageTag("en-AU")
+            return when (accent) {
+                TtsVoiceAccent.BRITISH_WRC -> listOf(Locale.UK, au, Locale.US, Locale.ENGLISH)
+                TtsVoiceAccent.AUSTRALIAN -> listOf(au, Locale.UK, Locale.US, Locale.ENGLISH)
+                TtsVoiceAccent.US_ENGLISH -> listOf(Locale.US, Locale.UK, Locale.ENGLISH)
+                TtsVoiceAccent.SYSTEM_DEFAULT -> listOf(systemLocale, Locale.UK, Locale.US, Locale.ENGLISH)
+            }.distinct()
+        }
+
+        /**
+         * Picks the crispest installed offline TTS voice for [accent], favoring local low-latency
+         * high-quality voices (and punchy Google UK voices like rjs/gbd/gbb for en-GB).
+         */
+        internal fun pickCrispestVoiceName(
+            accent: TtsVoiceAccent,
+            voices: Collection<VoiceCandidate>,
+            systemLocale: Locale = Locale.getDefault(),
+        ): String? {
+            if (voices.isEmpty()) return null
+            val installed = voices.filter { !it.notInstalled }
+            if (installed.isEmpty()) return null
+
+            for (target in buildLocaleCandidates(accent, systemLocale)) {
+                val tLang = target.language.lowercase(Locale.US)
+                val tCountry = target.country.uppercase(Locale.US)
+                val matching = installed.filter { v ->
+                    v.language.equals(tLang, ignoreCase = true) &&
+                        (tCountry.isEmpty() || v.country.equals(tCountry, ignoreCase = true))
+                }
+                if (matching.isNotEmpty()) {
+                    return matching.maxWith(
+                        compareBy<VoiceCandidate> { scoreVoiceCandidate(it) }
+                            .thenByDescending { it.name },
+                    ).name
+                }
+            }
+            return null
+        }
+
+        private fun scoreVoiceCandidate(v: VoiceCandidate): Int {
+            var score = 0
+            if (!v.networkRequired) score += 10_000
+            score += v.quality * 10
+            score -= v.latency
+            val lower = v.name.lowercase(Locale.US)
+            if (lower.contains("-local")) score += 400
+            // Crisp, well-enunciated Google UK / AU local voices (clear medial /t/ in "tightens")
+            if (lower.contains("en-gb-x-rjs") || lower.contains("en-gb-x-gbd") || lower.contains("en-gb-x-gbb")) {
+                score += 350
+            } else if (lower.contains("en-gb-x-gba") || lower.contains("en-gb-x-fis") || lower.contains("en-au-x-aub")) {
+                score += 200
+            }
+            return score
+        }
 
         /** Computes frame-aligned PCM16 sample count to pre-fill into a MODE_STREAM AudioTrack before play(). */
         internal fun computePrefillSampleCount(totalSamples: Int, bufferBytes: Int, channels: Int): Int {

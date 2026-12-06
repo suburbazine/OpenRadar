@@ -124,6 +124,7 @@ import com.openradar.core.engine.settings.RadarSmoothingMode
 import com.openradar.core.engine.settings.SpeedLimitPosition
 import com.openradar.core.engine.settings.ThemeMode
 import com.openradar.core.engine.settings.ToneProfile
+import com.openradar.core.engine.settings.TtsVoiceAccent
 import com.openradar.core.engine.settings.UnitSystem
 import com.openradar.core.engine.settings.WeatherProviderMode
 import com.openradar.core.radar.DetectorConnectionState
@@ -2197,6 +2198,32 @@ private fun NavigationAndRallyPane(
         }
         ttsState.lastError?.let { err ->
             Text("TTS: $err", color = Obsidian.Amber, fontSize = 10.5.sp)
+        }
+
+        ObsidianChipSelector(
+            label = "Co-Pilot Voice Accent",
+            options = listOf(
+                TtsVoiceAccent.BRITISH_WRC to "British (WRC)",
+                TtsVoiceAccent.AUSTRALIAN to "Australian",
+                TtsVoiceAccent.US_ENGLISH to "US English",
+                TtsVoiceAccent.SYSTEM_DEFAULT to "System",
+            ),
+            selected = settings.audio.ttsVoiceAccent,
+            accent = Obsidian.Amber,
+        ) { accent ->
+            controller.updateSettings { it.copy(audio = it.audio.copy(ttsVoiceAccent = accent)) }
+        }
+
+        val clampedRate = settings.audio.ttsSpeechRate.coerceIn(0.95f, 1.35f)
+        ObsidianSliderRow(
+            title = "Co-Pilot Voice Cadence",
+            subtitle = "Crisper, faster delivery cuts down drawn-out speech (1.12x recommended)",
+            valueLabel = String.format(Locale.US, "%.2fx", clampedRate),
+            value = clampedRate,
+            range = 0.95f..1.35f,
+            accent = Obsidian.Amber,
+        ) { r ->
+            controller.updateSettings { it.copy(audio = it.audio.copy(ttsSpeechRate = r.coerceIn(0.95f, 1.35f))) }
         }
 
         ObsidianToggleRow(

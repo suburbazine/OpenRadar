@@ -182,6 +182,17 @@ data class DetectorSettings(
 }
 
 @Serializable
+enum class TtsVoiceAccent(
+    val displayName: String,
+    val languageTag: String,
+) {
+    BRITISH_WRC("British (WRC)", "en-GB"),
+    AUSTRALIAN("Australian", "en-AU"),
+    US_ENGLISH("US English", "en-US"),
+    SYSTEM_DEFAULT("System", ""),
+}
+
+@Serializable
 data class AudioSettings(
     val masterMuted: Boolean = false,
     val volumeGain: Float = 1.0f,
@@ -192,6 +203,8 @@ data class AudioSettings(
     val ttsEnabled: Boolean = true,
     val ttsSpeakFrequency: Boolean = true,
     val ttsSpeakDistance: Boolean = true,
+    val ttsVoiceAccent: TtsVoiceAccent = TtsVoiceAccent.BRITISH_WRC,
+    val ttsSpeechRate: Float = 1.12f,
     val visualScreenFlashOnCritical: Boolean = true,
     val vibrateOnCritical: Boolean = true,
 )

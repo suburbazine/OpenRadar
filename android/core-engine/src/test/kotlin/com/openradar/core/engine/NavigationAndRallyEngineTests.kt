@@ -568,7 +568,7 @@ class NavigationAndRallyEngineTests {
         assertNotNull(okRes.voiceCallout)
         assertEquals(
             "Under target speed must speak ONLY direction + sharpness",
-            curve.title,
+            RallyPacenoteEngine.formatSpokenCurvePhrase(curve),
             okRes.voiceCallout!!.spokenText,
         )
 
@@ -589,10 +589,30 @@ class NavigationAndRallyEngineTests {
         assertNotNull(fastRes.voiceCallout)
         assertEquals(
             "Exceeding 1.10g corner speed must append concise 'slow to' warning",
-            "${curve.title}, slow to $advMph",
+            "${RallyPacenoteEngine.formatSpokenCurvePhrase(curve)}, slow to $advMph",
             fastRes.voiceCallout!!.spokenText,
         )
         assertFalse(fastRes.voiceCallout!!.spokenText.contains("degrees", ignoreCase = true))
         assertFalse(fastRes.voiceCallout!!.spokenText.contains("feet", ignoreCase = true))
+
+        // Crisp comma pause before modifiers prevents TTS from slurring "three tightens" into "tidems"
+        assertEquals(
+            "Left 3, tightens",
+            RallyPacenoteEngine.formatSpokenCurvePhrase(
+                curve.copy(grade = 3, title = "Left 3 Tightens", modifier = RallyCurveModifier.TIGHTENS),
+            ),
+        )
+        assertEquals(
+            "Right 2, opens",
+            RallyPacenoteEngine.formatSpokenCurvePhrase(
+                curve.copy(direction = RallyTurnDirection.RIGHT, grade = 2, title = "Right 2 Opens", modifier = RallyCurveModifier.OPENS),
+            ),
+        )
+        assertEquals(
+            "Hairpin Left",
+            RallyPacenoteEngine.formatSpokenCurvePhrase(
+                curve.copy(grade = 0, title = "Hairpin Left", modifier = RallyCurveModifier.NONE),
+            ),
+        )
     }
 }

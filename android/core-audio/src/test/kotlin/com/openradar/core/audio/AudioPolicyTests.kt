@@ -4,6 +4,8 @@ import com.openradar.core.engine.model.GeoPoint
 import com.openradar.core.engine.model.MapThreat
 import com.openradar.core.engine.model.ThreatKind
 import com.openradar.core.engine.model.ThreatSeverity
+import com.openradar.core.engine.settings.AudioSettings
+import com.openradar.core.engine.settings.TtsVoiceAccent
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -12,6 +14,7 @@ import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.sin
@@ -157,6 +160,44 @@ class AudioPolicyTests {
         assertTrue(PriorityAudioRouter.isStaticTrackReadyForWrite(android.media.AudioTrack.STATE_NO_STATIC_DATA))
         assertTrue(PriorityAudioRouter.isStaticTrackReadyForWrite(android.media.AudioTrack.STATE_INITIALIZED))
         assertEquals(false, PriorityAudioRouter.isStaticTrackReadyForWrite(android.media.AudioTrack.STATE_UNINITIALIZED))
+    }
+
+    @Test
+    fun crispVoiceSelection_prefersInstalledOfflineBritishWrcAndFallsBackCleanly() {
+        val defaultAudio = AudioSettings()
+        assertEquals(TtsVoiceAccent.BRITISH_WRC, defaultAudio.ttsVoiceAccent)
+        assertEquals(1.12f, defaultAudio.ttsSpeechRate, 0.001f)
+
+        val voices = listOf(
+            PriorityAudioRouter.VoiceCandidate("en-us-x-sfg-local", "en", "US", 400, 200, networkRequired = false, notInstalled = false),
+            PriorityAudioRouter.VoiceCandidate("en-gb-x-rjs-network", "en", "GB", 500, 300, networkRequired = true, notInstalled = false),
+            PriorityAudioRouter.VoiceCandidate("en-gb-x-gba-local", "en", "GB", 400, 200, networkRequired = false, notInstalled = false),
+            PriorityAudioRouter.VoiceCandidate("en-gb-x-rjs-local", "en", "GB", 400, 200, networkRequired = false, notInstalled = false),
+            PriorityAudioRouter.VoiceCandidate("en-gb-x-gbd-local", "en", "GB", 500, 100, networkRequired = false, notInstalled = true),
+            PriorityAudioRouter.VoiceCandidate("en-au-x-aub-local", "en", "AU", 400, 200, networkRequired = false, notInstalled = false),
+        )
+
+        // Prefers installed offline crisp en-GB voice over network/notInstalled/en-US voices
+        assertEquals(
+            "en-gb-x-rjs-local",
+            PriorityAudioRouter.pickCrispestVoiceName(TtsVoiceAccent.BRITISH_WRC, voices, Locale.US),
+        )
+        // Australian selection picks installed en-AU voice
+        assertEquals(
+            "en-au-x-aub-local",
+            PriorityAudioRouter.pickCrispestVoiceName(TtsVoiceAccent.AUSTRALIAN, voices, Locale.US),
+        )
+        // Falls back cleanly to en-AU -> en-US if en-GB is not installed
+        val noGbInstalled = voices.filterNot { it.country == "GB" && !it.notInstalled }
+        assertEquals(
+            "en-au-x-aub-local",
+            PriorityAudioRouter.pickCrispestVoiceName(TtsVoiceAccent.BRITISH_WRC, noGbInstalled, Locale.US),
+        )
+        val usOnly = listOf(voices.first())
+        assertEquals(
+            "en-us-x-sfg-local",
+            PriorityAudioRouter.pickCrispestVoiceName(TtsVoiceAccent.BRITISH_WRC, usOnly, Locale.US),
+        )
     }
 
     private fun activeRms(samples: ShortArray): Double {
