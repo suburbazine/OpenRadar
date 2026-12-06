@@ -402,7 +402,7 @@ class PriorityAudioRouter(context: Context) {
         val cfg = audioSettings
         if (muted || cfg.masterMuted) return false
         return speakGuidance(
-            text = "Caution, Left 3 tightens, 500 feet, 18 degrees per second, into Right 2",
+            text = "Left 3 tightens, into Right 2",
             urgent = true,
             ignoreCriticalWindow = true,
         )
@@ -463,7 +463,27 @@ class PriorityAudioRouter(context: Context) {
         val attrs = buildAudioAttributes(cfg.streamMode)
         if (plan.triggerVibrate) vibratePulse()
         val text = plan.spokenText
-        val gen = if (!text.isNullOrBlank()) interruptActiveSpeech() else speechGeneration.get()
+        if (text.isNullOrBlank()) {
+            // Chime-only alerts (e.g. radar/advisory with radar TTS disabled) must fire immediately
+            // without queuing behind playbackMutex so urgent tones mix cleanly over Co-Pilot speech.
+            scope.launch {
+                if (muted || audioSettings.masterMuted) return@launch
+                val liveCfg = audioSettings
+                val liveAttrs = buildAudioAttributes(liveCfg.streamMode)
+                val needFocus = liveCfg.duckMusicOnCritical &&
+                    (liveCfg.streamMode == AudioStreamMode.NAVIGATION || plan.priority == AlertAudioPriority.CRITICAL_DUCK)
+                if (needFocus) {
+                    val newlyAcquired = acquireDuckFocus(liveAttrs, liveCfg.streamMode)
+                    if (newlyAcquired && liveCfg.streamMode == AudioStreamMode.NAVIGATION) {
+                        delay(NAV_CHANNEL_WARMUP_MS)
+                    }
+                    scheduleFocusRelease(650L)
+                }
+                playPcmTones(plan.tones, liveAttrs)
+            }
+            return
+        }
+        val gen = interruptActiveSpeech()
         scope.launch {
             // Overlap TTS WAV synthesis with alert chime playback so voice follows chime with ~0ms lag
             val synthJob = if (!text.isNullOrBlank() && ttsReady && tts != null) {
@@ -669,12 +689,16 @@ class PriorityAudioRouter(context: Context) {
                     break
                 }
                 val count = min(chunkSamples, boosted.size - offset)
-                val written = track.write(boosted, offset, count, AudioTrack.WRITE_BLOCKING)
-                if (written <= 0) {
+                val written = track.write(boosted, offset, count, AudioTrack.WRITE_NON_BLOCKING)
+                if (written < 0) {
                     preempted = true
                     break
                 }
-                offset += written
+                if (written == 0) {
+                    Thread.sleep(10L)
+                } else {
+                    offset += written
+                }
             }
 
             if (!preempted) {

@@ -281,7 +281,7 @@ class RallyPacenoteEngine {
         val existing = findMatchingAnnouncement(primary, nowMs)
         if (existing != null) {
             // Stay silent for everything behind `primary` until you pass it;
-            // only fire a single close caution reminder for critical Stop Signs / Hairpins / Grade 1–2
+            // only fire a single close reminder for Stop Signs or Grade 1–2 curves when still too fast
             val isCriticalAhead = primary.signKind == RallySignKind.STOP_SIGN ||
                 (primary.category == RallyCalloutCategory.CURVE && primary.grade <= 2)
             if (isCriticalAhead &&
@@ -289,13 +289,28 @@ class RallyPacenoteEngine {
                 (nowMs - existing.announcedAtMs) > 3_500L &&
                 !existing.closeReminded
             ) {
-                existing.closeReminded = true
-                val text = if (primary.signKind == RallySignKind.STOP_SIGN) {
-                    "Stop sign ahead"
-                } else {
-                    "Caution, ${primary.title}"
+                if (primary.signKind == RallySignKind.STOP_SIGN) {
+                    existing.closeReminded = true
+                    return RallyVoiceCallout("${existing.id}:close", "Stop sign ahead", urgent = true)
                 }
-                return RallyVoiceCallout("${existing.id}:close", text, urgent = true)
+                val currentSpeedMph = speedMps.coerceAtLeast(0.0) * MPS_TO_MPH
+                val advMph = primary.advisorySpeedMph
+                val tooFast = advMph != null &&
+                    evaluateTurnSpeedTier(currentSpeedMph, primary) >= RallyTurnSpeedTier.CAUTION
+                if (tooFast) {
+                    existing.closeReminded = true
+                    val adv = if (unitMetric) {
+                        (advMph!! * 1.60934).roundToInt()
+                    } else {
+                        advMph!!
+                    }
+                    val text = if (settings.speakAdvisorySpeed) {
+                        "${primary.title}, slow to $adv"
+                    } else {
+                        primary.title
+                    }
+                    return RallyVoiceCallout("${existing.id}:close", text, urgent = true)
+                }
             }
             return null
         }
@@ -373,29 +388,30 @@ class RallyPacenoteEngine {
         settings: RallyCopilotSettings,
         unitMetric: Boolean,
     ): String {
-        // Compensate lightly for TTS synth + phrase-lead latency (~0.35 s, capped at 10 m)
-        // so the spoken distance matches where the car actually is when the words are heard.
-        val spokenMeters = (primary.distanceMeters - min(10.0, speedMps.coerceAtLeast(0.0) * 0.35)).coerceAtLeast(0.0)
-        val distText = formatRallySpokenDistance(spokenMeters, unitMetric)
         val sb = StringBuilder()
 
         if (primary.category == RallyCalloutCategory.SIGN_OR_JUNCTION) {
-            if (primary.signKind == RallySignKind.STOP_SIGN || primary.signKind == RallySignKind.RAIL_CROSSING) {
-                sb.append("Caution, ")
-            }
+            // Compensate lightly for TTS synth + phrase-lead latency (~0.35 s, capped at 10 m)
+            // so the spoken sign distance matches where the car actually is when heard.
+            val spokenMeters = (primary.distanceMeters - min(10.0, speedMps.coerceAtLeast(0.0) * 0.35)).coerceAtLeast(0.0)
+            val distText = formatRallySpokenDistance(spokenMeters, unitMetric)
             sb.append(primary.title).append(", ").append(distText)
         } else {
-            if (primary.grade <= 2) sb.append("Caution, ")
+            // Concise rally pacenote: turn direction + sharpness (+ modifier), no degrees,
+            // and speed warning ONLY when approaching faster than targetLateralG entry speed.
             sb.append(primary.title)
-            sb.append(", ").append(distText)
-            if (settings.speakTurnRateDegPerSec && primary.turnRateDegPerSec >= 8.0) {
-                sb.append(", ").append(primary.turnRateDegPerSec.roundToInt()).append(" degrees per second")
-            }
-            if (settings.speakAdvisorySpeed && primary.advisorySpeedMph != null) {
+            val currentSpeedMph = speedMps.coerceAtLeast(0.0) * MPS_TO_MPH
+            val advMph = primary.advisorySpeedMph
+            if (settings.speakAdvisorySpeed &&
+                advMph != null &&
+                evaluateTurnSpeedTier(currentSpeedMph, primary) >= RallyTurnSpeedTier.CAUTION
+            ) {
                 val adv = if (unitMetric) {
-                    (primary.advisorySpeedMph * 1.60934).roundToInt()
-                } else primary.advisorySpeedMph
-                sb.append(", target ").append(adv)
+                    (advMph * 1.60934).roundToInt()
+                } else {
+                    advMph
+                }
+                sb.append(", slow to ").append(adv)
             }
         }
 
@@ -406,6 +422,8 @@ class RallyPacenoteEngine {
     }
 
     companion object {
+        const val MIN_TARGET_LATERAL_G = 0.25f
+        const val MAX_TARGET_LATERAL_G = 1.10f
         private const val MAX_LOOKAHEAD_METERS = 1_100.0
         private const val RESAMPLE_STEP_METERS = 8.0
         private const val DEDUP_SPATIAL_RADIUS_METERS = 40.0
@@ -703,8 +721,8 @@ class RallyPacenoteEngine {
                         val approachTo = if (entryIdx > 0) pts[entryIdx] else pts[1]
                         val entryBearing = approachFrom.bearingDegreesTo(approachTo)
                         val turnRateDegPerSec = (speedMps / minRadiusM) * (180.0 / PI)
-                        val latAccel = settings.targetLateralG.coerceIn(0.25f, 0.65f) * 9.81
-                        val advMph = (sqrt(latAccel * minRadiusM) * MPS_TO_MPH).roundToInt().coerceIn(10, 95)
+                        val latAccel = settings.targetLateralG.coerceIn(MIN_TARGET_LATERAL_G, MAX_TARGET_LATERAL_G) * 9.81
+                        val advMph = (sqrt(latAccel * minRadiusM) * MPS_TO_MPH).roundToInt().coerceIn(10, 140)
 
                         val dirLetter = if (direction == RallyTurnDirection.LEFT) "L" else "R"
                         val dirWord = if (direction == RallyTurnDirection.LEFT) "Left" else "Right"

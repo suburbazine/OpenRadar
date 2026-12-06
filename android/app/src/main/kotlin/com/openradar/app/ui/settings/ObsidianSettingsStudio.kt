@@ -2200,15 +2200,8 @@ private fun NavigationAndRallyPane(
         }
 
         ObsidianToggleRow(
-            title = "Call Out Live Turn Rate (°/s)",
-            subtitle = "Speaks corner yaw rate at current speed (e.g. 'Left 3 tightens, 19 degrees per second')",
-            checked = rally.speakTurnRateDegPerSec,
-            accent = Obsidian.Amber,
-        ) { on -> controller.updateSettings { it.copy(rally = it.rally.copy(speakTurnRateDegPerSec = on)) } }
-
-        ObsidianToggleRow(
-            title = "Call Advisory Corner Entry Speed",
-            subtitle = "Announces target entry speed based on curve radius & lateral-G setting",
+            title = "Overspeed Corner Warning",
+            subtitle = "Speaks corner target speed only when approaching too fast for your max lateral G",
             checked = rally.speakAdvisorySpeed,
             accent = Obsidian.Cyan,
         ) { on -> controller.updateSettings { it.copy(rally = it.rally.copy(speakAdvisorySpeed = on)) } }
@@ -2254,14 +2247,15 @@ private fun NavigationAndRallyPane(
             accent = Obsidian.Amber,
         ) { v -> controller.updateSettings { it.copy(rally = it.rally.copy(maxCalloutGrade = v.roundToInt().coerceIn(1, 6))) } }
 
+        val clampedLatG = rally.targetLateralG.coerceIn(0.30f, 1.10f)
         ObsidianSliderRow(
-            title = "Target Cornering Lateral G",
-            subtitle = "Calibrates advisory corner speeds (0.30g Touring ↔ 0.55g Sport)",
-            valueLabel = String.format(Locale.US, "%.2fg", rally.targetLateralG),
-            value = rally.targetLateralG,
-            range = 0.30f..0.55f,
+            title = "Max Cornering Lateral G",
+            subtitle = "Calibrates overspeed corner warnings (0.30g Touring ↔ 1.10g Track)",
+            valueLabel = String.format(Locale.US, "%.2fg", clampedLatG),
+            value = clampedLatG,
+            range = 0.30f..1.10f,
             accent = Obsidian.Cyan,
-        ) { v -> controller.updateSettings { it.copy(rally = it.rally.copy(targetLateralG = v)) } }
+        ) { v -> controller.updateSettings { it.copy(rally = it.rally.copy(targetLateralG = v.coerceIn(0.30f, 1.10f))) } }
     }
 }
 

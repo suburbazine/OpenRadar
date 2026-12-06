@@ -163,12 +163,14 @@ class NavigationAndRallyEngineTests {
         val jctCall = res.state.upcomingCallouts.firstOrNull { it.signKind == RallySignKind.INTERSECTION }
         assertNotNull("Expected geometric intersection callout", jctCall)
 
-        // Voice callout should fire for the upcoming Left corner and mention degrees per second
+        // Voice callout should fire concisely (direction + sharpness, no degrees/distance; speed only because 49 mph > 0.40g entry speed)
         assertNotNull("Expected co-driver voice callout", res.voiceCallout)
-        assertTrue(
-            "Expected turn rate in voice callout: ${res.voiceCallout!!.spokenText}",
-            res.voiceCallout!!.spokenText.contains("degrees per second", ignoreCase = true),
-        )
+        val firstSpoken = res.voiceCallout!!.spokenText
+        assertTrue("Expected Left curve callout, got: $firstSpoken", firstSpoken.startsWith("Left "))
+        assertFalse("Must never speak degrees per second: $firstSpoken", firstSpoken.contains("degrees", ignoreCase = true))
+        assertFalse("Must not add 'Caution,' prefix on curves: $firstSpoken", firstSpoken.contains("Caution", ignoreCase = true))
+        assertFalse("Must not add distance chatter on curves: $firstSpoken", firstSpoken.contains("feet", ignoreCase = true))
+        assertTrue("Approaching at ~49 mph above 0.40g entry speed should warn 'slow to': $firstSpoken", firstSpoken.contains("slow to ", ignoreCase = true))
 
         // Reverting a suppressed/failed TTS callout allows the same curve to be spoken on the next tick
         engine.revertAnnouncement(res.voiceCallout!!)
@@ -369,11 +371,14 @@ class NavigationAndRallyEngineTests {
         assertEquals(100.0, midCurve!!.distanceMeters, 12.0)
         assertNotNull("Expected callout inside 55 mph lead window (~111 m)", callRes.voiceCallout)
         assertTrue(
-            "Expected ~300 feet spoken distance (not quarter mile / 150 ft), got: ${callRes.voiceCallout!!.spokenText}",
-            callRes.voiceCallout!!.spokenText.contains("300 feet") || callRes.voiceCallout!!.spokenText.contains("250 feet"),
+            "Expected concise Left curve + overspeed warning at 55 mph, got: ${callRes.voiceCallout!!.spokenText}",
+            callRes.voiceCallout!!.spokenText.startsWith("Left ") &&
+                callRes.voiceCallout!!.spokenText.contains("slow to ") &&
+                !callRes.voiceCallout!!.spokenText.contains("feet") &&
+                !callRes.voiceCallout!!.spokenText.contains("degrees"),
         )
 
-        // 3. Close call at 45 m (~148 ft) on fresh engine -> accurate geometric & spoken distance
+        // 3. Close call at 45 m (~148 ft) at 25 mph (below corner entry speed) -> concise direction + sharpness ONLY
         val closeEngine = RallyPacenoteEngine()
         val pos45mOut = origin.offsetBy(355.0, 0.0)
         val closeRes = closeEngine.evaluate(
@@ -393,11 +398,14 @@ class NavigationAndRallyEngineTests {
         assertEquals("Close call turn-in distance must match ~45 m", 45.0, closeCurve!!.distanceMeters, 10.0)
         assertNotNull(closeRes.voiceCallout)
         assertTrue(
-            "Expected 125 or 150 feet on 45 m close call, got: ${closeRes.voiceCallout!!.spokenText}",
-            closeRes.voiceCallout!!.spokenText.contains("125 feet") || closeRes.voiceCallout!!.spokenText.contains("150 feet"),
+            "Expected concise turn callout with NO speed when under entry speed, got: ${closeRes.voiceCallout!!.spokenText}",
+            closeRes.voiceCallout!!.spokenText.startsWith("Left ") &&
+                !closeRes.voiceCallout!!.spokenText.contains("slow to") &&
+                !closeRes.voiceCallout!!.spokenText.contains("feet") &&
+                !closeRes.voiceCallout!!.spokenText.contains("degrees"),
         )
 
-        // 4. Very close call at 22 m (~72 ft) -> must NOT clamp to 100 feet!
+        // 4. Very close call at 22 m (~72 ft) -> geometric distance accurate & concise callout
         val veryCloseEngine = RallyPacenoteEngine()
         val pos22mOut = origin.offsetBy(378.0, 0.0)
         val veryCloseRes = veryCloseEngine.evaluate(
@@ -416,13 +424,11 @@ class NavigationAndRallyEngineTests {
         assertNotNull(veryCloseCurve)
         assertEquals("Very close turn-in distance must match ~22 m", 22.0, veryCloseCurve!!.distanceMeters, 8.0)
         assertNotNull(veryCloseRes.voiceCallout)
-        assertFalse(
-            "Must NEVER clamp 22 m close call to '100 feet': ${veryCloseRes.voiceCallout!!.spokenText}",
-            veryCloseRes.voiceCallout!!.spokenText.contains("100 feet"),
-        )
         assertTrue(
-            "Expected 50 or 75 feet on 22 m close call, got: ${veryCloseRes.voiceCallout!!.spokenText}",
-            veryCloseRes.voiceCallout!!.spokenText.contains("50 feet") || veryCloseRes.voiceCallout!!.spokenText.contains("75 feet"),
+            "Expected concise Left curve callout at 20 mph, got: ${veryCloseRes.voiceCallout!!.spokenText}",
+            veryCloseRes.voiceCallout!!.spokenText.startsWith("Left ") &&
+                !veryCloseRes.voiceCallout!!.spokenText.contains("slow to") &&
+                !veryCloseRes.voiceCallout!!.spokenText.contains("feet"),
         )
     }
 
@@ -512,5 +518,81 @@ class NavigationAndRallyEngineTests {
         assertEquals("60 meters", RallyPacenoteEngine.formatRallySpokenDistance(58.0, metric = true))
         assertEquals("150 meters", RallyPacenoteEngine.formatRallySpokenDistance(150.0, metric = true))
         assertEquals("1 kilometer", RallyPacenoteEngine.formatRallySpokenDistance(1_000.0, metric = true))
+    }
+
+    @Test
+    fun rallyPacenoteEngine_conciseSpeechOverspeedOnlyAndMaxLateralG110() {
+        val origin = GeoPoint(39.4614, -82.5356)
+        val turnIn = origin.offsetBy(200.0, 0.0)
+        val pts = ArrayList<GeoPoint>()
+        pts.add(origin)
+        pts.add(turnIn)
+        var cur = turnIn
+        var hdg = 0.0
+        // 10 steps of ~7.85 m, turning -9 deg/step => 90 deg left arc with R ~ 50 m (Grade 2 Left)
+        for (k in 1..10) {
+            hdg = (hdg - 9.0 + 360.0) % 360.0
+            cur = cur.offsetBy(7.85, hdg)
+            pts.add(cur)
+        }
+        pts.add(cur.offsetBy(180.0, hdg))
+        val roadSeg = RallyRoadSegment(id = 303L, name = "Track Ridge Rd", highway = "secondary", points = pts)
+
+        val settings110g = RallyCopilotSettings(
+            enabled = true,
+            voiceCalloutsEnabled = true,
+            speakTurnRateDegPerSec = true, // Even if legacy JSON had true, must NEVER speak degrees
+            speakAdvisorySpeed = true,
+            targetLateralG = 1.10f,
+            maxCalloutGrade = 5,
+        )
+
+        // At R ~ 50 m and 1.10g, entry speed = sqrt(1.10 * 9.81 * 50) * 2.23694 ~= 52 mph (far above old 0.65g clamp of ~40 mph!)
+        val okEngine = RallyPacenoteEngine()
+        val okRes = okEngine.evaluate(
+            driverPos = origin.offsetBy(110.0, 0.0), // ~90 m before turn-in
+            driverBearingDeg = 0.0,
+            speedMps = 20.1, // ~45 mph -> under 1.10g target (~52 mph)
+            routeAheadPoints = null,
+            corridorSegments = listOf(roadSeg),
+            corridorSigns = emptyList(),
+            settings = settings110g,
+            unitMetric = false,
+            dataSourceLabel = "Offline",
+            nowMs = 1_000L,
+        )
+        val curve = okRes.state.upcomingCallouts.firstOrNull { it.category == RallyCalloutCategory.CURVE }
+        assertNotNull(curve)
+        val advMph = curve!!.advisorySpeedMph!!
+        assertTrue("Expected 1.10g entry speed >= 48 mph (not capped at 0.65g ~40 mph), got $advMph", advMph >= 48)
+        assertNotNull(okRes.voiceCallout)
+        assertEquals(
+            "Under target speed must speak ONLY direction + sharpness",
+            curve.title,
+            okRes.voiceCallout!!.spokenText,
+        )
+
+        // Now approach the same 1.10g corner at 68 mph -> well above ~52 mph target -> MUST speak 'slow to <adv>'
+        val fastEngine = RallyPacenoteEngine()
+        val fastRes = fastEngine.evaluate(
+            driverPos = origin.offsetBy(110.0, 0.0),
+            driverBearingDeg = 0.0,
+            speedMps = 30.4, // ~68 mph
+            routeAheadPoints = null,
+            corridorSegments = listOf(roadSeg),
+            corridorSigns = emptyList(),
+            settings = settings110g,
+            unitMetric = false,
+            dataSourceLabel = "Offline",
+            nowMs = 2_000L,
+        )
+        assertNotNull(fastRes.voiceCallout)
+        assertEquals(
+            "Exceeding 1.10g corner speed must append concise 'slow to' warning",
+            "${curve.title}, slow to $advMph",
+            fastRes.voiceCallout!!.spokenText,
+        )
+        assertFalse(fastRes.voiceCallout!!.spokenText.contains("degrees", ignoreCase = true))
+        assertFalse(fastRes.voiceCallout!!.spokenText.contains("feet", ignoreCase = true))
     }
 }
