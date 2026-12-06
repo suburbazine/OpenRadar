@@ -816,12 +816,15 @@ class PriorityAudioRouter(context: Context) {
                 .setBufferSizeInBytes(pcm.size * 2)
                 .setTransferMode(AudioTrack.MODE_STATIC)
                 .build()
-            if (track.state != AudioTrack.STATE_INITIALIZED) {
+            if (!isStaticTrackReadyForWrite(track.state)) {
                 track.release()
                 return
             }
             try {
                 track.write(pcm, 0, pcm.size)
+                if (track.state != AudioTrack.STATE_INITIALIZED) {
+                    return
+                }
                 track.play()
                 val totalMs = (pcm.size * 1000L) / sampleRate
                 val deadlineMs = System.currentTimeMillis() + (totalMs + 160L).coerceAtMost(1_800L)
@@ -851,6 +854,10 @@ class PriorityAudioRouter(context: Context) {
             val raw = min(totalSamples, bufSamples)
             return raw - (raw % ch)
         }
+
+        /** MODE_STATIC AudioTracks start in STATE_NO_STATIC_DATA until write() populates PCM. */
+        internal fun isStaticTrackReadyForWrite(trackState: Int): Boolean =
+            trackState == AudioTrack.STATE_NO_STATIC_DATA || trackState == AudioTrack.STATE_INITIALIZED
 
         /** Pads a MODE_STATIC tone buffer with >=25 ms clean silence and ensures >= minBufferBytes. */
         internal fun padStaticToneTail(pcm: ShortArray, sampleRate: Int, minBufferBytes: Int): ShortArray {

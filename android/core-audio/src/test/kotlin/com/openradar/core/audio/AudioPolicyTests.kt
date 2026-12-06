@@ -152,6 +152,11 @@ class AudioPolicyTests {
         assertEquals(4000.toShort(), padded[881])
         assertEquals(0.toShort(), padded[882])
         assertEquals(0.toShort(), padded.last())
+
+        // MODE_STATIC AudioTracks start in STATE_NO_STATIC_DATA (2) before write(), not STATE_INITIALIZED (1)
+        assertTrue(PriorityAudioRouter.isStaticTrackReadyForWrite(android.media.AudioTrack.STATE_NO_STATIC_DATA))
+        assertTrue(PriorityAudioRouter.isStaticTrackReadyForWrite(android.media.AudioTrack.STATE_INITIALIZED))
+        assertEquals(false, PriorityAudioRouter.isStaticTrackReadyForWrite(android.media.AudioTrack.STATE_UNINITIALIZED))
     }
 
     private fun activeRms(samples: ShortArray): Double {
