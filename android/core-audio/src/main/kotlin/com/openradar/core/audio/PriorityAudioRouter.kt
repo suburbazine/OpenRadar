@@ -99,6 +99,7 @@ class PriorityAudioRouter(context: Context) {
     private var pendingGuidanceSpeech: Pair<String, Boolean>? = null
     @Volatile
     private var activeUtteranceId: String? = null
+    private val speechTrackLock = Any()
     @Volatile
     private var activeSpeechTrack: AudioTrack? = null
     private val speechGeneration = AtomicLong(0L)
@@ -536,10 +537,14 @@ class PriorityAudioRouter(context: Context) {
 
     private fun interruptActiveSpeech(): Long {
         val next = speechGeneration.incrementAndGet()
-        activeSpeechTrack?.let { trk ->
-            runCatching {
-                trk.pause()
-                trk.flush()
+        synchronized(speechTrackLock) {
+            activeSpeechTrack?.let { trk ->
+                runCatching {
+                    if (trk.state == AudioTrack.STATE_INITIALIZED) {
+                        trk.pause()
+                        trk.flush()
+                    }
+                }
             }
         }
         runCatching { tts?.stop() }
@@ -617,7 +622,7 @@ class PriorityAudioRouter(context: Context) {
             AudioFormat.ENCODING_PCM_16BIT,
         ).coerceAtLeast(4096)
         val chunkSamples = ((decoded.sampleRateHz * channels) / 25).coerceAtLeast(512)
-        val bufferBytes = maxOf(minBuf * 2, chunkSamples * 2 * 3)
+        val bufferBytes = maxOf(minBuf * 3, chunkSamples * 2 * 4)
 
         var track: AudioTrack? = null
         try {
@@ -635,11 +640,29 @@ class PriorityAudioRouter(context: Context) {
                 .build()
             if (track.state != AudioTrack.STATE_INITIALIZED) return
 
-            activeSpeechTrack = track
-            track.play()
+            synchronized(speechTrackLock) {
+                activeSpeechTrack = track
+            }
 
+            // Pre-fill the AudioTrack buffer BEFORE track.play() so AudioFlinger never
+            // hits a startup underrun on the first 1-2 mixer cycles when overlapping alerts fire.
             var offset = 0
             var preempted = false
+            val prefillTarget = computePrefillSampleCount(boosted.size, bufferBytes, channels)
+            while (offset < prefillTarget) {
+                if (speechGeneration.get() != gen || muted || audioSettings.masterMuted) {
+                    preempted = true
+                    break
+                }
+                val count = min(chunkSamples, prefillTarget - offset)
+                val written = track.write(boosted, offset, count, AudioTrack.WRITE_NON_BLOCKING)
+                if (written <= 0) break
+                offset += written
+            }
+            if (preempted) return
+
+            track.play()
+
             while (offset < boosted.size) {
                 if (speechGeneration.get() != gen || muted || audioSettings.masterMuted) {
                     preempted = true
@@ -670,11 +693,13 @@ class PriorityAudioRouter(context: Context) {
         } catch (_: Throwable) {
             // Best-effort playback; never crash caller
         } finally {
-            if (activeSpeechTrack === track) {
-                activeSpeechTrack = null
+            synchronized(speechTrackLock) {
+                if (activeSpeechTrack === track) {
+                    activeSpeechTrack = null
+                }
+                runCatching { track?.stop() }
+                runCatching { track?.release() }
             }
-            runCatching { track?.stop() }
-            runCatching { track?.release() }
         }
     }
 
@@ -769,10 +794,16 @@ class PriorityAudioRouter(context: Context) {
     private fun playPcmTones(segments: List<ToneSegment>, attrs: AudioAttributes) {
         if (segments.isEmpty()) return
         val sampleRate = 22_050
-        val pcm = synthesizePcm(segments, sampleRate)
-        if (pcm.isEmpty()) return
+        val rawPcm = synthesizePcm(segments, sampleRate)
+        if (rawPcm.isEmpty()) return
 
         runCatching {
+            val minBuf = AudioTrack.getMinBufferSize(
+                sampleRate,
+                AudioFormat.CHANNEL_OUT_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+            ).coerceAtLeast(2048)
+            val pcm = padStaticToneTail(rawPcm, sampleRate, minBuf)
             val track = AudioTrack.Builder()
                 .setAudioAttributes(attrs)
                 .setAudioFormat(
@@ -785,12 +816,25 @@ class PriorityAudioRouter(context: Context) {
                 .setBufferSizeInBytes(pcm.size * 2)
                 .setTransferMode(AudioTrack.MODE_STATIC)
                 .build()
-            track.write(pcm, 0, pcm.size)
-            track.play()
-            val totalMs = (pcm.size * 1000L) / sampleRate
-            Thread.sleep((totalMs + 25L).coerceAtMost(1_500L))
-            track.stop()
-            track.release()
+            if (track.state != AudioTrack.STATE_INITIALIZED) {
+                track.release()
+                return
+            }
+            try {
+                track.write(pcm, 0, pcm.size)
+                track.play()
+                val totalMs = (pcm.size * 1000L) / sampleRate
+                val deadlineMs = System.currentTimeMillis() + (totalMs + 160L).coerceAtMost(1_800L)
+                val targetHead = (pcm.size - (sampleRate / 100)).coerceAtLeast(1)
+                while (System.currentTimeMillis() < deadlineMs) {
+                    val head = runCatching { track.playbackHeadPosition }.getOrDefault(pcm.size)
+                    if (head >= targetHead) break
+                    Thread.sleep(15L)
+                }
+            } finally {
+                runCatching { track.stop() }
+                runCatching { track.release() }
+            }
         }
     }
 
@@ -798,6 +842,24 @@ class PriorityAudioRouter(context: Context) {
         private const val NAV_CHANNEL_WARMUP_MS = 65L
         private const val SYNTH_TIMEOUT_MS = 2_500L
         private const val MAX_CACHED_PHRASES = 24
+
+        /** Computes frame-aligned PCM16 sample count to pre-fill into a MODE_STREAM AudioTrack before play(). */
+        internal fun computePrefillSampleCount(totalSamples: Int, bufferBytes: Int, channels: Int): Int {
+            if (totalSamples <= 0 || bufferBytes <= 0) return 0
+            val ch = channels.coerceIn(1, 2)
+            val bufSamples = (bufferBytes / 2)
+            val raw = min(totalSamples, bufSamples)
+            return raw - (raw % ch)
+        }
+
+        /** Pads a MODE_STATIC tone buffer with >=25 ms clean silence and ensures >= minBufferBytes. */
+        internal fun padStaticToneTail(pcm: ShortArray, sampleRate: Int, minBufferBytes: Int): ShortArray {
+            if (pcm.isEmpty()) return pcm
+            val tailSamples = (sampleRate / 40).coerceAtLeast(256) // 25 ms clean silent tail
+            val minSamples = (minBufferBytes + 1) / 2
+            val targetSize = maxOf(pcm.size + tailSamples, minSamples)
+            return pcm.copyOf(targetSize)
+        }
 
         /** Synthesizes click-free cosine-enveloped 16-bit PCM tone sequence. */
         fun synthesizePcm(segments: List<ToneSegment>, sampleRate: Int = 22_050): ShortArray {

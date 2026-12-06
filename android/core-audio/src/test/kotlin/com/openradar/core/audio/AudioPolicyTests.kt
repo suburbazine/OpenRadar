@@ -137,6 +137,23 @@ class AudioPolicyTests {
         assertTrue(plan!!.tones.all { it.gain in 0.08f..0.95f })
     }
 
+    @Test
+    fun audioTrackPrefillAndStaticTail_preventStartupAndShortToneUnderruns() {
+        // Stereo prefill aligns to 2-sample frame boundary and caps at buffer capacity
+        assertEquals(4096, PriorityAudioRouter.computePrefillSampleCount(totalSamples = 48_000, bufferBytes = 8192, channels = 2))
+        assertEquals(1000, PriorityAudioRouter.computePrefillSampleCount(totalSamples = 1001, bufferBytes = 8192, channels = 2))
+        assertEquals(0, PriorityAudioRouter.computePrefillSampleCount(totalSamples = 0, bufferBytes = 8192, channels = 1))
+
+        // Short 40ms radar beep padded cleanly with >=25ms silent tail and >= minBufferBytes
+        val shortBeep = ShortArray(882) { 4000 }
+        val padded = PriorityAudioRouter.padStaticToneTail(shortBeep, sampleRate = 22_050, minBufferBytes = 3584)
+        assertTrue("Padded size (${padded.size * 2} B) must meet minBufferBytes", padded.size * 2 >= 3584)
+        assertTrue("Padded size must include >=25ms silent tail", padded.size >= shortBeep.size + 551)
+        assertEquals(4000.toShort(), padded[881])
+        assertEquals(0.toShort(), padded[882])
+        assertEquals(0.toShort(), padded.last())
+    }
+
     private fun activeRms(samples: ShortArray): Double {
         var sumSq = 0.0
         var count = 0
