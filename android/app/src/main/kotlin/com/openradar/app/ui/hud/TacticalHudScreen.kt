@@ -41,28 +41,44 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Campaign
+import androidx.compose.material.icons.filled.CarCrash
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Flag
+import androidx.compose.material.icons.filled.Flight
 import androidx.compose.material.icons.filled.ForkLeft
 import androidx.compose.material.icons.filled.ForkRight
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.LocalPolice
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Merge
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Navigation
+import androidx.compose.material.icons.filled.Pets
+import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Place
+import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.RampLeft
 import androidx.compose.material.icons.filled.RampRight
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.RoundaboutLeft
 import androidx.compose.material.icons.filled.Route
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Straight
+import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Terrain
 import androidx.compose.material.icons.filled.ThumbDown
 import androidx.compose.material.icons.filled.ThumbUp
@@ -73,6 +89,7 @@ import androidx.compose.material.icons.filled.TurnSharpRight
 import androidx.compose.material.icons.filled.TurnSlightLeft
 import androidx.compose.material.icons.filled.TurnSlightRight
 import androidx.compose.material.icons.filled.UTurnLeft
+import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material.icons.filled.WaterDrop
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -104,6 +121,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -114,6 +132,7 @@ import com.openradar.app.ui.map.RallyTurnArrowRenderer
 import com.openradar.app.ui.obsidian.Obsidian
 import com.openradar.app.ui.settings.ObsidianSettingsStudio
 import com.openradar.app.voice.VoiceListenMode
+import com.openradar.app.voice.VoiceListenerState
 import com.openradar.core.data.sabre.SabrePluginState
 import com.openradar.core.data.sabre.SabreReportType
 import com.openradar.core.data.update.UpdateState
@@ -141,6 +160,8 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import com.openradar.core.engine.viewport.HudLayoutMode
 import com.openradar.core.engine.viewport.ViewportCenteringSolver
+import com.openradar.core.radar.DetectorConnectionState
+import com.openradar.core.radar.DetectorStatus
 import com.openradar.core.radar.RadarBand
 import com.openradar.core.radar.RadarBogey
 import com.openradar.core.radar.RadarDirection
@@ -277,13 +298,27 @@ fun TacticalHudScreen(
             modifier = Modifier.fillMaxSize(),
         )
 
+        // Active spatial threats (strictly in-path — never notify behind or off-path!)
+        val maxThreatBadges = if (navigationState.isActive) 2 else 3
+        val spatialThreats = engineState.activeThreats
+            .filter { it.kind != ThreatKind.RADAR && it.kind != ThreatKind.LASER && !it.acknowledged && it.inPathOfTravel }
+            .take(maxThreatBadges)
+
         // 2. Adaptive Tactical HUD Chrome
         when (layoutSpec.mode) {
             HudLayoutMode.SIDE_RAIL_LEFT -> {
                 LeftTacticalSideRail(
                     state = engineState,
+                    detectorStatus = detectorStatus,
+                    navigationState = navigationState,
+                    spatialThreats = spatialThreats,
                     rallyState = rallyState,
                     rallyEnabled = settings.rally.enabled,
+                    sabreEnabled = settings.sabre.enabled,
+                    sabreState = sabreState,
+                    voiceState = voiceState,
+                    activeSabreToast = activeSabreToast,
+                    updateState = updateState,
                     railWidthDp = layoutSpec.railWidthDp,
                     dense = layoutSpec.denseTypography,
                     topClearanceDp = settings.display.topLeftOverlayClearanceDp,
@@ -291,6 +326,15 @@ fun TacticalHudScreen(
                     severeOffset = settings.display.speedingAlertOffsetMph,
                     speedLimitPosition = settings.display.speedLimitPosition,
                     showStreet = settings.display.showStreetName,
+                    onMuteDetector = controller::muteDetector,
+                    onLockoutBogey = { controller.lockoutPrimaryBogey() },
+                    onCancelNav = controller::cancelNavigation,
+                    onAcknowledgeThreat = controller::acknowledgeThreat,
+                    onConfirmThreat = controller::confirmSabreAlert,
+                    onDiscardThreat = controller::discardSabreAlert,
+                    onOpenReport = { showSabreReportDialog = true },
+                    onTriggerVoice = onTriggerVoiceCommand,
+                    onInstallUpdate = controller::installReadyUpdate,
                     onToggleMute = controller::toggleMute,
                     onToggleRally = controller::toggleRallyCopilot,
                     onToggleTheme = controller::toggleDarkTheme,
@@ -384,58 +428,54 @@ fun TacticalHudScreen(
             }
         }
 
-        // 3. Live Uniden/V1G2 Bogey Banner + Multi-Alert Badge Stack (1–5 severity dots + tap-to-acknowledge!)
-        val leftPad = if (layoutSpec.mode == HudLayoutMode.SIDE_RAIL_LEFT) {
-            (layoutSpec.railWidthDp + 12f).dp
-        } else 10.dp
-        val topPad = if (layoutSpec.mode == HudLayoutMode.BOTTOM_CARD) 56.dp else 8.dp
+        // 3. Map-Floating Bogey / Nav / Alert Stack (portrait & ultra-compact modes ONLY; SIDE_RAIL_LEFT hosts all cards inside the rail)
+        if (layoutSpec.mode != HudLayoutMode.SIDE_RAIL_LEFT) {
+            val leftPad = 10.dp
+            val topPad = if (layoutSpec.mode == HudLayoutMode.BOTTOM_CARD) 56.dp else 44.dp
 
-        Column(
-            modifier = Modifier
-                .align(Alignment.TopStart)
-                .padding(start = leftPad, top = topPad, end = 52.dp),
-            verticalArrangement = Arrangement.spacedBy(5.dp),
-        ) {
-            val primaryBogey = detectorStatus.activeBogeys.firstOrNull()
-            if (primaryBogey != null) {
-                RadarBogeyBanner(
-                    bogey = primaryBogey,
-                    extraCount = (detectorStatus.activeBogeys.size - 1).coerceAtLeast(0),
-                    onMuteRd = controller::muteDetector,
-                    onLockoutRd = { controller.lockoutPrimaryBogey() },
-                )
-            }
+            Column(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(start = leftPad, top = topPad, end = 52.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                val primaryBogey = detectorStatus.activeBogeys.firstOrNull()
+                if (primaryBogey != null) {
+                    RadarBogeyBanner(
+                        bogey = primaryBogey,
+                        extraCount = (detectorStatus.activeBogeys.size - 1).coerceAtLeast(0),
+                        onMuteRd = controller::muteDetector,
+                        onLockoutRd = { controller.lockoutPrimaryBogey() },
+                    )
+                }
 
-            if (navigationState.isActive || navigationState.isRouting || navigationState.errorMessage != null) {
-                TurnByTurnBanner(
-                    nav = navigationState,
-                    unitMetric = engineState.unitMetric,
-                    onCancel = controller::cancelNavigation,
-                )
-            }
+                if (navigationState.isActive || navigationState.isRouting || navigationState.errorMessage != null) {
+                    TurnByTurnBanner(
+                        nav = navigationState,
+                        unitMetric = engineState.unitMetric,
+                        onCancel = controller::cancelNavigation,
+                    )
+                }
 
-            // Active spatial alert badges (strictly in-path threats — never notify behind or off-path!)
-            val maxThreatBadges = if (navigationState.isActive) 2 else 3
-            val spatialThreats = engineState.activeThreats
-                .filter { it.kind != ThreatKind.RADAR && it.kind != ThreatKind.LASER && !it.acknowledged && it.inPathOfTravel }
-                .take(maxThreatBadges)
-            spatialThreats.forEach { threat ->
-                TacticalAlertBadge(
-                    threat = threat,
-                    onAcknowledge = { controller.acknowledgeThreat(threat.id) },
-                    onConfirm = threat.sabreAlertId?.takeIf { threat.canVote }?.let { alertId ->
-                        { controller.confirmSabreAlert(threat.id, alertId) }
-                    },
-                    onDiscard = threat.sabreAlertId?.takeIf { threat.canVote }?.let { alertId ->
-                        { controller.discardSabreAlert(threat.id, alertId) }
-                    },
-                )
+                spatialThreats.forEach { threat ->
+                    TacticalAlertBadge(
+                        threat = threat,
+                        onAcknowledge = { controller.acknowledgeThreat(threat.id) },
+                        onConfirm = threat.sabreAlertId?.takeIf { threat.canVote }?.let { alertId ->
+                            { controller.confirmSabreAlert(threat.id, alertId) }
+                        },
+                        onDiscard = threat.sabreAlertId?.takeIf { threat.canVote }?.let { alertId ->
+                            { controller.discardSabreAlert(threat.id, alertId) }
+                        },
+                    )
+                }
             }
         }
 
-        // 4. Predictive Risk Score Gauge + WzSabre Quick Report + Optional Toast/Update Pill
-        if (layoutSpec.mode != HudLayoutMode.COMPACT_OVERLAY) {
-            val bottomPad = if (layoutSpec.mode == HudLayoutMode.BOTTOM_CARD) (layoutSpec.bottomCardHeightDp + 14f).dp else 10.dp
+        // 4. Map-Floating Risk / Report / Voice / Toast Strip (portrait BOTTOM_CARD mode ONLY; SIDE_RAIL_LEFT hosts all of these inside the rail)
+        if (layoutSpec.mode == HudLayoutMode.BOTTOM_CARD) {
+            val leftPad = 10.dp
+            val bottomPad = (layoutSpec.bottomCardHeightDp + 14f).dp
             Row(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
@@ -1166,8 +1206,16 @@ private fun rememberSpeedingBorderStyle(tier: SpeedingTier): SpeedingBorderStyle
 @Composable
 private fun LeftTacticalSideRail(
     state: EngineState,
+    detectorStatus: DetectorStatus,
+    navigationState: ActiveNavigationState,
+    spatialThreats: List<MapThreat>,
     rallyState: RallyCopilotState,
     rallyEnabled: Boolean,
+    sabreEnabled: Boolean,
+    sabreState: SabrePluginState,
+    voiceState: VoiceListenerState,
+    activeSabreToast: String?,
+    updateState: UpdateState,
     railWidthDp: Float,
     dense: Boolean,
     topClearanceDp: Int,
@@ -1175,6 +1223,15 @@ private fun LeftTacticalSideRail(
     severeOffset: Int,
     speedLimitPosition: SpeedLimitPosition,
     showStreet: Boolean,
+    onMuteDetector: () -> Unit,
+    onLockoutBogey: () -> Unit,
+    onCancelNav: () -> Unit,
+    onAcknowledgeThreat: (String) -> Unit,
+    onConfirmThreat: (String, String) -> Unit,
+    onDiscardThreat: (String, String) -> Unit,
+    onOpenReport: () -> Unit,
+    onTriggerVoice: () -> Unit,
+    onInstallUpdate: () -> Unit,
     onToggleMute: () -> Unit,
     onToggleRally: () -> Unit,
     onToggleTheme: () -> Unit,
@@ -1207,77 +1264,138 @@ private fun LeftTacticalSideRail(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(start = 8.dp, end = 8.dp, top = (8 + topClearanceDp.coerceIn(0, 80)).dp, bottom = 6.dp),
-            verticalArrangement = Arrangement.SpaceBetween,
+                .padding(
+                    start = 6.dp,
+                    end = 6.dp,
+                    top = (2 + topClearanceDp.coerceIn(0, 80)).dp,
+                    bottom = 5.dp,
+                ),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            // Top Telemetry Header (GPS Lock + Detector Link)
-            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            // Zone 1: Ultra-Clean Icon-First Status Bar (GPS · Radar/Volts · Risk)
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Row(
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    GpsHealthDot(state.health)
-                    Text(
-                        text = formatGpsBadge(state),
-                        color = TextPrimary,
-                        fontSize = if (dense) 11.sp else 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        GpsHealthDot(state.health, sizeDp = 7.dp)
+                        Text(
+                            text = TacticalRailFormatter.formatCompactGps(state.health, state.gpsRateHz),
+                            color = TextPrimary,
+                            fontSize = if (dense) 9.5.sp else 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                        )
+                    }
+
+                    val detectorTint = when (detectorStatus.connectionState) {
+                        DetectorConnectionState.CONNECTED -> AccentCyan
+                        DetectorConnectionState.SCANNING, DetectorConnectionState.CONNECTING -> AccentAmber
+                        DetectorConnectionState.DISCONNECTED -> TextMuted.copy(alpha = 0.55f)
+                    }
+                    val voltageText = TacticalRailFormatter.formatCompactVoltage(detectorStatus)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Sensors,
+                            contentDescription = detectorStatus.displayName,
+                            tint = detectorTint,
+                            modifier = Modifier.size(13.dp),
+                        )
+                        if (voltageText != null) {
+                            Text(
+                                text = voltageText,
+                                color = detectorTint,
+                                fontSize = if (dense) 9.5.sp else 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+
+                    if (state.showRiskScoreGauge) {
+                        val riskColor = when {
+                            state.riskScore >= 7.0 -> AccentRed
+                            state.riskScore >= 4.0 -> AccentAmber
+                            else -> AccentGreen
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Shield,
+                                contentDescription = "Risk ${state.riskLabel}",
+                                tint = riskColor,
+                                modifier = Modifier.size(12.dp),
+                            )
+                            Text(
+                                text = TacticalRailFormatter.formatCompactRisk(state.riskScore),
+                                color = riskColor,
+                                fontSize = if (dense) 9.5.sp else 10.sp,
+                                fontWeight = FontWeight.Black,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 1,
+                            )
+                        }
+                    }
                 }
-                Text(
-                    text = state.detectorLabel,
-                    color = if (state.detectorConnected) AccentCyan else TextMuted,
-                    fontSize = 10.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                HorizontalDivider(color = PanelBorder.copy(alpha = 0.7f), modifier = Modifier.padding(top = 3.dp))
+                HorizontalDivider(color = PanelBorder.copy(alpha = 0.7f))
             }
 
-            // Center Speed + Tucked Speed Limit Pod (fills left rail cleanly with zero wasted space)
+            // Zone 2: Fixed Compact Horizontal Speed + Limit Pod
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .padding(vertical = 6.dp),
+                modifier = Modifier.fillMaxWidth(),
             ) {
                 Surface(
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(10.dp),
                     color = pulseStyle.podBg,
                     border = pulseStyle.podBorder,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(if (dense) 6.dp else 8.dp),
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 6.dp, vertical = if (dense) 8.dp else 10.dp),
+                            .padding(horizontal = 8.dp, vertical = if (dense) 5.dp else 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         val speedBlock: @Composable () -> Unit = {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Column(
+                                horizontalAlignment = if (speedLimitPosition == SpeedLimitPosition.ABOVE) {
+                                    Alignment.End
+                                } else {
+                                    Alignment.Start
+                                },
+                            ) {
                                 Text(
                                     text = "$speed",
                                     color = pulseStyle.speedColor,
-                                    fontSize = if (dense) 44.sp else 54.sp,
+                                    fontSize = if (dense) 32.sp else 38.sp,
                                     fontWeight = FontWeight.Black,
                                     fontFamily = FontFamily.Monospace,
-                                    lineHeight = if (dense) 44.sp else 54.sp,
+                                    lineHeight = if (dense) 32.sp else 38.sp,
                                 )
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                                 ) {
                                     Text(
                                         text = if (state.unitMetric) "KM/H" else "MPH",
                                         color = pulseStyle.accentColor ?: TextMuted,
-                                        fontSize = 10.5.sp,
+                                        fontSize = 9.sp,
                                         fontWeight = FontWeight.Bold,
-                                        letterSpacing = 0.8.sp,
+                                        letterSpacing = 0.6.sp,
                                     )
                                     if (speedingTier != SpeedingTier.NONE && overDelta > 0) {
                                         val deltaAccent = pulseStyle.accentColor ?: AccentRed
@@ -1286,12 +1404,12 @@ private fun LeftTacticalSideRail(
                                                 .clip(RoundedCornerShape(4.dp))
                                                 .background(deltaAccent.copy(alpha = 0.22f))
                                                 .border(1.dp, deltaAccent.copy(alpha = 0.85f), RoundedCornerShape(4.dp))
-                                                .padding(horizontal = 5.dp, vertical = 1.dp),
+                                                .padding(horizontal = 4.dp, vertical = 0.5.dp),
                                         ) {
                                             Text(
                                                 text = "+$overDelta",
                                                 color = deltaAccent,
-                                                fontSize = 10.sp,
+                                                fontSize = 9.sp,
                                                 fontWeight = FontWeight.Black,
                                                 fontFamily = FontFamily.Monospace,
                                             )
@@ -1302,7 +1420,7 @@ private fun LeftTacticalSideRail(
                         }
 
                         val limitBlock: @Composable () -> Unit = {
-                            PslSignCard(
+                            CompactPslSign(
                                 limitValue = psl,
                                 dense = dense,
                                 speedingTier = speedingTier,
@@ -1319,40 +1437,212 @@ private fun LeftTacticalSideRail(
                     }
                 }
 
-                if (showStreet && !state.currentStreetName.isNullOrBlank()) {
-                    Spacer(Modifier.height(5.dp))
+                // Only show road subtitle when Navigation isn't already displaying the active road
+                val compactStreet = remember(state.currentStreetName) {
+                    state.currentStreetName?.let { TacticalRailFormatter.formatCompactRoad(it) }.orEmpty()
+                }
+                if (showStreet && compactStreet.isNotBlank() && !navigationState.isActive) {
                     Text(
-                        text = state.currentStreetName!!,
+                        text = compactStreet,
                         color = TextMuted,
-                        fontSize = 10.5.sp,
+                        fontSize = 9.5.sp,
                         fontWeight = FontWeight.Medium,
                         textAlign = TextAlign.Center,
-                        maxLines = 2,
+                        maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        lineHeight = 13.sp,
-                    )
-                }
-
-                if (rallyState.active) {
-                    Spacer(Modifier.height(6.dp))
-                    RallyTurnArrowStrip(
-                        rally = rallyState,
-                        currentSpeedMph = state.pose?.speedMph ?: 0.0,
-                        compact = dense,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 2.dp),
                     )
                 }
             }
 
-            // Bottom Quick Controls (Mute · Rally Co-Pilot · Theme · Settings)
-            Column {
-                HorizontalDivider(color = PanelBorder.copy(alpha = 0.7f), modifier = Modifier.padding(bottom = 3.dp))
+            // Zone 3: In-Rail Tactical Card Stack (Bogey · Turn-by-Turn · Alerts · Rally · Voice/Toast/Update)
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                val primaryBogey = detectorStatus.activeBogeys.firstOrNull()
+                if (primaryBogey != null) {
+                    RailBogeyCard(
+                        bogey = primaryBogey,
+                        extraCount = (detectorStatus.activeBogeys.size - 1).coerceAtLeast(0),
+                        onMuteRd = onMuteDetector,
+                        onLockoutRd = onLockoutBogey,
+                    )
+                }
+
+                if (navigationState.isActive || navigationState.isRouting || navigationState.errorMessage != null) {
+                    RailNavCard(
+                        nav = navigationState,
+                        unitMetric = state.unitMetric,
+                        onCancel = onCancelNav,
+                    )
+                }
+
+                spatialThreats.forEach { threat ->
+                    RailThreatCard(
+                        threat = threat,
+                        unitMetric = state.unitMetric,
+                        onAcknowledge = { onAcknowledgeThreat(threat.id) },
+                        onConfirm = threat.sabreAlertId?.takeIf { threat.canVote }?.let { alertId ->
+                            { onConfirmThreat(threat.id, alertId) }
+                        },
+                        onDiscard = threat.sabreAlertId?.takeIf { threat.canVote }?.let { alertId ->
+                            { onDiscardThreat(threat.id, alertId) }
+                        },
+                    )
+                }
+
+                if (rallyState.active) {
+                    Box(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        RallyTurnArrowStrip(
+                            rally = rallyState,
+                            currentSpeedMph = state.pose?.speedMph ?: 0.0,
+                            compact = true,
+                        )
+                    }
+                }
+
+                if (voiceState.mode == VoiceListenMode.AWAITING_COMMAND) {
+                    Surface(
+                        onClick = onTriggerVoice,
+                        shape = RoundedCornerShape(8.dp),
+                        color = Color(0xEE072433),
+                        border = BorderStroke(1.dp, AccentCyan),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Icon(Icons.Default.Mic, null, tint = AccentCyan, modifier = Modifier.size(13.dp))
+                            Text(
+                                text = "Listening...",
+                                color = AccentCyan,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+
+                activeSabreToast?.let { msg ->
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = Color(0xEE0B1D16),
+                        border = BorderStroke(1.dp, AccentGreen.copy(alpha = 0.8f)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Icon(Icons.Default.CheckCircle, null, tint = AccentGreen, modifier = Modifier.size(12.dp))
+                            Text(
+                                text = msg,
+                                color = AccentGreen,
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+
+                val readyUpd = updateState as? UpdateState.ReadyToInstall
+                if (readyUpd != null && activeSabreToast == null) {
+                    Surface(
+                        onClick = onInstallUpdate,
+                        shape = RoundedCornerShape(8.dp),
+                        color = Color(0xEE071E26),
+                        border = BorderStroke(1.1.dp, AccentCyan),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Icon(Icons.Default.SystemUpdate, null, tint = AccentCyan, modifier = Modifier.size(13.dp))
+                            Text(
+                                text = readyUpd.release.tagName,
+                                color = AccentCyan,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Zone 4: Icon-Only 2x3 Tactical Control Dock (zero text labels, generous touch targets)
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                HorizontalDivider(color = PanelBorder.copy(alpha = 0.7f))
+                val btnH = if (dense) 27.dp else 30.dp
+                val iconSz = if (dense) 15.dp else 17.dp
+                val voiceAwaiting = voiceState.mode == VoiceListenMode.AWAITING_COMMAND
+                val voiceStandby = voiceState.mode == VoiceListenMode.WAKE_STANDBY
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    val iconBtnDp = if (dense) 30.dp else 32.dp
-                    val iconSz = if (dense) 16.dp else 18.dp
-                    IconButton(onClick = onToggleMute, modifier = Modifier.size(iconBtnDp)) {
+                    if (sabreEnabled) {
+                        RailDockIconTile(
+                            onClick = onOpenReport,
+                            heightDp = btnH,
+                            active = sabreState.isConnected,
+                            accent = Color(0xFFF97316),
+                            badgeDotColor = if (sabreState.isConnected) AccentGreen else null,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Campaign,
+                                contentDescription = "Report via WzSabre",
+                                tint = if (sabreState.isInstalled) Color(0xFFF97316) else TextMuted,
+                                modifier = Modifier.size(iconSz),
+                            )
+                        }
+                    }
+                    RailDockIconTile(
+                        onClick = onTriggerVoice,
+                        heightDp = btnH,
+                        active = voiceAwaiting || voiceStandby,
+                        accent = if (voiceAwaiting) AccentCyan else AccentGreen,
+                        badgeDotColor = if (voiceStandby && !voiceAwaiting) AccentGreen else null,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Mic,
+                            contentDescription = "Voice Command",
+                            tint = when {
+                                voiceAwaiting -> AccentCyan
+                                voiceStandby -> AccentGreen
+                                else -> TextPrimary
+                            },
+                            modifier = Modifier.size(iconSz),
+                        )
+                    }
+                    RailDockIconTile(
+                        onClick = onToggleMute,
+                        heightDp = btnH,
+                        active = state.audioMuted,
+                        accent = AccentAmber,
+                        modifier = Modifier.weight(1f),
+                    ) {
                         Icon(
                             imageVector = if (state.audioMuted) {
                                 Icons.AutoMirrored.Filled.VolumeOff
@@ -1364,17 +1654,18 @@ private fun LeftTacticalSideRail(
                             modifier = Modifier.size(iconSz),
                         )
                     }
-                    IconButton(
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    RailDockIconTile(
                         onClick = onToggleRally,
-                        modifier = Modifier
-                            .size(iconBtnDp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (rallyEnabled) AccentAmber.copy(alpha = 0.22f) else Color.Transparent)
-                            .border(
-                                width = if (rallyEnabled) 1.dp else 0.dp,
-                                color = if (rallyEnabled) AccentAmber.copy(alpha = 0.85f) else Color.Transparent,
-                                shape = RoundedCornerShape(8.dp),
-                            ),
+                        heightDp = btnH,
+                        active = rallyEnabled,
+                        accent = AccentAmber,
+                        modifier = Modifier.weight(1f),
                     ) {
                         Icon(
                             imageVector = Icons.Default.Route,
@@ -1383,7 +1674,13 @@ private fun LeftTacticalSideRail(
                             modifier = Modifier.size(iconSz),
                         )
                     }
-                    IconButton(onClick = onToggleTheme, modifier = Modifier.size(iconBtnDp)) {
+                    RailDockIconTile(
+                        onClick = onToggleTheme,
+                        heightDp = btnH,
+                        active = false,
+                        accent = AccentCyan,
+                        modifier = Modifier.weight(1f),
+                    ) {
                         Icon(
                             imageVector = if (state.darkTheme) Icons.Default.LightMode else Icons.Default.DarkMode,
                             contentDescription = "Theme",
@@ -1391,7 +1688,13 @@ private fun LeftTacticalSideRail(
                             modifier = Modifier.size(iconSz),
                         )
                     }
-                    IconButton(onClick = onOpenSettings, modifier = Modifier.size(iconBtnDp)) {
+                    RailDockIconTile(
+                        onClick = onOpenSettings,
+                        heightDp = btnH,
+                        active = false,
+                        accent = AccentCyan,
+                        modifier = Modifier.weight(1f),
+                    ) {
                         Icon(
                             imageVector = Icons.Default.Settings,
                             contentDescription = "Settings Studio",
@@ -1403,6 +1706,582 @@ private fun LeftTacticalSideRail(
             }
         }
     }
+}
+
+@Composable
+private fun RailDockIconTile(
+    onClick: () -> Unit,
+    heightDp: Dp,
+    active: Boolean,
+    accent: Color,
+    badgeDotColor: Color? = null,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(8.dp),
+        color = if (active) accent.copy(alpha = 0.16f) else Color(0x990E1726),
+        border = BorderStroke(
+            width = if (active) 1.dp else 0.8.dp,
+            color = if (active) accent.copy(alpha = 0.8f) else PanelBorder.copy(alpha = 0.85f),
+        ),
+        modifier = modifier.height(heightDp),
+    ) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            content()
+            if (badgeDotColor != null) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 3.dp, end = 4.dp)
+                        .size(5.dp)
+                        .clip(CircleShape)
+                        .background(badgeDotColor),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CompactPslSign(
+    limitValue: Int?,
+    dense: Boolean,
+    speedingTier: SpeedingTier,
+) {
+    val boxW = if (dense) 42.dp else 48.dp
+    val boxH = if (dense) 36.dp else 42.dp
+    if (limitValue == null) {
+        Box(
+            modifier = Modifier
+                .width(boxW)
+                .height(boxH)
+                .clip(RoundedCornerShape(7.dp))
+                .background(Color(0xFF0A101C))
+                .border(1.dp, PanelBorder, RoundedCornerShape(7.dp)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = "--",
+                color = TextMuted.copy(alpha = 0.65f),
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+            )
+        }
+        return
+    }
+
+    val outerRingColor = when (speedingTier) {
+        SpeedingTier.SEVERE_RED -> AccentRed
+        SpeedingTier.CAUTION_YELLOW -> AccentYellow
+        SpeedingTier.NONE -> Color(0xFF334155)
+    }
+    Box(
+        modifier = Modifier
+            .width(boxW)
+            .height(boxH)
+            .clip(RoundedCornerShape(7.dp))
+            .background(Color(0xFFF8FAFC))
+            .border(
+                width = if (speedingTier == SpeedingTier.NONE) 1.2.dp else 2.dp,
+                color = outerRingColor,
+                shape = RoundedCornerShape(7.dp),
+            )
+            .padding(2.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .clip(RoundedCornerShape(5.dp))
+                .border(1.5.dp, Color(0xFF0F172A), RoundedCornerShape(5.dp)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = "$limitValue",
+                color = Color(0xFF020617),
+                fontSize = if (dense) 18.sp else 21.sp,
+                fontWeight = FontWeight.Black,
+                fontFamily = FontFamily.Monospace,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+@Composable
+private fun RailBogeyCard(
+    bogey: RadarBogey,
+    extraCount: Int,
+    onMuteRd: () -> Unit,
+    onLockoutRd: () -> Unit,
+) {
+    val accent = when {
+        bogey.muted -> TextMuted
+        bogey.band == RadarBand.LASER || bogey.band == RadarBand.KA || bogey.band == RadarBand.KA_POP -> AccentRed
+        bogey.band == RadarBand.K || bogey.band == RadarBand.MRCD || bogey.band == RadarBand.MRCT -> AccentAmber
+        else -> AccentCyan
+    }
+    val dirIcon = when (bogey.direction) {
+        RadarDirection.FRONT -> Icons.Default.ArrowUpward
+        RadarDirection.SIDE -> Icons.Default.SwapHoriz
+        RadarDirection.REAR -> Icons.Default.ArrowDownward
+        RadarDirection.UNKNOWN -> Icons.Default.Radar
+    }
+
+    Surface(
+        shape = RoundedCornerShape(9.dp),
+        color = Color(0xEE111827),
+        border = BorderStroke(1.3.dp, accent),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(
+                        imageVector = dirIcon,
+                        contentDescription = bogey.direction.name,
+                        tint = accent,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = TacticalRailFormatter.formatCompactBogey(bogey),
+                        color = accent,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Black,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (extraCount > 0) {
+                        Text(
+                            text = "+$extraCount",
+                            color = AccentAmber,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Black,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .size(width = 24.dp, height = 22.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (bogey.muted) AccentAmber.copy(alpha = 0.22f) else Color(0x991E293B))
+                            .border(0.8.dp, if (bogey.muted) AccentAmber else PanelBorder, RoundedCornerShape(6.dp))
+                            .clickable(onClick = onMuteRd),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.VolumeOff,
+                            contentDescription = "Mute Detector",
+                            tint = if (bogey.muted) AccentAmber else TextPrimary,
+                            modifier = Modifier.size(13.dp),
+                        )
+                    }
+                    if (bogey.band != RadarBand.LASER) {
+                        Box(
+                            modifier = Modifier
+                                .size(width = 24.dp, height = 22.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (bogey.lockedOut) AccentAmber.copy(alpha = 0.28f) else Color(0x991E293B))
+                                .border(0.8.dp, AccentAmber.copy(alpha = 0.75f), RoundedCornerShape(6.dp))
+                                .clickable(onClick = onLockoutRd),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                Icons.Default.Lock,
+                                contentDescription = "Lockout Signal",
+                                tint = AccentAmber,
+                                modifier = Modifier.size(12.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Full-width 8-segment hardware signal bar
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                for (i in 0 until 8) {
+                    val filled = i < bogey.signalStrength
+                    val segColor = when {
+                        !filled -> Color(0xFF1E293B)
+                        i >= 6 -> AccentRed
+                        i >= 3 -> AccentAmber
+                        else -> AccentGreen
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(segColor),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RailNavCard(
+    nav: ActiveNavigationState,
+    unitMetric: Boolean,
+    onCancel: () -> Unit,
+) {
+    if (nav.isRouting) {
+        Surface(
+            shape = RoundedCornerShape(9.dp),
+            color = Color(0xEE071A26),
+            border = BorderStroke(1.1.dp, AccentCyan),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 7.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(Icons.Default.Navigation, null, tint = AccentCyan, modifier = Modifier.size(15.dp))
+                Text(
+                    text = "Routing...",
+                    color = TextPrimary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                )
+            }
+        }
+        return
+    }
+
+    val errMsg = nav.errorMessage
+    if (errMsg != null && !nav.isActive) {
+        Surface(
+            shape = RoundedCornerShape(9.dp),
+            color = Color(0xEE220C0E),
+            border = BorderStroke(1.dp, AccentRed),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Icon(Icons.Default.WarningAmber, null, tint = AccentRed, modifier = Modifier.size(14.dp))
+                Text(
+                    text = errMsg,
+                    color = AccentRed,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(onClick = onCancel, modifier = Modifier.size(20.dp)) {
+                    Icon(Icons.Default.Close, "Dismiss", tint = TextMuted, modifier = Modifier.size(13.dp))
+                }
+            }
+        }
+        return
+    }
+
+    val step = nav.currentStep ?: return
+    val distText = NavigationGuidanceEngine.formatDisplayDistance(nav.distanceToManeuverMeters, unitMetric)
+    val remDistText = NavigationGuidanceEngine.formatDisplayDistance(nav.remainingRouteMeters, unitMetric)
+    val remTimeText = TacticalRailFormatter.formatCompactDuration(nav.remainingDurationSeconds)
+    val etaText = TacticalRailFormatter.formatCompactEta(nav.etaEpochMs)
+    val roadLabel = TacticalRailFormatter.formatCompactRoad(step.roadName, step.instruction)
+
+    Surface(
+        shape = RoundedCornerShape(9.dp),
+        color = Color(0xEE081523),
+        border = BorderStroke(1.2.dp, if (nav.offRoute) AccentAmber else AccentCyan),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(26.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(AccentCyan.copy(alpha = 0.18f))
+                        .border(1.dp, AccentCyan.copy(alpha = 0.65f), RoundedCornerShape(6.dp)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = maneuverIconFor(step.maneuver),
+                        contentDescription = step.instruction,
+                        tint = AccentCyan,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(
+                        text = distText,
+                        color = AccentCyan,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Black,
+                        maxLines = 1,
+                    )
+                    if (nav.offRoute) {
+                        Icon(
+                            imageVector = Icons.Default.Refresh,
+                            contentDescription = "Rerouting",
+                            tint = AccentAmber,
+                            modifier = Modifier.size(13.dp),
+                        )
+                    }
+                }
+
+                IconButton(onClick = onCancel, modifier = Modifier.size(22.dp)) {
+                    Icon(Icons.Default.Close, "End Navigation", tint = TextMuted, modifier = Modifier.size(14.dp))
+                }
+            }
+
+            if (roadLabel.isNotBlank()) {
+                Text(
+                    text = roadLabel,
+                    color = TextPrimary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            // Compact trip footer: remaining time/distance + [Flag] ETA
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "$remTimeText · $remDistText",
+                    color = AccentGreen,
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (etaText.isNotBlank()) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Flag,
+                            contentDescription = "ETA",
+                            tint = TextMuted,
+                            modifier = Modifier.size(10.dp),
+                        )
+                        Text(
+                            text = etaText,
+                            color = TextMuted,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+
+            // Show upcoming next turn preview only when approaching the current maneuver (< 1 mile)
+            val next = nav.nextStep
+            if (next != null && nav.distanceToManeuverMeters < 1_600.0) {
+                val nextRoad = TacticalRailFormatter.formatCompactRoad(next.roadName, next.instruction)
+                if (nextRoad.isNotBlank()) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = maneuverIconFor(next.maneuver),
+                            contentDescription = next.instruction,
+                            tint = TextMuted,
+                            modifier = Modifier.size(11.dp),
+                        )
+                        Text(
+                            text = nextRoad,
+                            color = TextMuted,
+                            fontSize = 9.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RailThreatCard(
+    threat: MapThreat,
+    unitMetric: Boolean,
+    onAcknowledge: () -> Unit,
+    onConfirm: (() -> Unit)? = null,
+    onDiscard: (() -> Unit)? = null,
+) {
+    val accent = when (threat.severity) {
+        ThreatSeverity.CRITICAL -> AccentRed
+        ThreatSeverity.HIGH -> Color(0xFFF97316)
+        ThreatSeverity.MEDIUM -> Color(0xFFFACC15)
+        ThreatSeverity.ADVISORY -> AccentCyan
+    }
+    val distText = if (threat.distanceMeters > 0.0) {
+        NavigationGuidanceEngine.formatDisplayDistance(threat.distanceMeters, unitMetric)
+    } else ""
+    val metaText = TacticalRailFormatter.formatCompactThreatMeta(threat)
+
+    Surface(
+        shape = RoundedCornerShape(9.dp),
+        color = Color(0xE00D1422),
+        border = BorderStroke(1.dp, if (threat.muted) PanelBorder else accent.copy(alpha = 0.75f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onAcknowledge),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Icon(
+                    imageVector = threatIconFor(threat.kind),
+                    contentDescription = threat.kind.name,
+                    tint = if (threat.muted) TextMuted else accent,
+                    modifier = Modifier.size(15.dp),
+                )
+                Text(
+                    text = TacticalRailFormatter.formatCompactThreatTitle(threat),
+                    color = if (threat.muted) TextMuted else TextPrimary,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (distText.isNotBlank()) {
+                    Text(
+                        text = distText,
+                        color = if (threat.muted) TextMuted else accent,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Black,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        for (i in 1..5) {
+                            Box(
+                                modifier = Modifier
+                                    .size(4.dp)
+                                    .clip(CircleShape)
+                                    .background(if (i <= threat.severityDots) accent else Color(0xFF1E293B)),
+                            )
+                        }
+                    }
+                    if (metaText.isNotBlank()) {
+                        Text(
+                            text = metaText,
+                            color = TextMuted,
+                            fontSize = 8.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+
+                if (onConfirm != null && onDiscard != null) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .size(width = 26.dp, height = 22.dp)
+                                .clip(RoundedCornerShape(5.dp))
+                                .background(AccentGreen.copy(alpha = 0.18f))
+                                .border(0.8.dp, AccentGreen.copy(alpha = 0.75f), RoundedCornerShape(5.dp))
+                                .clickable(onClick = onConfirm),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(Icons.Default.ThumbUp, "Still there", tint = AccentGreen, modifier = Modifier.size(12.dp))
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(width = 26.dp, height = 22.dp)
+                                .clip(RoundedCornerShape(5.dp))
+                                .background(AccentRed.copy(alpha = 0.18f))
+                                .border(0.8.dp, AccentRed.copy(alpha = 0.75f), RoundedCornerShape(5.dp))
+                                .clickable(onClick = onDiscard),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(Icons.Default.ThumbDown, "Not there", tint = AccentRed, modifier = Modifier.size(12.dp))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun threatIconFor(kind: ThreatKind) = when (kind) {
+    ThreatKind.POLICE -> Icons.Default.LocalPolice
+    ThreatKind.CAMERA, ThreatKind.ALPR -> Icons.Default.PhotoCamera
+    ThreatKind.AIRCRAFT -> Icons.Default.Flight
+    ThreatKind.ACCIDENT -> Icons.Default.CarCrash
+    ThreatKind.STOPPED_VEHICLE -> Icons.Default.DirectionsCar
+    ThreatKind.ANIMAL -> Icons.Default.Pets
+    ThreatKind.POTHOLE, ThreatKind.OBJECT_ON_ROAD, ThreatKind.HAZARD -> Icons.Default.WarningAmber
+    ThreatKind.RADAR, ThreatKind.LASER -> Icons.Default.Radar
 }
 
 @Composable
@@ -2077,7 +2956,7 @@ private fun SmallMapButton(
 }
 
 @Composable
-private fun GpsHealthDot(health: GpsHealthState) {
+private fun GpsHealthDot(health: GpsHealthState, sizeDp: Dp = 10.dp) {
     val color = when (health) {
         GpsHealthState.RACEBOX_LOCK -> AccentCyan
         GpsHealthState.SYSTEM_LOCK -> AccentGreen
@@ -2086,7 +2965,7 @@ private fun GpsHealthDot(health: GpsHealthState) {
     }
     Box(
         modifier = Modifier
-            .size(10.dp)
+            .size(sizeDp)
             .clip(CircleShape)
             .background(color),
     )
