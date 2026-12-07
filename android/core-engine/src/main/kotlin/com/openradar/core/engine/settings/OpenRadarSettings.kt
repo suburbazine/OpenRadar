@@ -1,5 +1,6 @@
 package com.openradar.core.engine.settings
 
+import com.openradar.core.engine.ar.CommaArSettings
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
@@ -381,6 +382,7 @@ data class OpenRadarSettings(
     val sabre: SabreSettings = SabreSettings(),
     val voice: VoiceSettings = VoiceSettings(),
     val automation: AutomationSettings = AutomationSettings(),
+    val commaAr: CommaArSettings = CommaArSettings(),
     val profiles: List<SettingsProfile> = defaultProfiles(),
 ) {
     companion object {

@@ -1,0 +1,824 @@
+package com.openradar.app.ar
+
+import android.content.Context
+import android.media.MediaCodec
+import android.media.MediaFormat
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.SystemClock
+import android.util.Log
+import android.view.Surface
+import com.openradar.core.engine.ar.ArCameraLens
+import com.openradar.core.engine.ar.CommaArCodec
+import com.openradar.core.engine.ar.CommaArConnectionStatus
+import com.openradar.core.engine.ar.CommaArLinkState
+import com.openradar.core.engine.ar.CommaArSettings
+import com.openradar.core.engine.ar.CommaArTelemetry
+import com.openradar.core.engine.ar.CommaArVideoFrameHeader
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.NetworkInterface
+import java.net.SocketTimeoutException
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
+
+/**
+ * Low-latency Comma AR Link v1 client for OpenRadar.
+ *
+ * Responsibilities:
+ * 1. Zero-config LAN auto-discovery on UDP port 8092 (broadcast + directed Wi-Fi subnet broadcast
+ *    for Starlink 5 GHz / hotspot resilience) plus cached last-known host fast-reconnect.
+ * 2. Persistent OkHttp WebSocket client (`ws://<host>:<port>/ar?cam=...`) carrying 20 Hz calibrated
+ *    3D telemetry JSON, RTT pings, instant camera switching (`set_camera`), and binary `CARV` video frames.
+ * 3. Dedicated-thread Android hardware `MediaCodec` (`video/hevc` + `video/avc`) low-latency decoder
+ *    rendering straight onto an attached [Surface] with automatic H.264 `qcam` fallback if a device
+ *    cannot decode HEVC, plus `frameId`-matched telemetry ring buffer for lockstep AR overlays.
+ */
+class CommaArClient(private val appContext: Context) {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(3, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS) // WebSocket stays open indefinitely
+        .writeTimeout(3, TimeUnit.SECONDS)
+        .pingInterval(15, TimeUnit.SECONDS)
+        .build()
+
+    private val healthClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(2500, TimeUnit.MILLISECONDS)
+        .readTimeout(2500, TimeUnit.MILLISECONDS)
+        .writeTimeout(2500, TimeUnit.MILLISECONDS)
+        .build()
+
+    // Dedicated single-thread executor serializes all MediaCodec & Surface mutations safely
+    private val decoderExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "CommaArDecoder").apply {
+            isDaemon = true
+            priority = Thread.NORM_PRIORITY + 1
+        }
+    }
+
+    private val _state = MutableStateFlow(CommaArLinkState())
+    val state: StateFlow<CommaArLinkState> = _state.asStateFlow()
+
+    @Volatile private var currentSettings: CommaArSettings = CommaArSettings()
+    @Volatile private var running = false
+    @Volatile private var desiredCamera: String = "wide"
+    @Volatile private var lastKnownHost: String? = null
+    @Volatile private var lastKnownWsPort: Int = 8091
+    @Volatile private var activeWebSocket: WebSocket? = null
+    @Volatile private var activeServerCamera: String? = null
+
+    private var connectionLoopJob: Job? = null
+    private var pingLoopJob: Job? = null
+    private val wsConnected = AtomicBoolean(false)
+    private val wsGeneration = AtomicLong(0L)
+
+    // Frame-synced telemetry ring buffer (guarded by telemetryLock)
+    private val telemetryLock = Any()
+    private val telemetryRing = ArrayDeque<CommaArTelemetry>(TELEMETRY_RING_CAPACITY)
+    @Volatile private var latestTelemetry: CommaArTelemetry? = null
+
+    // Hardware MediaCodec decoder state (ONLY accessed on decoderExecutor!)
+    private var outputSurface: Surface? = null
+    private var mediaCodec: MediaCodec? = null
+    private var configuredMime: String? = null
+    private var configuredWidth: Int = 0
+    private var configuredHeight: Int = 0
+    private var configuredSurface: Surface? = null
+    private var awaitingKeyframe: Boolean = true
+    private var lastDecodedFrameId: Long = 0L
+    private var fpsWindowStartMs: Long = 0L
+    private var fpsFrameCount: Int = 0
+    private var currentFps: Float = 0f
+    private var hevcFailedOnDevice: Boolean = false
+
+    fun configure(settings: CommaArSettings, shouldRun: Boolean) {
+        val prev = currentSettings
+        currentSettings = settings
+
+        val targetActive = shouldRun && settings.enabled
+        val connectionParamsChanged = prev.manualHost.trim() != settings.manualHost.trim() ||
+            prev.wsPort != settings.wsPort ||
+            prev.discoveryPort != settings.discoveryPort ||
+            prev.autoDiscover != settings.autoDiscover
+
+        if (!targetActive) {
+            stop()
+            return
+        }
+
+        if (!running) {
+            start()
+        } else if (connectionParamsChanged) {
+            reconnectNow()
+        }
+    }
+
+    fun start() {
+        if (running) return
+        if (!currentSettings.enabled) {
+            _state.value = CommaArLinkState(status = CommaArConnectionStatus.DISABLED)
+            return
+        }
+        running = true
+        launchConnectionSupervisor()
+    }
+
+    fun stop() {
+        running = false
+        wsGeneration.incrementAndGet()
+        connectionLoopJob?.cancel()
+        connectionLoopJob = null
+        pingLoopJob?.cancel()
+        pingLoopJob = null
+        wsConnected.set(false)
+        activeServerCamera = null
+        runCatching { activeWebSocket?.close(1000, "Client stopped") }
+        activeWebSocket = null
+
+        decoderExecutor.execute {
+            releaseCodecLocked()
+            fpsFrameCount = 0
+            currentFps = 0f
+            lastDecodedFrameId = 0L
+        }
+
+        synchronized(telemetryLock) {
+            telemetryRing.clear()
+            latestTelemetry = null
+        }
+
+        _state.value = CommaArLinkState(
+            status = if (currentSettings.enabled) CommaArConnectionStatus.DISCOVERING else CommaArConnectionStatus.DISABLED,
+            activeCamera = desiredCamera,
+        )
+    }
+
+    fun reconnectNow() {
+        if (!currentSettings.enabled) {
+            stop()
+            return
+        }
+        running = true
+        wsGeneration.incrementAndGet()
+        wsConnected.set(false)
+        activeServerCamera = null
+        runCatching { activeWebSocket?.close(1000, "Reconnect requested") }
+        activeWebSocket = null
+        launchConnectionSupervisor()
+    }
+
+    /**
+     * Switches the active Comma camera stream (`"wide"`, `"narrow"`, or `"qcam"`).
+     * Sends `set_camera` immediately over the active WebSocket; the server bursts the cached
+     * IDR GOP for <50 ms lens switching.
+     */
+    fun setCamera(cameraName: String) {
+        val normalized = when (cameraName.trim().lowercase()) {
+            "narrow", "road", "fcam" -> "narrow"
+            "qcam" -> "qcam"
+            else -> "wide"
+        }
+        val effective = if (hevcFailedOnDevice && normalized != "qcam") "qcam" else normalized
+        desiredCamera = effective
+
+        val ws = activeWebSocket
+        if (ws != null && wsConnected.get() && activeServerCamera != effective) {
+            activeServerCamera = effective
+            val sent = runCatching {
+                ws.send("""{"cmd":"set_camera","cam":"$effective"}""")
+            }.getOrDefault(false)
+            if (sent) {
+                decoderExecutor.execute {
+                    awaitingKeyframe = true
+                }
+                _state.update { it.copy(activeCamera = effective) }
+            }
+        } else {
+            _state.update { it.copy(activeCamera = effective) }
+        }
+    }
+
+    /**
+     * Attaches or detaches the Android video output [Surface] (e.g., from `TextureView`).
+     * Passing `null` releases the hardware `MediaCodec` while keeping the WebSocket telemetry alive.
+     */
+    fun attachSurface(surface: Surface?) {
+        decoderExecutor.execute {
+            if (outputSurface === surface) return@execute
+            outputSurface = surface
+            if (surface == null || !surface.isValid) {
+                releaseCodecLocked()
+                configuredSurface = null
+                awaitingKeyframe = true
+            } else {
+                // Force clean reconfigure onto the new Surface on next IDR keyframe
+                releaseCodecLocked()
+                configuredSurface = null
+                awaitingKeyframe = true
+                // Ask server to immediately burst cached IDR GOP so new Surface renders in <50 ms!
+                val ws = activeWebSocket
+                val cam = desiredCamera
+                if (ws != null && wsConnected.get()) {
+                    runCatching { ws.send("""{"cmd":"set_camera","cam":"$cam"}""") }
+                }
+            }
+        }
+    }
+
+    /**
+     * Returns the telemetry frame closest to the most recently decoded video frame,
+     * falling back to the freshest telemetry packet when video is idle.
+     */
+    fun syncedTelemetry(): CommaArTelemetry? {
+        val decodedId = lastDecodedFrameId
+        synchronized(telemetryLock) {
+            if (telemetryRing.isEmpty()) return latestTelemetry
+            if (decodedId <= 0L) return latestTelemetry
+            var best: CommaArTelemetry? = null
+            var bestDiff = Long.MAX_VALUE
+            for (t in telemetryRing) {
+                if (t.frameId <= 0L) continue
+                val diff = abs(t.frameId - decodedId)
+                if (diff < bestDiff) {
+                    bestDiff = diff
+                    best = t
+                }
+            }
+            return if (best != null && bestDiff <= 6L) best else latestTelemetry
+        }
+    }
+
+    /**
+     * Probes `GET http://<host>:<port>/health` for Settings Studio diagnostics.
+     */
+    suspend fun testHealth(hostOverride: String? = null, portOverride: Int? = null): Result<String> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val cfg = currentSettings
+                val host = hostOverride?.trim()?.takeIf { it.isNotBlank() }
+                    ?: cfg.manualHost.trim().takeIf { it.isNotBlank() }
+                    ?: lastKnownHost?.takeIf { it.isNotBlank() }
+                    ?: discoverOnce(cfg.discoveryPort, timeoutMs = 3_000L)?.first
+                    ?: error("No Comma Four found on LAN (UDP ${cfg.discoveryPort})")
+                val port = (portOverride ?: cfg.wsPort).coerceIn(1, 65535)
+                val t0 = SystemClock.elapsedRealtime()
+                val req = Request.Builder()
+                    .url("http://$host:$port/health")
+                    .get()
+                    .build()
+                healthClient.newCall(req).execute().use { resp ->
+                    val rttMs = (SystemClock.elapsedRealtime() - t0).coerceAtLeast(1L)
+                    if (!resp.isSuccessful) {
+                        error("HTTP ${resp.code} from $host:$port")
+                    }
+                    val body = resp.body?.string().orEmpty()
+                    val obj = runCatching { CommaArCodec.json.parseToJsonElement(body).jsonObject }.getOrNull()
+                    val started = obj?.get("started")?.jsonPrimitive?.booleanOrNull == true
+                    val clients = obj?.get("clients")?.jsonPrimitive?.intOrNull ?: 0
+                    val camsObj = obj?.get("cameras") as? JsonObject
+                    val wideReady = (camsObj?.get("wide") as? JsonObject)
+                        ?.get("hasKeyframe")?.jsonPrimitive?.booleanOrNull == true
+                    val modeTxt = if (started) {
+                        if (wideReady) "Onroad · HEVC IDR ready" else "Onroad · Warming cameras"
+                    } else {
+                        "Parked (Idle)"
+                    }
+                    "OK ($host:$port · ${rttMs} ms) · $modeTxt · $clients client(s)"
+                }
+            }
+        }
+
+    private fun launchConnectionSupervisor() {
+        connectionLoopJob?.cancel()
+        pingLoopJob?.cancel()
+
+        connectionLoopJob = scope.launch {
+            var backoffMs = 1_000L
+            var consecutiveFailures = 0
+
+            while (isActive && running) {
+                val cfg = currentSettings
+                if (!cfg.enabled) {
+                    _state.update { it.copy(status = CommaArConnectionStatus.DISABLED, lastError = null) }
+                    return@launch
+                }
+
+                // 1. Resolve target host + wsPort
+                val manual = cfg.manualHost.trim()
+                var targetHost: String? = null
+                var targetPort: Int = cfg.wsPort.coerceIn(1, 65535)
+
+                if (manual.isNotBlank()) {
+                    targetHost = manual
+                } else if (!lastKnownHost.isNullOrBlank() && consecutiveFailures < 3) {
+                    targetHost = lastKnownHost
+                    targetPort = lastKnownWsPort
+                } else if (cfg.autoDiscover) {
+                    _state.update {
+                        it.copy(
+                            status = CommaArConnectionStatus.DISCOVERING,
+                            lastError = null,
+                        )
+                    }
+                    val found = discoverOnce(cfg.discoveryPort, timeoutMs = 4_500L)
+                    if (found != null) {
+                        targetHost = found.first
+                        targetPort = found.second
+                        lastKnownHost = targetHost
+                        lastKnownWsPort = targetPort
+                    }
+                } else {
+                    _state.update {
+                        it.copy(
+                            status = CommaArConnectionStatus.ERROR,
+                            lastError = "Set Comma IP or enable Auto-Discover",
+                        )
+                    }
+                    delay(3_000L)
+                    continue
+                }
+
+                if (targetHost.isNullOrBlank()) {
+                    delay(1_000L)
+                    continue
+                }
+
+                // 2. Open WebSocket & hold until closed/errored
+                val gen = wsGeneration.incrementAndGet()
+                val cam = desiredCamera
+                val url = "ws://$targetHost:$targetPort/ar?cam=$cam"
+                _state.update {
+                    it.copy(
+                        status = if (consecutiveFailures == 0) {
+                            CommaArConnectionStatus.CONNECTING
+                        } else {
+                            CommaArConnectionStatus.RECONNECTING
+                        },
+                        host = targetHost,
+                        activeCamera = cam,
+                    )
+                }
+
+                val closedSignal = AtomicBoolean(false)
+                var openedSuccessfully = false
+
+                val listener = object : WebSocketListener() {
+                    override fun onOpen(webSocket: WebSocket, response: Response) {
+                        if (gen != wsGeneration.get()) {
+                            webSocket.close(1000, "Stale socket")
+                            return
+                        }
+                        openedSuccessfully = true
+                        wsConnected.set(true)
+                        activeServerCamera = cam
+                        lastKnownHost = targetHost
+                        lastKnownWsPort = targetPort
+                        backoffMs = 1_000L
+                        consecutiveFailures = 0
+
+                        _state.update {
+                            it.copy(
+                                status = CommaArConnectionStatus.CONNECTED_IDLE,
+                                host = targetHost,
+                                activeCamera = cam,
+                                lastError = null,
+                            )
+                        }
+                        startPingLoop(gen, webSocket)
+
+                        // Sync desired camera immediately if it changed while connecting
+                        val latestDesired = desiredCamera
+                        if (latestDesired != cam) {
+                            setCamera(latestDesired)
+                        }
+                    }
+
+                    override fun onMessage(webSocket: WebSocket, text: String) {
+                        if (gen != wsGeneration.get()) return
+                        handleTextMessage(text)
+                    }
+
+                    override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                        if (gen != wsGeneration.get()) return
+                        handleBinaryVideoMessage(bytes.toByteArray())
+                    }
+
+                    override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                        webSocket.close(1000, null)
+                    }
+
+                    override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                        if (gen == wsGeneration.get()) {
+                            wsConnected.set(false)
+                            activeWebSocket = null
+                            activeServerCamera = null
+                        }
+                        closedSignal.set(true)
+                    }
+
+                    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                        if (gen == wsGeneration.get()) {
+                            wsConnected.set(false)
+                            activeWebSocket = null
+                            activeServerCamera = null
+                            _state.update {
+                                it.copy(
+                                    status = CommaArConnectionStatus.RECONNECTING,
+                                    videoFps = 0f,
+                                    lastError = t.message ?: "Connection lost",
+                                )
+                            }
+                        }
+                        closedSignal.set(true)
+                    }
+                }
+
+                val ws = httpClient.newWebSocket(Request.Builder().url(url).build(), listener)
+                activeWebSocket = ws
+
+                // Wait for this socket session to end
+                while (isActive && running && gen == wsGeneration.get() && !closedSignal.get()) {
+                    delay(200L)
+                }
+
+                pingLoopJob?.cancel()
+                pingLoopJob = null
+
+                if (!running) break
+
+                if (openedSuccessfully) {
+                    consecutiveFailures = 0
+                    backoffMs = 1_000L
+                } else {
+                    consecutiveFailures++
+                    backoffMs = (backoffMs * 2L).coerceAtMost(5_000L)
+                }
+                delay(backoffMs)
+            }
+        }
+    }
+
+    private fun startPingLoop(gen: Long, ws: WebSocket) {
+        pingLoopJob?.cancel()
+        pingLoopJob = scope.launch {
+            while (isActive && running && gen == wsGeneration.get() && wsConnected.get()) {
+                val nowMs = SystemClock.elapsedRealtime()
+                val ok = runCatching { ws.send("""{"cmd":"ping","t":$nowMs}""") }.getOrDefault(false)
+                if (!ok) break
+                delay(2_500L)
+            }
+        }
+    }
+
+    private fun handleTextMessage(text: String) {
+        val root = runCatching { CommaArCodec.json.parseToJsonElement(text).jsonObject }.getOrNull() ?: return
+        when (root["type"]?.jsonPrimitive?.content) {
+            "pong" -> {
+                val sentT = root["t"]?.jsonPrimitive?.longOrNull ?: return
+                val rtt = (SystemClock.elapsedRealtime() - sentT).coerceIn(0L, 9_999L).toInt()
+                _state.update { it.copy(latencyMs = rtt) }
+            }
+
+            "camera_switched" -> {
+                val newCam = root["cam"]?.jsonPrimitive?.content ?: return
+                activeServerCamera = newCam
+                _state.update { it.copy(activeCamera = newCam) }
+            }
+
+            "telemetry" -> {
+                val telem = CommaArCodec.parseTelemetry(text).getOrNull() ?: return
+                synchronized(telemetryLock) {
+                    if (telemetryRing.size >= TELEMETRY_RING_CAPACITY) {
+                        telemetryRing.removeFirst()
+                    }
+                    telemetryRing.addLast(telem)
+                    latestTelemetry = telem
+                }
+                _state.update { prev ->
+                    val nextStatus = when {
+                        !telem.started -> CommaArConnectionStatus.CONNECTED_IDLE
+                        prev.videoFps > 0.5f || prev.frameId > 0L -> CommaArConnectionStatus.STREAMING
+                        else -> CommaArConnectionStatus.CONNECTED_IDLE
+                    }
+                    prev.copy(
+                        status = nextStatus,
+                        activeCamera = telem.cam.ifBlank { prev.activeCamera },
+                        telemetry = telem,
+                        videoFps = if (!telem.started) 0f else prev.videoFps,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun handleBinaryVideoMessage(packet: ByteArray) {
+        val parsed = CommaArVideoFrameHeader.parse(packet) ?: return
+        val (hdr, payload) = parsed
+        if (payload.isEmpty()) return
+
+        decoderExecutor.execute {
+            decodeVideoPacketLocked(hdr, payload)
+        }
+    }
+
+    private fun decodeVideoPacketLocked(hdr: CommaArVideoFrameHeader, payload: ByteArray) {
+        val nowMs = SystemClock.elapsedRealtime()
+
+        // Always update stream metadata even if Surface isn't attached yet (e.g. Auto-AR standby)
+        if (fpsWindowStartMs == 0L) fpsWindowStartMs = nowMs
+        fpsFrameCount++
+        val elapsedMs = nowMs - fpsWindowStartMs
+        if (elapsedMs >= 1_000L) {
+            currentFps = (fpsFrameCount * 1000f) / elapsedMs.toFloat()
+            fpsFrameCount = 0
+            fpsWindowStartMs = nowMs
+        }
+        lastDecodedFrameId = hdr.frameId
+
+        val surface = outputSurface
+        if (surface == null || !surface.isValid) {
+            _state.update {
+                it.copy(
+                    status = CommaArConnectionStatus.STREAMING,
+                    activeCamera = hdr.camName,
+                    codecName = hdr.codecName,
+                    videoWidth = hdr.width,
+                    videoHeight = hdr.height,
+                    videoFps = currentFps,
+                    frameId = hdr.frameId,
+                )
+            }
+            return
+        }
+
+        val mime = when (hdr.codec) {
+            CommaArVideoFrameHeader.CODEC_HEVC -> MediaFormat.MIMETYPE_VIDEO_HEVC
+            CommaArVideoFrameHeader.CODEC_H264 -> MediaFormat.MIMETYPE_VIDEO_AVC
+            else -> return
+        }
+
+        val needsReconfigure = mediaCodec == null ||
+            configuredMime != mime ||
+            configuredWidth != hdr.width ||
+            configuredHeight != hdr.height ||
+            configuredSurface !== surface
+
+        if (needsReconfigure) {
+            if (!hdr.isKeyframe) {
+                // Drop P-frames until IDR keyframe with inline VPS/SPS/PPS arrives
+                awaitingKeyframe = true
+                return
+            }
+            if (!reconfigureCodecLocked(mime, hdr.width, hdr.height, surface)) {
+                return
+            }
+            awaitingKeyframe = false
+        } else if (awaitingKeyframe) {
+            if (!hdr.isKeyframe) return
+            awaitingKeyframe = false
+        }
+
+        val codec = mediaCodec ?: return
+        try {
+            val inIdx = codec.dequeueInputBuffer(INPUT_DEQUEUE_TIMEOUT_US)
+            if (inIdx >= 0) {
+                val inputBuf = codec.getInputBuffer(inIdx)
+                if (inputBuf != null) {
+                    inputBuf.clear()
+                    if (payload.size <= inputBuf.capacity()) {
+                        inputBuf.put(payload)
+                        val ptsUs = if (hdr.timestampEofNs > 0L) {
+                            (hdr.timestampEofNs / 1_000L) and 0x7FFFFFFFFFFFFFFFL
+                        } else {
+                            SystemClock.elapsedRealtimeNanos() / 1_000L
+                        }
+                        val flags = if (hdr.isKeyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                        codec.queueInputBuffer(inIdx, 0, payload.size, ptsUs, flags)
+                    } else {
+                        codec.queueInputBuffer(inIdx, 0, 0, 0L, 0)
+                    }
+                }
+            }
+
+            // Drain all ready output frames immediately to the Surface (lowest possible latency)
+            val info = MediaCodec.BufferInfo()
+            while (true) {
+                val outIdx = codec.dequeueOutputBuffer(info, 0L)
+                when {
+                    outIdx >= 0 -> {
+                        codec.releaseOutputBuffer(outIdx, true)
+                    }
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        // Format changes handled automatically by Surface pipeline
+                    }
+                    else -> break
+                }
+            }
+
+            _state.update {
+                it.copy(
+                    status = CommaArConnectionStatus.STREAMING,
+                    activeCamera = hdr.camName,
+                    codecName = hdr.codecName,
+                    videoWidth = hdr.width,
+                    videoHeight = hdr.height,
+                    videoFps = currentFps,
+                    frameId = hdr.frameId,
+                    lastError = null,
+                )
+            }
+        } catch (err: Exception) {
+            Log.w(TAG, "MediaCodec decode error (${hdr.codecName} ${hdr.width}x${hdr.height}): ${err.message}")
+            releaseCodecLocked()
+            awaitingKeyframe = true
+            if (mime == MediaFormat.MIMETYPE_VIDEO_HEVC && !hevcFailedOnDevice) {
+                hevcFailedOnDevice = true
+                setCamera(ArCameraLens.QCAM.wireName)
+            }
+        }
+    }
+
+    private fun reconfigureCodecLocked(mime: String, width: Int, height: Int, surface: Surface): Boolean {
+        releaseCodecLocked()
+        return try {
+            val codec = MediaCodec.createDecoderByType(mime)
+            val format = MediaFormat.createVideoFormat(mime, width, height)
+            format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(width * height, 512 * 1024))
+            runCatching { format.setInteger(MediaFormat.KEY_PRIORITY, 0) }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                runCatching { format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1) }
+            }
+            codec.configure(format, surface, null, 0)
+            codec.start()
+
+            mediaCodec = codec
+            configuredMime = mime
+            configuredWidth = width
+            configuredHeight = height
+            configuredSurface = surface
+            true
+        } catch (err: Exception) {
+            Log.w(TAG, "Failed to configure MediaCodec ($mime ${width}x$height): ${err.message}")
+            releaseCodecLocked()
+            if (mime == MediaFormat.MIMETYPE_VIDEO_HEVC && !hevcFailedOnDevice) {
+                hevcFailedOnDevice = true
+                _state.update { it.copy(lastError = "HEVC unsupported on T-Box; falling back to Qcam H.264") }
+                setCamera(ArCameraLens.QCAM.wireName)
+            } else {
+                _state.update { it.copy(lastError = "Video decoder error: ${err.message}") }
+            }
+            false
+        }
+    }
+
+    private fun releaseCodecLocked() {
+        val codec = mediaCodec ?: return
+        mediaCodec = null
+        configuredMime = null
+        configuredWidth = 0
+        configuredHeight = 0
+        runCatching { codec.stop() }
+        runCatching { codec.release() }
+    }
+
+    /**
+     * Listens on UDP [discoveryPort] and actively probes both `255.255.255.255` and every local
+     * Wi-Fi/LAN directed subnet broadcast (e.g. `192.168.1.255` on Starlink 5 GHz routers).
+     */
+    private fun discoverOnce(discoveryPort: Int, timeoutMs: Long): Pair<String, Int>? {
+        val port = discoveryPort.coerceIn(1, 65535)
+        val wifiMgr = runCatching {
+            appContext.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        }.getOrNull()
+        val multicastLock = runCatching {
+            wifiMgr?.createMulticastLock("OpenRadarCommaArDiscovery")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }.getOrNull()
+
+        var socket: DatagramSocket? = null
+        try {
+            socket = runCatching {
+                DatagramSocket(null).apply {
+                    reuseAddress = true
+                    broadcast = true
+                    bind(java.net.InetSocketAddress(port))
+                }
+            }.getOrElse {
+                // Fallback to ephemeral port if another app bound 8092 (probe replies still arrive!)
+                DatagramSocket().apply {
+                    reuseAddress = true
+                    broadcast = true
+                }
+            }
+            socket.soTimeout = 1_200
+
+            val probeBytes = DISCOVERY_PROBE_TOKEN.toByteArray(Charsets.US_ASCII)
+            val targets = resolveBroadcastAddresses()
+            val deadlineMs = SystemClock.elapsedRealtime() + timeoutMs
+            var nextProbeMs = 0L
+            val rxBuf = ByteArray(2048)
+
+            while (running && SystemClock.elapsedRealtime() < deadlineMs) {
+                val now = SystemClock.elapsedRealtime()
+                if (now >= nextProbeMs) {
+                    nextProbeMs = now + 1_600L
+                    for (addr in targets) {
+                        runCatching {
+                            socket.send(DatagramPacket(probeBytes, probeBytes.size, addr, port))
+                        }
+                    }
+                }
+
+                try {
+                    val packet = DatagramPacket(rxBuf, rxBuf.size)
+                    socket.receive(packet)
+                    val raw = String(packet.data, packet.offset, packet.length, Charsets.UTF_8).trim()
+                    if (!raw.startsWith("{")) continue
+                    val beacon = CommaArCodec.parseBeacon(raw).getOrNull() ?: continue
+                    if (beacon.proto != PROTO_VERSION) continue
+
+                    val senderHost = packet.address?.hostAddress?.takeIf { it.isNotBlank() } ?: continue
+                    val wsPort = beacon.wsPort.takeIf { it in 1..65535 } ?: currentSettings.wsPort
+                    _state.update {
+                        it.copy(
+                            host = senderHost,
+                            dongleId = beacon.dongleId.ifBlank { it.dongleId },
+                            carFingerprint = beacon.carFingerprint.ifBlank { it.carFingerprint },
+                        )
+                    }
+                    return senderHost to wsPort
+                } catch (_: SocketTimeoutException) {
+                    // Retry probe until deadline
+                }
+            }
+            return null
+        } catch (err: Exception) {
+            Log.d(TAG, "UDP discovery pass ended: ${err.message}")
+            return null
+        } finally {
+            runCatching { socket?.close() }
+            runCatching { if (multicastLock?.isHeld == true) multicastLock.release() }
+        }
+    }
+
+    private fun resolveBroadcastAddresses(): List<InetAddress> {
+        val out = LinkedHashSet<InetAddress>()
+        runCatching {
+            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching
+            while (ifaces.hasMoreElements()) {
+                val iface = ifaces.nextElement()
+                if (!iface.isUp || iface.isLoopback) continue
+                for (ifaceAddr in iface.interfaceAddresses) {
+                    val bcast = ifaceAddr.broadcast
+                    if (bcast is Inet4Address) {
+                        out.add(bcast)
+                    }
+                }
+            }
+        }
+        runCatching { out.add(InetAddress.getByName("255.255.255.255")) }
+        return out.toList()
+    }
+
+    companion object {
+        private const val TAG = "CommaArClient"
+        private const val PROTO_VERSION = "comma_ar_v1"
+        private const val DISCOVERY_PROBE_TOKEN = "OPENRADAR_AR_DISCOVER"
+        private const val TELEMETRY_RING_CAPACITY = 32
+        private const val INPUT_DEQUEUE_TIMEOUT_US = 8_000L
+    }
+}

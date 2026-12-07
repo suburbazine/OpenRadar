@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Allow cleartext ws:// and http:// to dynamic LAN / hotspot / Starlink / WireGuard IPs
+         for Comma Four AR Link (port 8091) while preserving standard system-CA trust for HTTPS. -->
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

@@ -1,0 +1,1179 @@
+package com.openradar.app.ui.ar
+
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.SurfaceTexture
+import android.graphics.Typeface
+import android.view.Surface
+import android.view.TextureView
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.FullscreenExit
+import androidx.compose.material.icons.filled.Map
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.VideocamOff
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.openradar.app.ui.obsidian.Obsidian
+import com.openradar.core.engine.ar.ArAircraftMarker
+import com.openradar.core.engine.ar.ArCameraLens
+import com.openradar.core.engine.ar.ArCameraModel
+import com.openradar.core.engine.ar.ArDisplayMode
+import com.openradar.core.engine.ar.ArLeadMarker
+import com.openradar.core.engine.ar.ArNavTurnMarker
+import com.openradar.core.engine.ar.ArRenderScene
+import com.openradar.core.engine.ar.ArSceneBuilder
+import com.openradar.core.engine.ar.ArScreenPoint
+import com.openradar.core.engine.ar.ArThreatMarker
+import com.openradar.core.engine.ar.ArViewport
+import com.openradar.core.engine.ar.CommaArConnectionStatus
+import com.openradar.core.engine.ar.CommaArLinkState
+import com.openradar.core.engine.ar.CommaArSettings
+import com.openradar.core.engine.model.EngineState
+import com.openradar.core.engine.model.MPS_TO_KPH
+import com.openradar.core.engine.model.MPS_TO_MPH
+import com.openradar.core.engine.model.ThreatKind
+import com.openradar.core.engine.model.ThreatSeverity
+import com.openradar.core.engine.navigation.ActiveNavigationState
+import com.openradar.core.engine.navigation.NavManeuverType
+import com.openradar.core.engine.navigation.NavigationGuidanceEngine
+import com.openradar.core.engine.settings.AlertFilterSettings
+import com.openradar.core.engine.threat.AircraftTrack
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.roundToInt
+
+/**
+ * Live Comma Four AR Camera Surface + 60 FPS Tactical 3D AR Overlay.
+ *
+ * Uses Android `TextureView` with exact `CENTER_CROP` matrix parity against [ArCameraModel]
+ * so hardware-decoded HEVC/H.264 pixels align sub-pixel with Chronos path/lanes, radar leads,
+ * OpenRadar 3D navigation route carpet & MBUX turn arrows, road threats, and 3D sky ADS-B aircraft.
+ * Tuned for crisp legibility on both 800x480 T-Box screens and full HD tablets.
+ */
+@Composable
+fun CommaArCameraSurface(
+    arState: CommaArLinkState,
+    engineState: EngineState,
+    navigationState: ActiveNavigationState,
+    aircraftTracks: List<AircraftTrack>,
+    arSettings: CommaArSettings,
+    alertFilters: AlertFilterSettings,
+    effectiveMode: ArDisplayMode,
+    isFullscreen: Boolean,
+    syncedTelemetryProvider: () -> com.openradar.core.engine.ar.CommaArTelemetry?,
+    onAttachSurface: (Surface?) -> Unit,
+    onCycleLens: () -> Unit,
+    onToggleFullscreenSplit: () -> Unit,
+    onCloseToMap: () -> Unit,
+    onReconnect: () -> Unit,
+    topBarStartPadding: Dp = 6.dp,
+    topBarTopPadding: Dp = 5.dp,
+    topBarEndPadding: Dp = 6.dp,
+    modifier: Modifier = Modifier,
+) {
+    val latestAttach by rememberUpdatedState(onAttachSurface)
+    val density = LocalDensity.current.density
+
+    var boundSurface by remember { mutableIntStateOf(0) }
+    val surfaceHolder = remember { arrayOfNulls<Surface>(1) }
+    val textureViewHolder = remember { arrayOfNulls<TextureView>(1) }
+
+    val videoW = when {
+        arState.videoWidth > 0 -> arState.videoWidth
+        (arState.telemetry?.camWidth ?: 0) > 0 -> arState.telemetry!!.camWidth
+        else -> 1344
+    }
+    val videoH = when {
+        arState.videoHeight > 0 -> arState.videoHeight
+        (arState.telemetry?.camHeight ?: 0) > 0 -> arState.telemetry!!.camHeight
+        else -> 760
+    }
+
+    // Subtle breathing animation for floating 3D turn chevron & orbiting patrol aircraft rings
+    val infiniteTransition = rememberInfiniteTransition(label = "ar_hud_pulse")
+    val pulsePhase by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1200, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "ar_pulse",
+    )
+
+    DisposableEffect(Unit) {
+        onDispose {
+            latestAttach(null)
+            surfaceHolder[0]?.release()
+            surfaceHolder[0] = null
+        }
+    }
+
+    BoxWithConstraints(
+        modifier = modifier
+            .background(Color(0xFF04070D)),
+    ) {
+        val viewportWidthPx = (maxWidth.value * density).coerceAtLeast(1f)
+        val viewportHeightPx = (maxHeight.value * density).coerceAtLeast(1f)
+        val compactChrome = maxWidth < 460.dp || maxHeight < 360.dp
+
+        // 1. Hardware MediaCodec Video Layer (TextureView with exact CENTER_CROP transform)
+        AndroidView(
+            factory = { ctx ->
+                TextureView(ctx).apply {
+                    isOpaque = true
+                    surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                        override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+                            applyCenterCropTransform(this@apply, width, height, videoW, videoH)
+                            val s = Surface(st)
+                            surfaceHolder[0]?.release()
+                            surfaceHolder[0] = s
+                            boundSurface++
+                            latestAttach(s)
+                        }
+
+                        override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
+                            applyCenterCropTransform(this@apply, width, height, videoW, videoH)
+                        }
+
+                        override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                            latestAttach(null)
+                            surfaceHolder[0]?.release()
+                            surfaceHolder[0] = null
+                            return true
+                        }
+
+                        override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+                    }
+                    textureViewHolder[0] = this
+                }
+            },
+            update = { tv ->
+                if (tv.width > 0 && tv.height > 0) {
+                    applyCenterCropTransform(tv, tv.width, tv.height, videoW, videoH)
+                }
+            },
+            modifier = Modifier.fillMaxSize(),
+        )
+
+        val isStreamingVideo = arState.status == CommaArConnectionStatus.STREAMING &&
+            (arState.telemetry?.started != false)
+
+        // 2. Clean Dark Cockpit Standby / Discovering Backdrop when C4 is parked or offline
+        if (!isStreamingVideo) {
+            ArStandbyBackdrop(
+                arState = arState,
+                compact = compactChrome,
+                onReconnect = onReconnect,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+
+        // 3. Calibrated 3D AR Tactical Overlay Canvas
+        val activeTelemetry = syncedTelemetryProvider() ?: arState.telemetry
+        val viewport = ArViewport(viewportWidthPx, viewportHeightPx)
+        val cameraModel = remember(
+            activeTelemetry?.cam,
+            activeTelemetry?.camWidth,
+            activeTelemetry?.camHeight,
+            activeTelemetry?.focalPx,
+            activeTelemetry?.calibTransform,
+            activeTelemetry?.rpyCalib,
+            activeTelemetry?.wideFromDeviceEuler,
+            videoW,
+            videoH,
+        ) {
+            if (activeTelemetry != null) {
+                ArCameraModel.fromTelemetry(activeTelemetry)
+            } else {
+                ArCameraModel(camWidth = videoW, camHeight = videoH, focalPx = 425.25)
+            }
+        }
+
+        val egoPose = engineState.pose
+        val scene: ArRenderScene = remember(
+            cameraModel,
+            viewportWidthPx,
+            viewportHeightPx,
+            activeTelemetry,
+            egoPose?.position,
+            egoPose?.bearingDeg,
+            egoPose?.altitudeM,
+            navigationState,
+            engineState.activeThreats,
+            aircraftTracks,
+            arSettings,
+            alertFilters,
+        ) {
+            ArSceneBuilder.build(
+                camera = cameraModel,
+                viewport = viewport,
+                telemetry = activeTelemetry,
+                egoPos = egoPose?.position,
+                egoBearingDeg = egoPose?.bearingDeg,
+                egoAltM = egoPose?.altitudeM,
+                navState = navigationState,
+                threats = engineState.activeThreats,
+                aircraft = aircraftTracks,
+                settings = arSettings,
+                alertFilters = alertFilters,
+            )
+        }
+
+        val textPaint = remember {
+            Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                textAlign = Paint.Align.CENTER
+            }
+        }
+        val bgPaint = remember { Paint(Paint.ANTI_ALIAS_FLAG) }
+        val borderPaint = remember {
+            Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+            }
+        }
+
+        val unitMetric = engineState.unitMetric
+        val engaged = activeTelemetry?.engaged == true
+        val latActive = activeTelemetry?.latActive == true
+        val leftBlinker = activeTelemetry?.leftBlinker == true
+        val rightBlinker = activeTelemetry?.rightBlinker == true
+
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val scaleFactor = (size.width / 600f).coerceIn(0.68f, 1.35f)
+
+            // Subtle top & bottom vignette for high-contrast HUD legibility in bright sun
+            drawRect(
+                brush = Brush.verticalGradient(
+                    colors = listOf(Color(0x99030711), Color.Transparent),
+                    startY = 0f,
+                    endY = size.height * 0.18f,
+                ),
+            )
+
+            // Layer 1: OpenRadar 3D Navigation Route Carpet
+            if (scene.navCarpetLeft.size >= 2 && scene.navCarpetLeft.size == scene.navCarpetRight.size) {
+                drawRibbonPolygon(
+                    left = scene.navCarpetLeft,
+                    right = scene.navCarpetRight,
+                    topColor = Color(0x3800D4FF),
+                    bottomColor = Color(0x660EA5E9),
+                    edgeColor = Color(0xCC38BDF8),
+                    strokePx = 2.2f * scaleFactor,
+                )
+            }
+
+            // Layer 2: Road Edges & Lane Lines
+            for (edge in scene.roadEdges) {
+                drawArPolyline(
+                    points = edge.points,
+                    color = Color(0xFFF59E0B).copy(alpha = (0.35f + 0.45f * edge.confidence).coerceIn(0.25f, 0.85f)),
+                    strokePx = 2.2f * scaleFactor,
+                )
+            }
+            for (lane in scene.laneLines) {
+                drawArPolyline(
+                    points = lane.points,
+                    color = Color(0xFFF8FAFC).copy(alpha = (0.35f + 0.60f * lane.confidence).coerceIn(0.3f, 0.95f)),
+                    strokePx = 2.8f * scaleFactor,
+                )
+            }
+
+            // Layer 3: Chronos 3D Driving Path Ribbon
+            if (scene.pathLeftEdge.size >= 2 && scene.pathLeftEdge.size == scene.pathRightEdge.size) {
+                val (topCol, botCol, edgeCol) = when {
+                    engaged && latActive -> Triple(
+                        Color(0x2834D399),
+                        Color(0x7A10B981),
+                        Color(0xE634D399),
+                    )
+                    engaged -> Triple(
+                        Color(0x2238BDF8),
+                        Color(0x660EA5E9),
+                        Color(0xCC38BDF8),
+                    )
+                    else -> Triple(
+                        Color(0x18F59E0B),
+                        Color(0x4AF59E0B),
+                        Color(0xAAFB923C),
+                    )
+                }
+                drawRibbonPolygon(
+                    left = scene.pathLeftEdge,
+                    right = scene.pathRightEdge,
+                    topColor = topCol,
+                    bottomColor = botCol,
+                    edgeColor = edgeCol,
+                    strokePx = 2.6f * scaleFactor,
+                )
+
+                // Directional blinker highlight along active turning edge
+                if (leftBlinker) {
+                    drawArPolyline(
+                        points = scene.pathLeftEdge,
+                        color = Color(0xFFFACC15).copy(alpha = 0.45f + 0.50f * pulsePhase),
+                        strokePx = 4.5f * scaleFactor,
+                    )
+                }
+                if (rightBlinker) {
+                    drawArPolyline(
+                        points = scene.pathRightEdge,
+                        color = Color(0xFFFACC15).copy(alpha = 0.45f + 0.50f * pulsePhase),
+                        strokePx = 4.5f * scaleFactor,
+                    )
+                }
+            }
+
+            // Layer 4: Lead Vehicle Tactical Brackets
+            for (lead in scene.leads) {
+                drawLeadBracket(
+                    lead = lead,
+                    scaleFactor = scaleFactor,
+                    unitMetric = unitMetric,
+                    textPaint = textPaint,
+                    bgPaint = bgPaint,
+                    borderPaint = borderPaint,
+                )
+            }
+
+            // Layer 5: OpenRadar 3D Geo-Anchored Road Threats (police, speed cams, ALPR, hazards)
+            for (threat in scene.roadThreats) {
+                drawRoadThreatPin(
+                    marker = threat,
+                    scaleFactor = scaleFactor,
+                    unitMetric = unitMetric,
+                    pulse = pulsePhase,
+                    textPaint = textPaint,
+                    bgPaint = bgPaint,
+                    borderPaint = borderPaint,
+                )
+            }
+
+            // Layer 6: Mercedes MBUX Floating 3D Navigation Turn Arrow
+            scene.navTurnArrow?.let { turn ->
+                drawNavTurnMarker(
+                    turn = turn,
+                    scaleFactor = scaleFactor,
+                    unitMetric = unitMetric,
+                    pulse = pulsePhase,
+                    textPaint = textPaint,
+                    bgPaint = bgPaint,
+                    borderPaint = borderPaint,
+                )
+            }
+
+            // Layer 7: 3D Sky ADS-B Patrol Aircraft & Top-Edge Compass Indicators
+            val topSafeY = if (arSettings.showCommaStatusPills) {
+                (topBarTopPadding.value + 30f) * density
+            } else {
+                (topBarTopPadding.value + 8f) * density
+            }
+            for (ac in scene.skyAircraft) {
+                drawSkyAircraftMarker(
+                    marker = ac,
+                    scaleFactor = scaleFactor,
+                    topSafeY = topSafeY,
+                    unitMetric = unitMetric,
+                    pulse = pulsePhase,
+                    textPaint = textPaint,
+                    bgPaint = bgPaint,
+                    borderPaint = borderPaint,
+                )
+            }
+        }
+
+        // 4. Ultra-Slim 800x480-Friendly Top Comma Status & Quick Controls Pill
+        if (arSettings.showCommaStatusPills) {
+            CommaArTopBar(
+                arState = arState,
+                configuredLens = arSettings.cameraLens,
+                effectiveMode = effectiveMode,
+                isFullscreen = isFullscreen,
+                compact = compactChrome,
+                onCycleLens = onCycleLens,
+                onToggleFullscreenSplit = onToggleFullscreenSplit,
+                onCloseToMap = onCloseToMap,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .padding(start = topBarStartPadding, top = topBarTopPadding, end = topBarEndPadding),
+            )
+        }
+    }
+}
+
+private fun applyCenterCropTransform(
+    tv: TextureView,
+    viewWidth: Int,
+    viewHeight: Int,
+    videoWidth: Int,
+    videoHeight: Int,
+) {
+    if (viewWidth <= 0 || viewHeight <= 0 || videoWidth <= 0 || videoHeight <= 0) return
+    val vw = viewWidth.toFloat()
+    val vh = viewHeight.toFloat()
+    val cw = videoWidth.toFloat()
+    val ch = videoHeight.toFloat()
+    val cropScale = max(vw / cw, vh / ch)
+    val sx = (cw * cropScale) / vw
+    val sy = (ch * cropScale) / vh
+    val matrix = Matrix().apply {
+        setScale(sx, sy, vw * 0.5f, vh * 0.5f)
+    }
+    tv.setTransform(matrix)
+}
+
+private fun DrawScope.drawRibbonPolygon(
+    left: List<ArScreenPoint>,
+    right: List<ArScreenPoint>,
+    topColor: Color,
+    bottomColor: Color,
+    edgeColor: Color,
+    strokePx: Float,
+) {
+    val count = minOf(left.size, right.size)
+    if (count < 2) return
+
+    var minY = Float.POSITIVE_INFINITY
+    var maxY = Float.NEGATIVE_INFINITY
+    val fillPath = Path()
+    fillPath.moveTo(left[0].x, left[0].y)
+    for (i in 0 until count) {
+        val pt = left[i]
+        if (i > 0) fillPath.lineTo(pt.x, pt.y)
+        if (pt.y < minY) minY = pt.y
+        if (pt.y > maxY) maxY = pt.y
+    }
+    for (i in (count - 1) downTo 0) {
+        val pt = right[i]
+        fillPath.lineTo(pt.x, pt.y)
+        if (pt.y < minY) minY = pt.y
+        if (pt.y > maxY) maxY = pt.y
+    }
+    fillPath.close()
+
+    val safeMinY = minY.coerceIn(0f, size.height)
+    val safeMaxY = maxY.coerceIn(safeMinY + 1f, size.height)
+    drawPath(
+        path = fillPath,
+        brush = Brush.verticalGradient(
+            colors = listOf(topColor, bottomColor),
+            startY = safeMinY,
+            endY = safeMaxY,
+        ),
+    )
+
+    drawArPolyline(left, edgeColor, strokePx)
+    drawArPolyline(right, edgeColor, strokePx)
+}
+
+private fun DrawScope.drawArPolyline(
+    points: List<ArScreenPoint>,
+    color: Color,
+    strokePx: Float,
+) {
+    if (points.size < 2) return
+    val p = Path()
+    p.moveTo(points[0].x, points[0].y)
+    for (i in 1 until points.size) {
+        p.lineTo(points[i].x, points[i].y)
+    }
+    drawPath(
+        path = p,
+        color = color,
+        style = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round),
+    )
+}
+
+private fun DrawScope.drawLeadBracket(
+    lead: ArLeadMarker,
+    scaleFactor: Float,
+    unitMetric: Boolean,
+    textPaint: Paint,
+    bgPaint: Paint,
+    borderPaint: Paint,
+) {
+    val cx = lead.x
+    val bottomY = lead.y
+    if (cx < -100f || cx > size.width + 100f || bottomY < -40f || bottomY > size.height + 100f) return
+
+    val w = lead.widthPx.coerceIn(28f * scaleFactor, size.width * 0.55f)
+    val h = (w * 0.56f).coerceIn(20f * scaleFactor, size.height * 0.42f)
+    val topY = bottomY - h
+    val leftX = cx - w * 0.5f
+    val rightX = cx + w * 0.5f
+    val corner = (w * 0.22f).coerceIn(8f * scaleFactor, 22f * scaleFactor)
+
+    val closingFast = lead.vRel < -2.5
+    val accent = when {
+        closingFast && lead.dRel < 35.0 -> Color(0xFFEF4444)
+        closingFast -> Color(0xFFF97316)
+        lead.radar -> Color(0xFF38BDF8)
+        else -> Color(0xFFFACC15)
+    }
+    val strokeW = (if (closingFast) 3.4f else 2.6f) * scaleFactor
+
+    // 4 tactical corner brackets around lead vehicle
+    val corners = listOf(
+        // Top-left
+        Offset(leftX, topY + corner) to Offset(leftX, topY),
+        Offset(leftX, topY) to Offset(leftX + corner, topY),
+        // Top-right
+        Offset(rightX - corner, topY) to Offset(rightX, topY),
+        Offset(rightX, topY) to Offset(rightX, topY + corner),
+        // Bottom-left
+        Offset(leftX, bottomY - corner) to Offset(leftX, bottomY),
+        Offset(leftX, bottomY) to Offset(leftX + corner, bottomY),
+        // Bottom-right
+        Offset(rightX - corner, bottomY) to Offset(rightX, bottomY),
+        Offset(rightX, bottomY) to Offset(rightX, bottomY - corner),
+    )
+    for ((a, b) in corners) {
+        drawLine(color = accent, start = a, end = b, strokeWidth = strokeW, cap = StrokeCap.Round)
+    }
+
+    // Distance & closing speed pill floating just above top edge
+    val distLabel = if (unitMetric) {
+        "${lead.dRel.roundToInt()}m"
+    } else {
+        "${(lead.dRel * 3.28084).roundToInt()}ft"
+    }
+    val relDelta = if (unitMetric) {
+        (lead.vRel * MPS_TO_KPH).roundToInt()
+    } else {
+        (lead.vRel * MPS_TO_MPH).roundToInt()
+    }
+    val label = buildString {
+        if (lead.radar) append("● ")
+        append(distLabel)
+        if (abs(relDelta) >= 3) {
+            append(if (relDelta > 0) " +$relDelta" else " $relDelta")
+        }
+    }
+
+    drawTagPill(
+        centerX = cx.coerceIn(48f * scaleFactor, size.width - 48f * scaleFactor),
+        bottomY = (topY - 6f * scaleFactor).coerceAtLeast(28f * scaleFactor),
+        text = label,
+        accent = accent,
+        textSizePx = 11.5f * scaleFactor * (density / 1.5f).coerceIn(0.85f, 1.5f),
+        textPaint = textPaint,
+        bgPaint = bgPaint,
+        borderPaint = borderPaint,
+    )
+}
+
+private fun DrawScope.drawNavTurnMarker(
+    turn: ArNavTurnMarker,
+    scaleFactor: Float,
+    unitMetric: Boolean,
+    pulse: Float,
+    textPaint: Paint,
+    bgPaint: Paint,
+    borderPaint: Paint,
+) {
+    val distStr = NavigationGuidanceEngine.formatDisplayDistance(turn.distanceMeters, unitMetric)
+    val arrowGlyph = maneuverGlyph(turn.maneuver)
+    val shortRoad = turn.roadName.trim().take(20)
+    val urgent = turn.distanceMeters <= 120.0
+    val accent = if (urgent) Color(0xFF34D399) else Color(0xFF00D4FF)
+
+    if (turn.offScreenDir != 0 || turn.screenPoint == null) {
+        // Off-FOV side chevron cue
+        val isLeft = turn.offScreenDir < 0
+        val edgeX = if (isLeft) 54f * scaleFactor else size.width - 54f * scaleFactor
+        val edgeY = (size.height * 0.44f)
+        val label = if (isLeft) "◀ $arrowGlyph $distStr" else "$distStr $arrowGlyph ▶"
+        drawTagPill(
+            centerX = edgeX,
+            bottomY = edgeY,
+            text = label,
+            accent = accent,
+            textSizePx = 13f * scaleFactor * (density / 1.5f).coerceIn(0.9f, 1.5f),
+            textPaint = textPaint,
+            bgPaint = bgPaint,
+            borderPaint = borderPaint,
+        )
+        return
+    }
+
+    val sp = turn.screenPoint!!
+    val cx = sp.x.coerceIn(70f * scaleFactor, size.width - 70f * scaleFactor)
+    val bobOffset = (pulse - 0.5f) * 8f * scaleFactor
+    val anchorY = sp.y.coerceIn(size.height * 0.24f, size.height * 0.84f)
+    val floatY = (anchorY - 38f * scaleFactor + bobOffset).coerceAtLeast(52f * scaleFactor)
+
+    // Glowing vertical ground tether + asphalt target ring
+    drawCircle(
+        color = accent.copy(alpha = 0.25f + 0.25f * pulse),
+        radius = (14f + 4f * pulse) * scaleFactor,
+        center = Offset(cx, anchorY),
+    )
+    drawCircle(
+        color = accent,
+        radius = 5f * scaleFactor,
+        center = Offset(cx, anchorY),
+    )
+    drawLine(
+        color = accent.copy(alpha = 0.75f),
+        start = Offset(cx, anchorY - 5f * scaleFactor),
+        end = Offset(cx, floatY + 12f * scaleFactor),
+        strokeWidth = 2.4f * scaleFactor,
+        cap = StrokeCap.Round,
+    )
+
+    // Floating 3D chevron badge
+    val title = if (shortRoad.isNotBlank()) "$arrowGlyph $distStr · $shortRoad" else "$arrowGlyph $distStr"
+    drawTagPill(
+        centerX = cx,
+        bottomY = floatY + 10f * scaleFactor,
+        text = title,
+        accent = accent,
+        textSizePx = 13f * scaleFactor * (density / 1.5f).coerceIn(0.9f, 1.5f),
+        textPaint = textPaint,
+        bgPaint = bgPaint,
+        borderPaint = borderPaint,
+        bgAlpha = 228,
+    )
+}
+
+private fun DrawScope.drawRoadThreatPin(
+    marker: ArThreatMarker,
+    scaleFactor: Float,
+    unitMetric: Boolean,
+    pulse: Float,
+    textPaint: Paint,
+    bgPaint: Paint,
+    borderPaint: Paint,
+) {
+    val accent = when (marker.threat.severity) {
+        ThreatSeverity.CRITICAL -> Color(0xFFEF4444)
+        ThreatSeverity.HIGH -> Color(0xFFF97316)
+        ThreatSeverity.MEDIUM -> Color(0xFFFACC15)
+        ThreatSeverity.ADVISORY -> Color(0xFF38BDF8)
+    }
+    val cx = marker.screenPoint.x.coerceIn(58f * scaleFactor, size.width - 58f * scaleFactor)
+    val groundY = marker.screenPoint.y.coerceIn(48f * scaleFactor, size.height - 14f * scaleFactor)
+    val pinLift = (26f * marker.scale * scaleFactor).coerceIn(16f, 44f)
+    val pillBottom = (groundY - pinLift).coerceAtLeast(36f * scaleFactor)
+
+    // Asphalt pin dot & vertical stem
+    if (marker.threat.severity == ThreatSeverity.CRITICAL || marker.threat.severity == ThreatSeverity.HIGH) {
+        drawCircle(
+            color = accent.copy(alpha = 0.22f + 0.28f * pulse),
+            radius = (11f * marker.scale + 4f * pulse) * scaleFactor,
+            center = Offset(cx, groundY),
+        )
+    }
+    drawCircle(color = accent, radius = 4f * scaleFactor, center = Offset(cx, groundY))
+    drawLine(
+        color = accent.copy(alpha = 0.8f),
+        start = Offset(cx, groundY - 3f),
+        end = Offset(cx, pillBottom),
+        strokeWidth = 2f * scaleFactor,
+    )
+
+    val kindTag = when (marker.threat.kind) {
+        ThreatKind.POLICE -> "POLICE"
+        ThreatKind.CAMERA -> "CAM"
+        ThreatKind.ALPR -> "ALPR"
+        ThreatKind.ACCIDENT -> "CRASH"
+        ThreatKind.STOPPED_VEHICLE -> "STOPPED"
+        ThreatKind.ANIMAL -> "ANIMAL"
+        else -> "HAZARD"
+    }
+    val distStr = NavigationGuidanceEngine.formatDisplayDistance(marker.distanceMeters, unitMetric)
+    drawTagPill(
+        centerX = cx,
+        bottomY = pillBottom,
+        text = "$kindTag · $distStr",
+        accent = accent,
+        textSizePx = (11.5f * marker.scale.coerceIn(0.8f, 1.15f)) * scaleFactor * (density / 1.5f).coerceIn(0.85f, 1.45f),
+        textPaint = textPaint,
+        bgPaint = bgPaint,
+        borderPaint = borderPaint,
+    )
+}
+
+private fun DrawScope.drawSkyAircraftMarker(
+    marker: ArAircraftMarker,
+    scaleFactor: Float,
+    topSafeY: Float,
+    unitMetric: Boolean,
+    pulse: Float,
+    textPaint: Paint,
+    bgPaint: Paint,
+    borderPaint: Paint,
+) {
+    val accent = when {
+        marker.isOrbiting -> Color(0xFFEF4444)
+        marker.isPatrol -> Color(0xFFF59E0B)
+        else -> Color(0xFF38BDF8)
+    }
+    val altTxt = marker.altitudeFt?.let {
+        if (it >= 1000) String.format(Locale.US, "%.1fk", it / 1000.0) else "${it}ft"
+    } ?: ""
+    val distTxt = NavigationGuidanceEngine.formatDisplayDistance(marker.distanceMeters, unitMetric)
+
+    if (marker.inView && marker.screenPoint != null) {
+        val sp = marker.screenPoint!!
+        val cx = sp.x.coerceIn(54f * scaleFactor, size.width - 54f * scaleFactor)
+        val cy = sp.y.coerceIn(topSafeY + 20f * scaleFactor, size.height * 0.52f)
+
+        // Pulsing aviation radar diamond in the sky
+        val r = (8f + if (marker.isOrbiting) 3f * pulse else 0f) * scaleFactor
+        val diamond = Path().apply {
+            moveTo(cx, cy - r)
+            lineTo(cx + r, cy)
+            lineTo(cx, cy + r)
+            lineTo(cx - r, cy)
+            close()
+        }
+        drawPath(diamond, color = accent.copy(alpha = 0.25f))
+        drawPath(diamond, color = accent, style = Stroke(width = 2.2f * scaleFactor))
+
+        val label = buildString {
+            append("✈ ")
+            append(marker.callsign.take(8))
+            if (altTxt.isNotBlank()) append(" $altTxt")
+            append(" · ")
+            append(distTxt)
+        }
+        drawTagPill(
+            centerX = cx,
+            bottomY = cy - r - 4f * scaleFactor,
+            text = label,
+            accent = accent,
+            textSizePx = 10.5f * scaleFactor * (density / 1.5f).coerceIn(0.85f, 1.4f),
+            textPaint = textPaint,
+            bgPaint = bgPaint,
+            borderPaint = borderPaint,
+        )
+    } else if (marker.isPatrol || marker.isOrbiting) {
+        // Off-screen top-edge sky compass pip for patrolling / orbiting aircraft
+        val frac = ((marker.edgeBearingDeg.toFloat() / 90f).coerceIn(-1f, 1f) + 1f) * 0.5f
+        val cx = (58f * scaleFactor + frac * (size.width - 116f * scaleFactor))
+            .coerceIn(58f * scaleFactor, size.width - 58f * scaleFactor)
+        val dirPrefix = if (marker.edgeBearingDeg < 0.0) "◀ " else ""
+        val dirSuffix = if (marker.edgeBearingDeg >= 0.0) " ▶" else ""
+        val label = "${dirPrefix}✈ ${marker.callsign.take(6)} $distTxt$dirSuffix"
+        drawTagPill(
+            centerX = cx,
+            bottomY = topSafeY + 22f * scaleFactor,
+            text = label,
+            accent = accent,
+            textSizePx = 10f * scaleFactor * (density / 1.5f).coerceIn(0.85f, 1.35f),
+            textPaint = textPaint,
+            bgPaint = bgPaint,
+            borderPaint = borderPaint,
+        )
+    }
+}
+
+private fun DrawScope.drawTagPill(
+    centerX: Float,
+    bottomY: Float,
+    text: String,
+    accent: Color,
+    textSizePx: Float,
+    textPaint: Paint,
+    bgPaint: Paint,
+    borderPaint: Paint,
+    bgAlpha: Int = 212,
+) {
+    textPaint.textSize = textSizePx.coerceIn(13f, 34f)
+    textPaint.color = Color(0xFFF8FAFC).toArgb()
+    val textWidth = textPaint.measureText(text)
+    val fm = textPaint.fontMetrics
+    val textH = fm.descent - fm.ascent
+    val padX = textSizePx * 0.65f
+    val padY = textSizePx * 0.30f
+    val pillW = textWidth + padX * 2f
+    val pillH = textH + padY * 2f
+
+    val left = (centerX - pillW * 0.5f).coerceIn(4f, (size.width - pillW - 4f).coerceAtLeast(4f))
+    val top = (bottomY - pillH).coerceIn(4f, (size.height - pillH - 4f).coerceAtLeast(4f))
+    val rect = RectF(left, top, left + pillW, top + pillH)
+    val radius = pillH * 0.34f
+
+    bgPaint.color = android.graphics.Color.argb(bgAlpha, 8, 13, 24)
+    borderPaint.color = accent.toArgb()
+    borderPaint.strokeWidth = (textSizePx * 0.11f).coerceIn(1.5f, 3.2f)
+
+    drawIntoCanvas { canvas ->
+        val nc = canvas.nativeCanvas
+        nc.drawRoundRect(rect, radius, radius, bgPaint)
+        nc.drawRoundRect(rect, radius, radius, borderPaint)
+        val baseline = rect.centerY() - (fm.ascent + fm.descent) * 0.5f
+        nc.drawText(text, rect.centerX(), baseline, textPaint)
+    }
+}
+
+private fun maneuverGlyph(m: NavManeuverType): String = when (m) {
+    NavManeuverType.LEFT -> "↰"
+    NavManeuverType.SHARP_LEFT -> "⮢"
+    NavManeuverType.SLIGHT_LEFT, NavManeuverType.FORK_LEFT, NavManeuverType.RAMP_LEFT -> "↖"
+    NavManeuverType.RIGHT -> "↱"
+    NavManeuverType.SHARP_RIGHT -> "⮣"
+    NavManeuverType.SLIGHT_RIGHT, NavManeuverType.FORK_RIGHT, NavManeuverType.RAMP_RIGHT -> "↗"
+    NavManeuverType.U_TURN_LEFT, NavManeuverType.U_TURN_RIGHT -> "↶"
+    NavManeuverType.ROUNDABOUT -> "↻"
+    NavManeuverType.ARRIVE -> "⚑"
+    else -> "↑"
+}
+
+@Composable
+private fun CommaArTopBar(
+    arState: CommaArLinkState,
+    configuredLens: ArCameraLens,
+    effectiveMode: ArDisplayMode,
+    isFullscreen: Boolean,
+    compact: Boolean,
+    onCycleLens: () -> Unit,
+    onToggleFullscreenSplit: () -> Unit,
+    onCloseToMap: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val telem = arState.telemetry
+    val statusColor = when (arState.status) {
+        CommaArConnectionStatus.STREAMING -> Obsidian.Emerald
+        CommaArConnectionStatus.CONNECTED_IDLE -> Obsidian.Cyan
+        CommaArConnectionStatus.DISCOVERING, CommaArConnectionStatus.CONNECTING, CommaArConnectionStatus.RECONNECTING -> Obsidian.Amber
+        CommaArConnectionStatus.ERROR -> Obsidian.Crimson
+        CommaArConnectionStatus.DISABLED -> Obsidian.TextMuted
+    }
+    val statusLabel = when (arState.status) {
+        CommaArConnectionStatus.STREAMING -> "C4 LIVE"
+        CommaArConnectionStatus.CONNECTED_IDLE -> "C4 IDLE"
+        CommaArConnectionStatus.DISCOVERING -> "SCAN"
+        CommaArConnectionStatus.CONNECTING -> "LINK"
+        CommaArConnectionStatus.RECONNECTING -> "RETRY"
+        CommaArConnectionStatus.ERROR -> "ERR"
+        CommaArConnectionStatus.DISABLED -> "OFF"
+    }
+
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        // Left cluster: Live dot + ADAS (PIDD / HBA) + FPS/ms
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = Color(0xCC09101C),
+            border = BorderStroke(1.dp, statusColor.copy(alpha = 0.55f)),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(statusColor),
+                )
+                Text(
+                    text = statusLabel,
+                    color = statusColor,
+                    fontSize = if (compact) 9.sp else 10.sp,
+                    fontWeight = FontWeight.Black,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                )
+                if (telem != null && telem.started) {
+                    val latTag = when {
+                        telem.latMode.contains("pid", ignoreCase = true) -> "PIDD"
+                        telem.latMode.contains("torque", ignoreCase = true) -> "TRQ"
+                        telem.latMode.isNotBlank() && telem.latMode != "none" -> telem.latMode.take(4).uppercase(Locale.US)
+                        else -> null
+                    }
+                    if (latTag != null) {
+                        Text(
+                            text = latTag,
+                            color = if (telem.latActive) Obsidian.Emerald else Obsidian.TextMuted,
+                            fontSize = if (compact) 9.sp else 10.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                        )
+                    }
+                    if (telem.hbaActive || telem.hbaHigh) {
+                        Text(
+                            text = if (telem.hbaHigh) "HI" else "HBA",
+                            color = if (telem.hbaHigh) Obsidian.Cyan else Obsidian.TextSecondary,
+                            fontSize = if (compact) 9.sp else 10.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                        )
+                    }
+                }
+                if (arState.videoFps > 0.5f || arState.latencyMs > 0) {
+                    val metrics = buildString {
+                        if (arState.videoFps > 0.5f) append("${arState.videoFps.roundToInt()}f")
+                        if (arState.latencyMs > 0) {
+                            if (isNotEmpty()) append("·")
+                            append("${arState.latencyMs}ms")
+                        }
+                    }
+                    Text(
+                        text = metrics,
+                        color = Obsidian.TextSecondary,
+                        fontSize = if (compact) 8.5.sp else 9.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+
+        // Right cluster: Lens switcher + Split/Full toggle + Map close
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            val lensChipText = if (configuredLens == ArCameraLens.AUTO) {
+                "A:${arState.activeCamera.take(1).uppercase(Locale.US)}"
+            } else {
+                configuredLens.name.take(4)
+            }
+            Surface(
+                onClick = onCycleLens,
+                shape = RoundedCornerShape(8.dp),
+                color = Color(0xCC09101C),
+                border = BorderStroke(1.dp, Obsidian.Cyan.copy(alpha = 0.6f)),
+            ) {
+                Text(
+                    text = lensChipText,
+                    color = Obsidian.Cyan,
+                    fontSize = if (compact) 9.sp else 10.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    fontFamily = FontFamily.Monospace,
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                    maxLines = 1,
+                )
+            }
+
+            Surface(
+                onClick = onToggleFullscreenSplit,
+                shape = RoundedCornerShape(8.dp),
+                color = Color(0xCC09101C),
+                border = BorderStroke(1.dp, Obsidian.BorderHi),
+            ) {
+                Box(
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = if (isFullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
+                        contentDescription = if (isFullscreen) "Split AR + Map" else "Fullscreen AR",
+                        tint = Obsidian.TextPrimary,
+                        modifier = Modifier.size(if (compact) 14.dp else 16.dp),
+                    )
+                }
+            }
+
+            Surface(
+                onClick = onCloseToMap,
+                shape = RoundedCornerShape(8.dp),
+                color = Color(0xCC09101C),
+                border = BorderStroke(1.dp, Obsidian.Border),
+            ) {
+                Box(
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Map,
+                        contentDescription = "Back to Map ($effectiveMode)",
+                        tint = Obsidian.TextSecondary,
+                        modifier = Modifier.size(if (compact) 14.dp else 16.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ArStandbyBackdrop(
+    arState: CommaArLinkState,
+    compact: Boolean,
+    onReconnect: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val (headline, detail, accent) = when (arState.status) {
+        CommaArConnectionStatus.CONNECTED_IDLE -> Triple(
+            "Comma Four Connected · Parked",
+            "Live HEVC camera feed starts automatically on ignition",
+            Obsidian.Cyan,
+        )
+        CommaArConnectionStatus.DISCOVERING -> Triple(
+            "Scanning LAN for Comma Four…",
+            "Listening on UDP 8092 (Starlink 5 GHz / Hotspot)",
+            Obsidian.Amber,
+        )
+        CommaArConnectionStatus.CONNECTING, CommaArConnectionStatus.RECONNECTING -> Triple(
+            "Connecting to ${arState.host ?: "Comma Four"}…",
+            arState.lastError ?: "Establishing Comma AR Link v1 WebSocket",
+            Obsidian.Amber,
+        )
+        CommaArConnectionStatus.ERROR -> Triple(
+            "Comma AR Link Offline",
+            arState.lastError ?: "Check Starlink 5 GHz Wi-Fi or set C4 IP in Settings",
+            Obsidian.Crimson,
+        )
+        else -> Triple(
+            "Comma AR Standby",
+            "Waiting for video keyframe…",
+            Obsidian.TextSecondary,
+        )
+    }
+
+    Box(
+        modifier = modifier
+            .background(
+                Brush.verticalGradient(
+                    colors = listOf(Color(0xFF070C16), Color(0xFF0B1424), Color(0xFF060A12)),
+                ),
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.padding(horizontal = 16.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(if (compact) 36.dp else 44.dp)
+                    .clip(CircleShape)
+                    .background(accent.copy(alpha = 0.16f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = if (arState.status == CommaArConnectionStatus.ERROR) {
+                        Icons.Default.VideocamOff
+                    } else {
+                        Icons.Default.Videocam
+                    },
+                    contentDescription = null,
+                    tint = accent,
+                    modifier = Modifier.size(if (compact) 20.dp else 24.dp),
+                )
+            }
+            Text(
+                text = headline,
+                color = Obsidian.TextPrimary,
+                fontSize = if (compact) 12.sp else 14.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = detail,
+                color = Obsidian.TextSecondary,
+                fontSize = if (compact) 10.sp else 11.5.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            val meta = listOfNotNull(
+                arState.host?.takeIf { it.isNotBlank() },
+                arState.carFingerprint?.takeIf { it.isNotBlank() },
+                arState.dongleId?.takeIf { it.isNotBlank() }?.let { "ID:${it.take(8)}" },
+            ).joinToString(" · ")
+            if (meta.isNotBlank()) {
+                Text(
+                    text = meta,
+                    color = accent,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Spacer(Modifier.height(2.dp))
+            Surface(
+                onClick = onReconnect,
+                shape = RoundedCornerShape(8.dp),
+                color = accent.copy(alpha = 0.16f),
+                border = BorderStroke(1.dp, accent.copy(alpha = 0.6f)),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Icon(Icons.Default.Refresh, null, tint = accent, modifier = Modifier.size(13.dp))
+                    Text(
+                        text = "Reconnect",
+                        color = accent,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            }
+        }
+    }
+}

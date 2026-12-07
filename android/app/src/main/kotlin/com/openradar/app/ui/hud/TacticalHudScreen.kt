@@ -89,6 +89,7 @@ import androidx.compose.material.icons.filled.TurnSharpRight
 import androidx.compose.material.icons.filled.TurnSlightLeft
 import androidx.compose.material.icons.filled.TurnSlightRight
 import androidx.compose.material.icons.filled.UTurnLeft
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material.icons.filled.WaterDrop
 import androidx.compose.material3.Button
@@ -127,6 +128,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.openradar.app.engine.RadarEngineController
 import com.openradar.app.overlay.FloatingHudService
+import com.openradar.app.ui.ar.CommaArCameraSurface
 import com.openradar.app.ui.map.LockstepMapSurface
 import com.openradar.app.ui.map.RallyTurnArrowRenderer
 import com.openradar.app.ui.obsidian.Obsidian
@@ -136,6 +138,8 @@ import com.openradar.app.voice.VoiceListenerState
 import com.openradar.core.data.sabre.SabrePluginState
 import com.openradar.core.data.sabre.SabreReportType
 import com.openradar.core.data.update.UpdateState
+import com.openradar.core.engine.ar.ArDisplayMode
+import com.openradar.core.engine.ar.CommaArConnectionStatus
 import com.openradar.core.engine.model.EngineState
 import com.openradar.core.engine.model.GeoPoint
 import com.openradar.core.engine.model.GpsHealthState
@@ -207,6 +211,9 @@ fun TacticalHudScreen(
     val sabreState by controller.sabreState.collectAsState()
     val sabreFeedback by controller.sabreFeedback.collectAsState()
     val voiceState by controller.voiceState.collectAsState()
+    val commaArState by controller.commaArState.collectAsState()
+    val effectiveArMode by controller.effectiveArDisplayMode.collectAsState()
+    val liveAircraftTracks by controller.liveAircraftTracks.collectAsState()
 
     var manualZoomDelta by remember { mutableFloatStateOf(0f) }
     var recenterNonce by remember { mutableIntStateOf(0) }
@@ -271,12 +278,34 @@ fun TacticalHudScreen(
         val layoutSpec = remember(maxWidth, maxHeight) {
             ViewportCenteringSolver.resolveLayout(maxWidth.value, maxHeight.value)
         }
+        val arSplitWidthDp = remember(maxWidth, layoutSpec, settings.commaAr.splitMapFraction) {
+            val usable = (maxWidth.value - layoutSpec.railWidthDp - 12f).coerceAtLeast(160f)
+            (usable * (1f - settings.commaAr.splitMapFraction.coerceIn(0.30f, 0.62f))).coerceAtLeast(140f)
+        }
+        val arSplitHeightDp = remember(maxHeight, layoutSpec) {
+            ((maxHeight.value - layoutSpec.bottomCardHeightDp - 72f) * 0.46f).coerceIn(140f, 340f)
+        }
+        val mapLayoutSpec = remember(layoutSpec, effectiveArMode, arSplitWidthDp, arSplitHeightDp) {
+            if (effectiveArMode == ArDisplayMode.SPLIT) {
+                when (layoutSpec.mode) {
+                    HudLayoutMode.SIDE_RAIL_LEFT -> layoutSpec.copy(
+                        leftInsetDp = layoutSpec.leftInsetDp + arSplitWidthDp + 6f,
+                    )
+                    HudLayoutMode.BOTTOM_CARD -> layoutSpec.copy(
+                        topInsetDp = layoutSpec.topInsetDp + arSplitHeightDp + 6f,
+                    )
+                    HudLayoutMode.COMPACT_OVERLAY -> layoutSpec
+                }
+            } else {
+                layoutSpec
+            }
+        }
 
-        // 1. Full-bleed 60 FPS Lockstep MapLibre Surface
+        // 1. Full-bleed 60 FPS Lockstep MapLibre Surface (permanently mounted -> zero GL reload on AR toggle!)
         LockstepMapSurface(
             controller = controller,
             engineState = engineState,
-            layoutSpec = layoutSpec,
+            layoutSpec = mapLayoutSpec,
             styleUri = activeStyleUri,
             terrainUrl = manifestState.manifest.terrainHillshade?.urlTemplate,
             weatherTileUrl = resolvedWeatherUrl,
@@ -297,6 +326,77 @@ fun TacticalHudScreen(
             onMapLongPress = { pt -> droppedPin = pt },
             modifier = Modifier.fillMaxSize(),
         )
+
+        // 1b. Comma Four Live AR Cockpit Layer (SPLIT or FULLSCREEN, cleanly beneath tactical rails)
+        if (effectiveArMode == ArDisplayMode.FULLSCREEN) {
+            CommaArCameraSurface(
+                arState = commaArState,
+                engineState = engineState,
+                navigationState = navigationState,
+                aircraftTracks = liveAircraftTracks,
+                arSettings = settings.commaAr,
+                alertFilters = settings.alerts,
+                effectiveMode = effectiveArMode,
+                isFullscreen = true,
+                syncedTelemetryProvider = controller::syncedArTelemetry,
+                onAttachSurface = controller::attachArSurface,
+                onCycleLens = controller::cycleArCameraLens,
+                onToggleFullscreenSplit = controller::toggleArSplitFullscreen,
+                onCloseToMap = controller::closeArToMap,
+                onReconnect = controller::reconnectCommaAr,
+                topBarStartPadding = if (layoutSpec.mode == HudLayoutMode.SIDE_RAIL_LEFT) {
+                    (layoutSpec.railWidthDp + 10f).dp
+                } else 8.dp,
+                topBarTopPadding = if (layoutSpec.mode == HudLayoutMode.BOTTOM_CARD) 54.dp else 6.dp,
+                topBarEndPadding = if (layoutSpec.mode == HudLayoutMode.COMPACT_OVERLAY) 8.dp else 50.dp,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else if (effectiveArMode == ArDisplayMode.SPLIT) {
+            val splitModifier = when (layoutSpec.mode) {
+                HudLayoutMode.SIDE_RAIL_LEFT -> Modifier
+                    .align(Alignment.CenterStart)
+                    .padding(start = (layoutSpec.railWidthDp + 8f).dp, top = 4.dp, bottom = 4.dp)
+                    .width(arSplitWidthDp.dp)
+                    .fillMaxHeight()
+                HudLayoutMode.BOTTOM_CARD -> Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(start = 8.dp, top = 54.dp, end = 54.dp)
+                    .fillMaxWidth()
+                    .height(arSplitHeightDp.dp)
+                HudLayoutMode.COMPACT_OVERLAY -> Modifier.fillMaxSize()
+            }
+            Surface(
+                modifier = splitModifier,
+                shape = RoundedCornerShape(12.dp),
+                color = Color(0xFF04070D),
+                border = BorderStroke(
+                    width = 1.5.dp,
+                    color = if (commaArState.status == CommaArConnectionStatus.STREAMING) {
+                        AccentCyan.copy(alpha = 0.85f)
+                    } else {
+                        PanelBorder
+                    },
+                ),
+            ) {
+                CommaArCameraSurface(
+                    arState = commaArState,
+                    engineState = engineState,
+                    navigationState = navigationState,
+                    aircraftTracks = liveAircraftTracks,
+                    arSettings = settings.commaAr,
+                    alertFilters = settings.alerts,
+                    effectiveMode = effectiveArMode,
+                    isFullscreen = false,
+                    syncedTelemetryProvider = controller::syncedArTelemetry,
+                    onAttachSurface = controller::attachArSurface,
+                    onCycleLens = controller::cycleArCameraLens,
+                    onToggleFullscreenSplit = controller::toggleArSplitFullscreen,
+                    onCloseToMap = controller::closeArToMap,
+                    onReconnect = controller::reconnectCommaAr,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+        }
 
         // Active spatial threats (strictly in-path — never notify behind or off-path!)
         val maxThreatBadges = if (navigationState.isActive) 2 else 3
@@ -350,6 +450,9 @@ fun TacticalHudScreen(
                     weatherEnabled = engineState.weatherOverlayEnabled,
                     floatingHudRunning = floatingHudRunning,
                     navActive = navigationState.isActive,
+                    arActive = effectiveArMode != ArDisplayMode.OFF,
+                    arConnected = commaArState.status == CommaArConnectionStatus.STREAMING ||
+                        commaArState.status == CommaArConnectionStatus.CONNECTED_IDLE,
                     compact = layoutSpec.denseTypography,
                     onZoomIn = { manualZoomDelta = (manualZoomDelta + 0.7f).coerceAtMost(3.5f) },
                     onZoomOut = { manualZoomDelta = (manualZoomDelta - 0.7f).coerceAtLeast(-3.0f) },
@@ -361,6 +464,7 @@ fun TacticalHudScreen(
                     onToggleWeather = controller::toggleWeatherOverlay,
                     onToggleFloatingHud = toggleFloatingHud,
                     onOpenNavSearch = { showNavSearchDialog = true },
+                    onCycleArMode = controller::cycleArDisplayMode,
                     modifier = Modifier
                         .align(Alignment.CenterEnd)
                         .padding(end = 6.dp),
@@ -394,6 +498,9 @@ fun TacticalHudScreen(
                     weatherEnabled = engineState.weatherOverlayEnabled,
                     floatingHudRunning = floatingHudRunning,
                     navActive = navigationState.isActive,
+                    arActive = effectiveArMode != ArDisplayMode.OFF,
+                    arConnected = commaArState.status == CommaArConnectionStatus.STREAMING ||
+                        commaArState.status == CommaArConnectionStatus.CONNECTED_IDLE,
                     compact = false,
                     onZoomIn = { manualZoomDelta = (manualZoomDelta + 0.7f).coerceAtMost(3.5f) },
                     onZoomOut = { manualZoomDelta = (manualZoomDelta - 0.7f).coerceAtLeast(-3.0f) },
@@ -405,6 +512,7 @@ fun TacticalHudScreen(
                     onToggleWeather = controller::toggleWeatherOverlay,
                     onToggleFloatingHud = toggleFloatingHud,
                     onOpenNavSearch = { showNavSearchDialog = true },
+                    onCycleArMode = controller::cycleArDisplayMode,
                     modifier = Modifier
                         .align(Alignment.CenterEnd)
                         .padding(end = 8.dp),
@@ -2874,6 +2982,8 @@ private fun RightMapControlStrip(
     weatherEnabled: Boolean,
     floatingHudRunning: Boolean,
     navActive: Boolean,
+    arActive: Boolean,
+    arConnected: Boolean,
     compact: Boolean,
     onZoomIn: () -> Unit,
     onZoomOut: () -> Unit,
@@ -2882,11 +2992,29 @@ private fun RightMapControlStrip(
     onToggleWeather: () -> Unit,
     onToggleFloatingHud: () -> Unit,
     onOpenNavSearch: () -> Unit,
+    onCycleArMode: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val btnSize = if (compact) 33.dp else 37.dp
     val iconSize = if (compact) 17.dp else 19.dp
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 6.dp)) {
+        SmallMapButton(
+            onClick = onCycleArMode,
+            highlight = arActive || arConnected,
+            accent = if (arActive) AccentCyan else AccentGreen,
+            sizeDp = btnSize,
+        ) {
+            Icon(
+                Icons.Default.Videocam,
+                "Comma AR View",
+                tint = when {
+                    arActive -> AccentCyan
+                    arConnected -> AccentGreen
+                    else -> TextPrimary
+                },
+                modifier = Modifier.size(iconSize),
+            )
+        }
         SmallMapButton(onClick = onOpenNavSearch, highlight = navActive, sizeDp = btnSize) {
             Icon(
                 Icons.Default.Navigation,

@@ -3,7 +3,9 @@ package com.openradar.app.engine
 import android.content.ComponentName
 import android.content.Context
 import android.os.SystemClock
+import android.view.Surface
 import com.openradar.app.BuildConfig
+import com.openradar.app.ar.CommaArClient
 import com.openradar.app.navigation.CarPlayHudBridge
 import com.openradar.app.offline.OfflineDownloadProgress
 import com.openradar.app.offline.OfflineMapRegionManager
@@ -33,6 +35,11 @@ import com.openradar.core.data.update.GitHubReleaseUpdater
 import com.openradar.core.data.update.UpdateState
 import com.openradar.core.data.weather.ResolvedWeatherTiles
 import com.openradar.core.data.weather.WeatherTileResolver
+import com.openradar.core.engine.ar.ArCameraLens
+import com.openradar.core.engine.ar.ArDisplayMode
+import com.openradar.core.engine.ar.ArModeArbiter
+import com.openradar.core.engine.ar.CommaArLinkState
+import com.openradar.core.engine.ar.CommaArTelemetry
 import com.openradar.core.engine.kinematics.KinematicInterpolator
 import com.openradar.core.engine.model.EngineState
 import com.openradar.core.engine.model.GeoPoint
@@ -154,6 +161,8 @@ class RadarEngineController(private val appContext: Context) {
     )
     private val rallyPacenoteEngine = RallyPacenoteEngine()
     private val carPlayHudBridge = CarPlayHudBridge(appContext)
+    val commaArClient = CommaArClient(appContext)
+    private val arModeArbiter = ArModeArbiter()
 
     private val standaloneDriver = StandaloneDetectorDriver()
     private val unidenDriver = UnidenBleDriver(
@@ -234,6 +243,16 @@ class RadarEngineController(private val appContext: Context) {
     val sabreState: StateFlow<SabrePluginState> = sabreClient.state
     val voiceState: StateFlow<VoiceListenerState> = voiceListener.state
     val ttsState: StateFlow<TtsEngineState> = audioRouter.ttsState
+    val commaArState: StateFlow<CommaArLinkState> = commaArClient.state
+    private val _liveAircraftTracks = MutableStateFlow<List<AircraftTrack>>(emptyList())
+    val liveAircraftTracks: StateFlow<List<AircraftTrack>> = _liveAircraftTracks.asStateFlow()
+    private val _arManualDisplayOverride = MutableStateFlow<ArDisplayMode?>(null)
+    private val _effectiveArDisplayMode = MutableStateFlow(ArDisplayMode.OFF)
+    val effectiveArDisplayMode: StateFlow<ArDisplayMode> = _effectiveArDisplayMode.asStateFlow()
+    private val _arHealthTestBusy = MutableStateFlow(false)
+    val arHealthTestBusy: StateFlow<Boolean> = _arHealthTestBusy.asStateFlow()
+    private val _arHealthTestResult = MutableStateFlow<String?>(null)
+    val arHealthTestResult: StateFlow<String?> = _arHealthTestResult.asStateFlow()
     private val _sabreFeedback = MutableStateFlow<Pair<Long, String>?>(null)
     val sabreFeedback: StateFlow<Pair<Long, String>?> = _sabreFeedback.asStateFlow()
 
@@ -463,6 +482,8 @@ class RadarEngineController(private val appContext: Context) {
         }
         val vc = settings.value.voice
         voiceListener.configure(vc.handsFreeWakeWordEnabled, vc.wakePhrase, vc.preferOfflineRecognition)
+        commaArClient.configure(settings.value.commaAr, shouldRun = true)
+        refreshArModeAndLens()
         startHealthWatchdog()
         startLiveDataLoop()
         startWeatherRefreshLoop()
@@ -498,7 +519,117 @@ class RadarEngineController(private val appContext: Context) {
         crowdsourcedProvider.unregisterExternalPluginReceiver()
         sabreClient.stop(sendShutdownBroadcast = true)
         voiceListener.stop()
+        commaArClient.stop()
         carPlayHudBridge.clear(settings.value.navigation.autoNaviBroadcastEnabled)
+    }
+
+    // =========================================================================
+    // Comma Four Augmented Reality Link (HEVC/H.264 Video + 3D Tactical HUD)
+    // =========================================================================
+
+    fun attachArSurface(surface: Surface?) {
+        commaArClient.attachSurface(surface)
+    }
+
+    fun syncedArTelemetry(): CommaArTelemetry? = commaArClient.syncedTelemetry()
+
+    fun reconnectCommaAr() {
+        commaArClient.reconnectNow()
+    }
+
+    fun cycleArDisplayMode() {
+        val cfg = settings.value.commaAr
+        if (!cfg.enabled) {
+            updateSettings { it.copy(commaAr = it.commaAr.copy(enabled = true)) }
+            _arManualDisplayOverride.value = ArDisplayMode.SPLIT
+            refreshArModeAndLens()
+            return
+        }
+        val current = _effectiveArDisplayMode.value
+        _arManualDisplayOverride.value = when (current) {
+            ArDisplayMode.OFF -> ArDisplayMode.SPLIT
+            ArDisplayMode.SPLIT -> ArDisplayMode.FULLSCREEN
+            ArDisplayMode.FULLSCREEN, ArDisplayMode.AUTO_TURN -> {
+                if (cfg.displayMode == ArDisplayMode.AUTO_TURN) ArDisplayMode.OFF else ArDisplayMode.OFF
+            }
+        }
+        refreshArModeAndLens()
+    }
+
+    fun toggleArSplitFullscreen() {
+        val current = _effectiveArDisplayMode.value
+        _arManualDisplayOverride.value = if (current == ArDisplayMode.FULLSCREEN) {
+            ArDisplayMode.SPLIT
+        } else {
+            ArDisplayMode.FULLSCREEN
+        }
+        refreshArModeAndLens()
+    }
+
+    fun closeArToMap() {
+        val cfg = settings.value.commaAr
+        _arManualDisplayOverride.value = if (cfg.displayMode == ArDisplayMode.OFF) null else ArDisplayMode.OFF
+        refreshArModeAndLens()
+    }
+
+    fun setArDisplayModeSetting(mode: ArDisplayMode) {
+        _arManualDisplayOverride.value = null
+        arModeArbiter.reset()
+        updateSettings { it.copy(commaAr = it.commaAr.copy(displayMode = mode)) }
+        refreshArModeAndLens()
+    }
+
+    fun cycleArCameraLens() {
+        val next = when (settings.value.commaAr.cameraLens) {
+            ArCameraLens.AUTO -> ArCameraLens.WIDE
+            ArCameraLens.WIDE -> ArCameraLens.NARROW
+            ArCameraLens.NARROW -> ArCameraLens.QCAM
+            ArCameraLens.QCAM -> ArCameraLens.AUTO
+        }
+        setArCameraLens(next)
+    }
+
+    fun setArCameraLens(lens: ArCameraLens) {
+        updateSettings { it.copy(commaAr = it.commaAr.copy(cameraLens = lens)) }
+        refreshArModeAndLens()
+    }
+
+    fun testCommaArConnection() {
+        if (_arHealthTestBusy.value) return
+        _arHealthTestBusy.value = true
+        _arHealthTestResult.value = "Probing Comma Four…"
+        scope.launch {
+            val res = commaArClient.testHealth()
+            _arHealthTestResult.value = res.fold(
+                onSuccess = { it },
+                onFailure = { "Failed: ${it.message ?: "Unreachable"}" },
+            )
+            _arHealthTestBusy.value = false
+        }
+    }
+
+    private fun refreshArModeAndLens(nowMs: Long = System.currentTimeMillis()) {
+        val cfg = settings.value.commaAr
+        val nav = _navigationState.value
+        val mode = arModeArbiter.effectiveDisplayMode(
+            settings = cfg,
+            manualOverride = _arManualDisplayOverride.value,
+            navState = nav,
+            nowMs = nowMs,
+        )
+        if (_effectiveArDisplayMode.value != mode) {
+            _effectiveArDisplayMode.value = mode
+        }
+
+        val speedMph = _engineState.value.pose?.speedMph
+            ?: (commaArState.value.telemetry?.vEgoMps?.let { it * 2.2369362920544 } ?: 0.0)
+        val desiredCam = arModeArbiter.desiredCameraName(
+            settings = cfg,
+            speedMph = speedMph,
+            navState = nav,
+            currentCameraName = commaArState.value.activeCamera,
+        )
+        commaArClient.setCamera(desiredCam)
     }
 
     // =========================================================================
@@ -1161,6 +1292,7 @@ class RadarEngineController(private val appContext: Context) {
         if (!enabled) {
             livePmTilesCameras = emptyList()
             liveAircraft = emptyList()
+            _liveAircraftTracks.value = emptyList()
             liveHttpCrowdsourced = emptyList()
             rebuildMergedCrowdsourced()
             applyDetectorStatus(activeDriver.status.value)
@@ -1261,6 +1393,7 @@ class RadarEngineController(private val appContext: Context) {
                             cumulativeTurnDeg = 270.0,
                         ),
                     )
+                    _liveAircraftTracks.value = liveAircraft
                     _engineState.update {
                         it.copy(postedSpeedLimitMps = 29.06, currentStreetName = "I-71 N · Demo 25 Hz")
                     }
@@ -1359,6 +1492,10 @@ class RadarEngineController(private val appContext: Context) {
                 offlinePreferred = cfg.voice.preferOfflineRecognition,
             )
         }
+
+        // 5e. Comma Four AR Link sync
+        commaArClient.configure(cfg.commaAr, shouldRun = started)
+        refreshArModeAndLens()
 
         // 6. Resolve Theme (Manual or Astronomical Sunrise/Sunset)
         val pose = _engineState.value.pose
@@ -1684,6 +1821,7 @@ class RadarEngineController(private val appContext: Context) {
                         gpsRateHz = if (res.health == GpsHealthState.NO_FIX) 0.0 else res.activeRateHz,
                     )
                 }
+                refreshArModeAndLens()
             }
         }
     }
@@ -1721,6 +1859,7 @@ class RadarEngineController(private val appContext: Context) {
                             if (tick % adsbPeriodTicks == 0) {
                                 adsbProvider.ensureWebSocket(wsUrl, pose.position) { tracks ->
                                     liveAircraft = tracks
+                                    _liveAircraftTracks.value = tracks
                                     _engineState.value.pose?.let { p ->
                                         recomputeThreatFusion(p.position, p.bearingDeg, force = true)
                                     }
@@ -1731,6 +1870,7 @@ class RadarEngineController(private val appContext: Context) {
                             if (tick % adsbPeriodTicks == 0 && adsbFetchJob?.isActive != true) {
                                 adsbFetchJob = launch(Dispatchers.IO) {
                                     liveAircraft = adsbProvider.fetchSnapshot(manifest.aircraft, pose.position)
+                                    _liveAircraftTracks.value = liveAircraft
                                     recomputeThreatFusion(pose.position, pose.bearingDeg, force = true)
                                 }
                             }
@@ -1818,6 +1958,7 @@ class RadarEngineController(private val appContext: Context) {
                 startNavigationTo(activeRoute.destination, activeRoute.destinationName, activeRoute.destinationSubtitle)
             }
         }
+        refreshArModeAndLens(nowMs)
 
         // 2. Rally Co-Pilot curvature, turn rate, intersection & stop-sign evaluation
         if (cfg.rally.enabled) {

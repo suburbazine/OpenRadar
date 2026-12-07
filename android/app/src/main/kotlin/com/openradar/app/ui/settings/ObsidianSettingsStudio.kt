@@ -48,6 +48,7 @@ import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DrawerValue
@@ -110,6 +111,10 @@ import com.openradar.core.data.sabre.SabrePluginState
 import com.openradar.core.data.update.UpdateState
 import com.openradar.core.data.weather.ResolvedWeatherTiles
 import com.openradar.core.data.weather.WeatherTileResolver
+import com.openradar.core.engine.ar.ArCameraLens
+import com.openradar.core.engine.ar.ArDisplayMode
+import com.openradar.core.engine.ar.CommaArConnectionStatus
+import com.openradar.core.engine.ar.CommaArLinkState
 import com.openradar.core.engine.model.GeoPoint
 import com.openradar.core.engine.model.GpsHealthState
 import com.openradar.core.engine.navigation.ActiveNavigationState
@@ -147,6 +152,7 @@ private enum class SettingsCategory(
     DISPLAY("MAP & DISPLAY", "Display & Theme", "Auto sun, units, tilt, rings & pill offset", Icons.Default.Map, Obsidian.Cyan),
     OVERLAYS("MAP & DISPLAY", "Overlays & Risk", "3D terrain, weather, heatmap & risk gauge", Icons.Default.Layers, Obsidian.Teal),
     NAV_RALLY("NAVIGATION & RALLY", "Navigation & Rally", "Turn-by-turn, CarPlay HUD & WRC co-pilot", Icons.Default.Navigation, Obsidian.Cyan),
+    COMMA_AR("NAVIGATION & RALLY", "Comma AR Link", "Live C4 cameras, 3D nav arrows & sky radar", Icons.Default.Videocam, Obsidian.Emerald),
     OFFLINE("NAVIGATION & RALLY", "Offline Regions", "Preload maps, 3D buildings, PSL & rally roads", Icons.Default.Download, Obsidian.Emerald),
     ALERTS("RADAR & ALERTS", "Alerts & Filters", "Activation speed, ranges, cameras & aircraft", Icons.Default.NotificationsActive, Obsidian.Orange),
     DETECTORS("RADAR & ALERTS", "Radar Detectors", "Uniden R8/R4/R9, Valentine V1G2 & rules", Icons.Default.Radar, Obsidian.Crimson),
@@ -196,6 +202,9 @@ fun ObsidianSettingsStudio(
     val sabreState by controller.sabreState.collectAsState()
     val voiceState by controller.voiceState.collectAsState()
     val ttsState by controller.ttsState.collectAsState()
+    val commaArState by controller.commaArState.collectAsState()
+    val arHealthBusy by controller.arHealthTestBusy.collectAsState()
+    val arHealthResult by controller.arHealthTestResult.collectAsState()
 
     var activeCategory by rememberSaveable { mutableStateOf(SettingsCategory.DISPLAY) }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
@@ -275,6 +284,14 @@ fun ObsidianSettingsStudio(
                             navigationState.isActive && rallyState.active -> "BOTH"
                             navigationState.isActive -> "NAV"
                             rallyState.active -> "RALLY"
+                            else -> null
+                        }
+                        SettingsCategory.COMMA_AR -> when (commaArState.status) {
+                            CommaArConnectionStatus.STREAMING -> "LIVE"
+                            CommaArConnectionStatus.CONNECTED_IDLE -> "IDLE"
+                            CommaArConnectionStatus.DISCOVERING,
+                            CommaArConnectionStatus.CONNECTING,
+                            CommaArConnectionStatus.RECONNECTING -> "SCAN"
                             else -> null
                         }
                         SettingsCategory.OFFLINE -> when {
@@ -386,6 +403,13 @@ fun ObsidianSettingsStudio(
                         navState = navigationState,
                         rallyState = rallyState,
                         ttsState = ttsState,
+                    )
+                    SettingsCategory.COMMA_AR -> CommaArLinkPane(
+                        controller = controller,
+                        settings = settings,
+                        arState = commaArState,
+                        healthBusy = arHealthBusy,
+                        healthResult = arHealthResult,
                     )
                     SettingsCategory.OFFLINE -> OfflineRegionsPane(
                         controller = controller,
@@ -2564,5 +2588,318 @@ private fun OfflineRegionsPane(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun CommaArLinkPane(
+    controller: RadarEngineController,
+    settings: com.openradar.core.engine.settings.OpenRadarSettings,
+    arState: CommaArLinkState,
+    healthBusy: Boolean,
+    healthResult: String?,
+) {
+    val ar = settings.commaAr
+    var hostInput by remember(ar.manualHost) { mutableStateOf(ar.manualHost) }
+    var portInput by remember(ar.wsPort) { mutableStateOf(ar.wsPort.toString()) }
+
+    val (statusLabel, statusColor) = when (arState.status) {
+        CommaArConnectionStatus.STREAMING -> "STREAMING" to Obsidian.Emerald
+        CommaArConnectionStatus.CONNECTED_IDLE -> "PARKED IDLE" to Obsidian.Cyan
+        CommaArConnectionStatus.DISCOVERING -> "SCANNING LAN" to Obsidian.Amber
+        CommaArConnectionStatus.CONNECTING -> "CONNECTING" to Obsidian.Amber
+        CommaArConnectionStatus.RECONNECTING -> "RECONNECTING" to Obsidian.Amber
+        CommaArConnectionStatus.ERROR -> "ERROR" to Obsidian.Crimson
+        CommaArConnectionStatus.DISABLED -> "DISABLED" to Obsidian.TextMuted
+    }
+
+    ObsidianHeroStrip(
+        title = "Comma Four AR Link v1",
+        subtitle = buildString {
+            append(arState.carFingerprint?.takeIf { it.isNotBlank() } ?: "Zero-overhead HEVC/H.264 + 20 Hz 3D telemetry")
+            arState.dongleId?.takeIf { it.isNotBlank() }?.let { append(" · ${it.take(8)}") }
+        },
+        accent = statusColor,
+        trailing = {
+            ObsidianStatusPill(label = statusLabel, color = statusColor)
+        },
+        bottomContent = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                ObsidianMetricTile(
+                    label = "Host",
+                    value = arState.host ?: (ar.manualHost.ifBlank { "Auto" }),
+                    valueColor = Obsidian.Cyan,
+                    modifier = Modifier.weight(1f),
+                )
+                ObsidianMetricTile(
+                    label = "Lens / Codec",
+                    value = "${arState.activeCamera.uppercase(Locale.US)} ${arState.codecName.ifBlank { "—" }}",
+                    valueColor = Obsidian.Emerald,
+                    modifier = Modifier.weight(1f),
+                )
+                ObsidianMetricTile(
+                    label = "Stream",
+                    value = if (arState.videoWidth > 0) {
+                        "${arState.videoFps.roundToInt()} fps"
+                    } else "—",
+                    secondary = if (arState.videoWidth > 0) "${arState.videoWidth}x${arState.videoHeight}" else null,
+                    modifier = Modifier.weight(1f),
+                )
+                ObsidianMetricTile(
+                    label = "LAN RTT",
+                    value = if (arState.latencyMs > 0) "${arState.latencyMs} ms" else "—",
+                    valueColor = if (arState.latencyMs in 1..25) Obsidian.Emerald else Obsidian.Amber,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        },
+    )
+
+    ObsidianCollapsibleCard(
+        title = "Connection & LAN Discovery",
+        subtitle = "Auto-discovers Comma Four on Starlink 5 GHz Wi-Fi or local hotspot (UDP ${ar.discoveryPort})",
+        accent = Obsidian.Cyan,
+    ) {
+        ObsidianToggleRow(
+            title = "Enable Comma AR Link",
+            subtitle = "Connect to Comma Four ar_streamd for live AR video & 3D telemetry",
+            checked = ar.enabled,
+            accent = Obsidian.Emerald,
+            onCheckedChange = { on ->
+                controller.updateSettings { it.copy(commaAr = it.commaAr.copy(enabled = on)) }
+            },
+        )
+        ObsidianToggleRow(
+            title = "Zero-Config LAN Auto-Discovery",
+            subtitle = "Listens & probes UDP ${ar.discoveryPort} across Starlink 5 GHz / Wi-Fi subnet",
+            checked = ar.autoDiscover,
+            accent = Obsidian.Cyan,
+            onCheckedChange = { on ->
+                controller.updateSettings { it.copy(commaAr = it.commaAr.copy(autoDiscover = on)) }
+            },
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            OutlinedTextField(
+                value = hostInput,
+                onValueChange = { hostInput = it },
+                label = { Text("Manual C4 IP (optional)", fontSize = 11.sp) },
+                placeholder = { Text("Auto or 192.168.4.2", fontSize = 11.sp) },
+                singleLine = true,
+                modifier = Modifier.weight(1.6f),
+            )
+            OutlinedTextField(
+                value = portInput,
+                onValueChange = { portInput = it.filter { ch -> ch.isDigit() }.take(5) },
+                label = { Text("WS Port", fontSize = 11.sp) },
+                singleLine = true,
+                modifier = Modifier.weight(0.75f),
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Button(
+                onClick = {
+                    val parsedPort = portInput.toIntOrNull()?.coerceIn(1, 65535) ?: 8091
+                    controller.updateSettings {
+                        it.copy(
+                            commaAr = it.commaAr.copy(
+                                manualHost = hostInput.trim(),
+                                wsPort = parsedPort,
+                            ),
+                        )
+                    }
+                    controller.reconnectCommaAr()
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = Obsidian.Cyan, contentColor = Color(0xFF03131D)),
+                modifier = Modifier.weight(1f),
+            ) {
+                Icon(Icons.Default.Refresh, null, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(5.dp))
+                Text("Save & Connect", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+            OutlinedButton(
+                onClick = { controller.testCommaArConnection() },
+                enabled = !healthBusy,
+                modifier = Modifier.weight(1f),
+            ) {
+                Text(
+                    if (healthBusy) "Testing…" else "Test /health",
+                    color = Obsidian.Emerald,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        }
+        if (!healthResult.isNullOrBlank()) {
+            val ok = healthResult.startsWith("OK")
+            Text(
+                text = healthResult,
+                color = if (ok) Obsidian.Emerald else Obsidian.Amber,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+            )
+        }
+        if (!arState.lastError.isNullOrBlank()) {
+            Text(
+                text = "Link status: ${arState.lastError}",
+                color = Obsidian.Amber,
+                fontSize = 10.5.sp,
+            )
+        }
+    }
+
+    ObsidianCollapsibleCard(
+        title = "Display Mode & Smart Lens Switching",
+        subtitle = "MBUX-style Auto-AR on turns, Split AR + Map, or Fullscreen AR Cockpit",
+        accent = Obsidian.Emerald,
+    ) {
+        ObsidianChipSelector(
+            label = "AR Display Mode",
+            options = listOf(
+                ArDisplayMode.OFF to "Off",
+                ArDisplayMode.AUTO_TURN to "Auto Turn",
+                ArDisplayMode.SPLIT to "Split AR+Map",
+                ArDisplayMode.FULLSCREEN to "Fullscreen AR",
+            ),
+            selected = ar.displayMode,
+            accent = Obsidian.Emerald,
+            onSelect = { controller.setArDisplayModeSetting(it) },
+        )
+        ObsidianChipSelector(
+            label = "Comma Camera Lens",
+            options = listOf(
+                ArCameraLens.AUTO to "Auto",
+                ArCameraLens.WIDE to "Wide 120°",
+                ArCameraLens.NARROW to "Narrow",
+                ArCameraLens.QCAM to "Qcam H.264",
+            ),
+            selected = ar.cameraLens,
+            accent = Obsidian.Cyan,
+            onSelect = { controller.setArCameraLens(it) },
+        )
+        ObsidianSliderRow(
+            title = "Auto-AR Turn Trigger Distance",
+            subtitle = "Expands wide AR camera automatically before upcoming maneuvers",
+            valueLabel = "${ar.autoArTriggerDistanceMeters.roundToInt()} m",
+            value = ar.autoArTriggerDistanceMeters.toFloat(),
+            range = 80f..600f,
+            accent = Obsidian.Emerald,
+            onValueChange = { v ->
+                controller.updateSettings {
+                    it.copy(commaAr = it.commaAr.copy(autoArTriggerDistanceMeters = (v / 10f).roundToInt() * 10.0))
+                }
+            },
+        )
+        ObsidianSliderRow(
+            title = "Post-Turn Hold Duration",
+            valueLabel = "${ar.autoArHoldAfterTurnSeconds.roundToInt()} s",
+            value = ar.autoArHoldAfterTurnSeconds.toFloat(),
+            range = 0f..12f,
+            steps = 11,
+            accent = Obsidian.Cyan,
+            onValueChange = { v ->
+                controller.updateSettings {
+                    it.copy(commaAr = it.commaAr.copy(autoArHoldAfterTurnSeconds = v.roundToInt().toDouble()))
+                }
+            },
+        )
+        ObsidianSliderRow(
+            title = "Auto Wide Lens Below Speed",
+            subtitle = "Switches Auto lens to Wide 120° in city driving and Narrow on highway",
+            valueLabel = "${ar.wideLensBelowMph.roundToInt()} mph",
+            value = ar.wideLensBelowMph.toFloat(),
+            range = 10f..55f,
+            accent = Obsidian.Cyan,
+            onValueChange = { v ->
+                controller.updateSettings {
+                    it.copy(commaAr = it.commaAr.copy(wideLensBelowMph = v.roundToInt().toDouble()))
+                }
+            },
+        )
+        ObsidianSliderRow(
+            title = "Split Mode Map Width Share",
+            subtitle = "Balance between Live AR Camera (left) and Tactical Map (right)",
+            valueLabel = "${(ar.splitMapFraction * 100f).roundToInt()}% Map",
+            value = ar.splitMapFraction,
+            range = 0.30f..0.60f,
+            accent = Obsidian.Teal,
+            onValueChange = { v ->
+                controller.updateSettings {
+                    it.copy(commaAr = it.commaAr.copy(splitMapFraction = (v * 100f).roundToInt() / 100f))
+                }
+            },
+        )
+    }
+
+    ObsidianCollapsibleCard(
+        title = "3D Augmented Reality Tactical Layers",
+        subtitle = "Choose which Comma Chronos and OpenRadar 3D overlays project onto the road & sky",
+        accent = Obsidian.Violet,
+    ) {
+        ObsidianToggleRow(
+            title = "Chronos 3D Driving Path Ribbon",
+            subtitle = "Live openpilot planned path with engagement & blinker accents",
+            checked = ar.showChronosPath,
+            accent = Obsidian.Emerald,
+            onCheckedChange = { on -> controller.updateSettings { it.copy(commaAr = it.commaAr.copy(showChronosPath = on)) } },
+        )
+        ObsidianToggleRow(
+            title = "Lane Lines & Road Edges",
+            subtitle = "Calibrated modelV2 lane markers and amber road boundaries",
+            checked = ar.showLaneLines,
+            accent = Obsidian.Cyan,
+            onCheckedChange = { on -> controller.updateSettings { it.copy(commaAr = it.commaAr.copy(showLaneLines = on)) } },
+        )
+        ObsidianToggleRow(
+            title = "Lead Vehicle Target Brackets",
+            subtitle = "Radar/vision distance & closing speed tactical brackets",
+            checked = ar.showLeadBrackets,
+            accent = Obsidian.Amber,
+            onCheckedChange = { on -> controller.updateSettings { it.copy(commaAr = it.commaAr.copy(showLeadBrackets = on)) } },
+        )
+        ObsidianToggleRow(
+            title = "3D Navigation Route Carpet",
+            subtitle = "Projects OpenRadar turn-by-turn route along the asphalt ahead",
+            checked = ar.showNavRouteCarpet,
+            accent = Obsidian.Cyan,
+            onCheckedChange = { on -> controller.updateSettings { it.copy(commaAr = it.commaAr.copy(showNavRouteCarpet = on)) } },
+        )
+        ObsidianToggleRow(
+            title = "Floating 3D Turn Arrows",
+            subtitle = "Mercedes MBUX-style floating maneuver chevron + street name",
+            checked = ar.showNavTurnArrows,
+            accent = Obsidian.Emerald,
+            onCheckedChange = { on -> controller.updateSettings { it.copy(commaAr = it.commaAr.copy(showNavTurnArrows = on)) } },
+        )
+        ObsidianToggleRow(
+            title = "3D Road Threats (Police / Cameras / ALPR)",
+            subtitle = "Geo-anchored distance pins for enforcement & road hazards ahead",
+            checked = ar.showRoadThreats,
+            accent = Obsidian.Crimson,
+            onCheckedChange = { on -> controller.updateSettings { it.copy(commaAr = it.commaAr.copy(showRoadThreats = on)) } },
+        )
+        ObsidianToggleRow(
+            title = "3D Sky ADS-B Patrol Aircraft",
+            subtitle = "True-altitude sky markers + top-edge compass pips for orbiting aircraft",
+            checked = ar.showSkyAircraft,
+            accent = Obsidian.Orange,
+            onCheckedChange = { on -> controller.updateSettings { it.copy(commaAr = it.commaAr.copy(showSkyAircraft = on)) } },
+        )
+        ObsidianToggleRow(
+            title = "Comma Status Pill (PIDD / HBA / Lens / FPS)",
+            subtitle = "Compact top telemetry bar & quick Split/Fullscreen/Lens controls",
+            checked = ar.showCommaStatusPills,
+            accent = Obsidian.Teal,
+            onCheckedChange = { on -> controller.updateSettings { it.copy(commaAr = it.commaAr.copy(showCommaStatusPills = on)) } },
+        )
     }
 }
