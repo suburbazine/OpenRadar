@@ -298,7 +298,8 @@ fun CommaArCameraSurface(
         val rightBlinker = activeTelemetry?.rightBlinker == true
 
         Canvas(modifier = Modifier.fillMaxSize()) {
-            val scaleFactor = (size.width / 600f).coerceIn(0.68f, 1.35f)
+            if (size.width < 8f || size.height < 8f) return@Canvas
+            val scaleFactor = (size.width / 600f).safeCoerceIn(0.68f, 1.35f)
 
             // Subtle top & bottom vignette for high-contrast HUD legibility in bright sun
             drawRect(
@@ -510,8 +511,9 @@ private fun DrawScope.drawRibbonPolygon(
     }
     fillPath.close()
 
-    val safeMinY = minY.coerceIn(0f, size.height)
-    val safeMaxY = maxY.coerceIn(safeMinY + 1f, size.height)
+    val maxAllowedStart = (size.height - 1f).coerceAtLeast(0f)
+    val safeMinY = minY.safeCoerceIn(0f, maxAllowedStart)
+    val safeMaxY = maxY.safeCoerceIn(safeMinY + 1f, maxOf(size.height, safeMinY + 1f))
     drawPath(
         path = fillPath,
         brush = Brush.verticalGradient(
@@ -555,12 +557,12 @@ private fun DrawScope.drawLeadBracket(
     val bottomY = lead.y
     if (cx < -100f || cx > size.width + 100f || bottomY < -40f || bottomY > size.height + 100f) return
 
-    val w = lead.widthPx.coerceIn(28f * scaleFactor, size.width * 0.55f)
-    val h = (w * 0.56f).coerceIn(20f * scaleFactor, size.height * 0.42f)
+    val w = lead.widthPx.safeCoerceIn(28f * scaleFactor, (size.width * 0.55f).coerceAtLeast(28f * scaleFactor))
+    val h = (w * 0.56f).safeCoerceIn(20f * scaleFactor, (size.height * 0.42f).coerceAtLeast(20f * scaleFactor))
     val topY = bottomY - h
     val leftX = cx - w * 0.5f
     val rightX = cx + w * 0.5f
-    val corner = (w * 0.22f).coerceIn(8f * scaleFactor, 22f * scaleFactor)
+    val corner = (w * 0.22f).safeCoerceIn(8f * scaleFactor, 22f * scaleFactor)
 
     val closingFast = lead.vRel < -2.5
     val accent = when {
@@ -610,7 +612,7 @@ private fun DrawScope.drawLeadBracket(
     }
 
     drawTagPill(
-        centerX = cx.coerceIn(48f * scaleFactor, size.width - 48f * scaleFactor),
+        centerX = cx.safeCoerceIn(48f * scaleFactor, size.width - 48f * scaleFactor),
         bottomY = (topY - 6f * scaleFactor).coerceAtLeast(28f * scaleFactor),
         text = label,
         accent = accent,
@@ -656,9 +658,9 @@ private fun DrawScope.drawNavTurnMarker(
     }
 
     val sp = turn.screenPoint!!
-    val cx = sp.x.coerceIn(70f * scaleFactor, size.width - 70f * scaleFactor)
+    val cx = sp.x.safeCoerceIn(70f * scaleFactor, size.width - 70f * scaleFactor)
     val bobOffset = (pulse - 0.5f) * 8f * scaleFactor
-    val anchorY = sp.y.coerceIn(size.height * 0.24f, size.height * 0.84f)
+    val anchorY = sp.y.safeCoerceIn(size.height * 0.24f, size.height * 0.84f)
     val floatY = (anchorY - 38f * scaleFactor + bobOffset).coerceAtLeast(52f * scaleFactor)
 
     // Glowing vertical ground tether + asphalt target ring
@@ -710,9 +712,9 @@ private fun DrawScope.drawRoadThreatPin(
         ThreatSeverity.MEDIUM -> Color(0xFFFACC15)
         ThreatSeverity.ADVISORY -> Color(0xFF38BDF8)
     }
-    val cx = marker.screenPoint.x.coerceIn(58f * scaleFactor, size.width - 58f * scaleFactor)
-    val groundY = marker.screenPoint.y.coerceIn(48f * scaleFactor, size.height - 14f * scaleFactor)
-    val pinLift = (26f * marker.scale * scaleFactor).coerceIn(16f, 44f)
+    val cx = marker.screenPoint.x.safeCoerceIn(58f * scaleFactor, size.width - 58f * scaleFactor)
+    val groundY = marker.screenPoint.y.safeCoerceIn(48f * scaleFactor, size.height - 14f * scaleFactor)
+    val pinLift = (26f * marker.scale * scaleFactor).safeCoerceIn(16f, 44f)
     val pillBottom = (groundY - pinLift).coerceAtLeast(36f * scaleFactor)
 
     // Asphalt pin dot & vertical stem
@@ -775,8 +777,8 @@ private fun DrawScope.drawSkyAircraftMarker(
 
     if (marker.inView && marker.screenPoint != null) {
         val sp = marker.screenPoint!!
-        val cx = sp.x.coerceIn(54f * scaleFactor, size.width - 54f * scaleFactor)
-        val cy = sp.y.coerceIn(topSafeY + 20f * scaleFactor, size.height * 0.52f)
+        val cx = sp.x.safeCoerceIn(54f * scaleFactor, size.width - 54f * scaleFactor)
+        val cy = sp.y.safeCoerceIn(topSafeY + 20f * scaleFactor, size.height * 0.52f)
 
         // Pulsing aviation radar diamond in the sky
         val r = (8f + if (marker.isOrbiting) 3f * pulse else 0f) * scaleFactor
@@ -811,7 +813,7 @@ private fun DrawScope.drawSkyAircraftMarker(
         // Off-screen top-edge sky compass pip for patrolling / orbiting aircraft
         val frac = ((marker.edgeBearingDeg.toFloat() / 90f).coerceIn(-1f, 1f) + 1f) * 0.5f
         val cx = (58f * scaleFactor + frac * (size.width - 116f * scaleFactor))
-            .coerceIn(58f * scaleFactor, size.width - 58f * scaleFactor)
+            .safeCoerceIn(58f * scaleFactor, size.width - 58f * scaleFactor)
         val dirPrefix = if (marker.edgeBearingDeg < 0.0) "◀ " else ""
         val dirSuffix = if (marker.edgeBearingDeg >= 0.0) " ▶" else ""
         val label = "${dirPrefix}✈ ${marker.callsign.take(6)} $distTxt$dirSuffix"
@@ -849,8 +851,8 @@ private fun DrawScope.drawTagPill(
     val pillW = textWidth + padX * 2f
     val pillH = textH + padY * 2f
 
-    val left = (centerX - pillW * 0.5f).coerceIn(4f, (size.width - pillW - 4f).coerceAtLeast(4f))
-    val top = (bottomY - pillH).coerceIn(4f, (size.height - pillH - 4f).coerceAtLeast(4f))
+    val left = (centerX - pillW * 0.5f).safeCoerceIn(4f, (size.width - pillW - 4f).coerceAtLeast(4f))
+    val top = (bottomY - pillH).safeCoerceIn(4f, (size.height - pillH - 4f).coerceAtLeast(4f))
     val rect = RectF(left, top, left + pillW, top + pillH)
     val radius = pillH * 0.34f
 
@@ -865,6 +867,11 @@ private fun DrawScope.drawTagPill(
         val baseline = rect.centerY() - (fm.ascent + fm.descent) * 0.5f
         nc.drawText(text, rect.centerX(), baseline, textPaint)
     }
+}
+
+private fun Float.safeCoerceIn(minVal: Float, maxVal: Float): Float {
+    if (!this.isFinite()) return minVal
+    return if (maxVal <= minVal) minVal else this.coerceIn(minVal, maxVal)
 }
 
 private fun maneuverGlyph(m: NavManeuverType): String = when (m) {

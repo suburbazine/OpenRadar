@@ -664,7 +664,7 @@ object ArSceneBuilder {
             val screen = camera.project(lead.dRel, yRight, roadZ, viewport) ?: continue
             val widthPx = ((LEAD_VEHICLE_WIDTH_M * effFocal) / lead.dRel)
                 .toFloat()
-                .coerceIn(4f, viewport.widthPx)
+                .coerceIn(4f, viewport.widthPx.coerceAtLeast(4f))
 
             out.add(
                 ArLeadMarker(
