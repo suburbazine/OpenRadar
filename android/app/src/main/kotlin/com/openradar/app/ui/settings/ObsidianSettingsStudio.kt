@@ -118,6 +118,8 @@ import com.openradar.core.engine.ar.CommaArLinkState
 import com.openradar.core.engine.ar.CommaLeadAssistState
 import com.openradar.core.engine.ar.LeadAssistAlertKind
 import com.openradar.core.engine.ar.LeadAssistSensitivity
+import com.openradar.core.engine.ar.TboxBridgeLinkStatus
+import com.openradar.core.engine.ar.TboxVisionSnapshot
 import com.openradar.core.engine.model.GeoPoint
 import com.openradar.core.engine.model.GpsHealthState
 import com.openradar.core.engine.navigation.ActiveNavigationState
@@ -208,6 +210,8 @@ fun ObsidianSettingsStudio(
     val ttsState by controller.ttsState.collectAsState()
     val commaArState by controller.commaArState.collectAsState()
     val leadAssistState by controller.leadAssistState.collectAsState()
+    val visionState by controller.visionState.collectAsState()
+    val bridgeLinkStatus by controller.bridgeLinkStatus.collectAsState()
     val arHealthBusy by controller.arHealthTestBusy.collectAsState()
     val arHealthResult by controller.arHealthTestResult.collectAsState()
 
@@ -414,6 +418,8 @@ fun ObsidianSettingsStudio(
                         settings = settings,
                         arState = commaArState,
                         leadAssistState = leadAssistState,
+                        visionState = visionState,
+                        bridgeStatus = bridgeLinkStatus,
                         healthBusy = arHealthBusy,
                         healthResult = arHealthResult,
                     )
@@ -2659,6 +2665,8 @@ private fun CommaArLinkPane(
     settings: com.openradar.core.engine.settings.OpenRadarSettings,
     arState: CommaArLinkState,
     leadAssistState: CommaLeadAssistState,
+    visionState: TboxVisionSnapshot,
+    bridgeStatus: TboxBridgeLinkStatus,
     healthBusy: Boolean,
     healthResult: String?,
 ) {
@@ -3037,6 +3045,122 @@ private fun CommaArLinkPane(
                 )
             }
         }
+    }
+
+    ObsidianCollapsibleCard(
+        title = "Tbox NPU Vision & Sunnypilot Bridge",
+        subtitle = "Runs 5 FPS INT8 vision on Qualcomm Hexagon NNAPI & pushes tactical advisories back to Comma Four",
+        accent = Obsidian.Cyan,
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            ObsidianMetricTile(
+                label = "Accelerator",
+                value = visionState.delegate.ifBlank { "IDLE" },
+                valueColor = if (visionState.delegate == "NNAPI_NPU") Obsidian.Emerald else Obsidian.Cyan,
+                modifier = Modifier.weight(1f),
+            )
+            ObsidianMetricTile(
+                label = "Vision Rate",
+                value = if (visionState.fps > 0.1f) String.format(Locale.US, "%.1f fps", visionState.fps) else "—",
+                secondary = if (visionState.inferenceMs > 0) "${visionState.inferenceMs} ms" else null,
+                modifier = Modifier.weight(1f),
+            )
+            ObsidianMetricTile(
+                label = "Bridge TX",
+                value = when {
+                    bridgeStatus.sunnypilotAcked -> "LINKED"
+                    bridgeStatus.uplinkActive -> "TX ${bridgeStatus.packetsSent}"
+                    else -> "IDLE"
+                },
+                valueColor = if (bridgeStatus.sunnypilotAcked) Obsidian.Emerald else Obsidian.Amber,
+                secondary = bridgeStatus.lastAdvisoryReason.takeIf { it != "NONE" },
+                modifier = Modifier.weight(1f),
+            )
+        }
+        ObsidianToggleRow(
+            title = "Tbox NPU Vision Co-Processor (5 FPS)",
+            subtitle = "Runs EfficientDet-Lite0 INT8 + strobe/OCR detectors headless or alongside AR view",
+            checked = ar.tboxVisionEnabled,
+            accent = Obsidian.Cyan,
+            onCheckedChange = { on ->
+                controller.updateSettings { it.copy(commaAr = it.commaAr.copy(tboxVisionEnabled = on)) }
+            },
+        )
+        ObsidianToggleRow(
+            title = "Traffic Light State & Green-Light Chime",
+            subtitle = "Classifies RED / YELLOW / GREEN signals and chimes when a stopped red light turns green",
+            checked = ar.visionTrafficLightsEnabled,
+            accent = Obsidian.Emerald,
+            onCheckedChange = { on ->
+                controller.updateSettings { it.copy(commaAr = it.commaAr.copy(visionTrafficLightsEnabled = on)) }
+            },
+        )
+        ObsidianToggleRow(
+            title = "Emergency Lightbars & Work Zones",
+            subtitle = "Detects alternating red/blue police/EMS strobes and orange construction work zones",
+            checked = ar.visionEmergencyLightsEnabled,
+            accent = Obsidian.Crimson,
+            onCheckedChange = { on ->
+                controller.updateSettings { it.copy(commaAr = it.commaAr.copy(visionEmergencyLightsEnabled = on)) }
+            },
+        )
+        ObsidianToggleRow(
+            title = "Dynamic Speed-Limit Sign OCR",
+            subtitle = "Reads temporary construction & highway speed-limit signs offline via ML Kit",
+            checked = ar.visionSpeedSignOcrEnabled,
+            accent = Obsidian.Amber,
+            onCheckedChange = { on ->
+                controller.updateSettings { it.copy(commaAr = it.commaAr.copy(visionSpeedSignOcrEnabled = on)) }
+            },
+        )
+        ObsidianToggleRow(
+            title = "Stop Signs & Road Corridor Hazards",
+            subtitle = "Detects STOP signs, pedestrians, cyclists, and animals near your driving corridor",
+            checked = ar.visionHazardsEnabled,
+            accent = Obsidian.Orange,
+            onCheckedChange = { on ->
+                controller.updateSettings { it.copy(commaAr = it.commaAr.copy(visionHazardsEnabled = on)) }
+            },
+        )
+        ObsidianToggleRow(
+            title = "Bidirectional Sunnypilot Telemetry Bridge",
+            subtitle = "Streams tactical & vision advisories back to Comma Four over ws://:8091 (fail-safe 2 s timeout)",
+            checked = ar.tboxTelemetryBridgeEnabled,
+            accent = Obsidian.Teal,
+            onCheckedChange = { on ->
+                controller.updateSettings { it.copy(commaAr = it.commaAr.copy(tboxTelemetryBridgeEnabled = on)) }
+            },
+        )
+        ObsidianToggleRow(
+            title = "Ease to Speed Limit on Police / Radar",
+            subtitle = "Advises sunnypilot to smoothly ease toward posted speed limit when police/cameras/Ka radar are ahead",
+            checked = ar.bridgeEnforcementSlowdownEnabled,
+            accent = Obsidian.Amber,
+            onCheckedChange = { on ->
+                controller.updateSettings { it.copy(commaAr = it.commaAr.copy(bridgeEnforcementSlowdownEnabled = on)) }
+            },
+        )
+        ObsidianToggleRow(
+            title = "Pre-Slowdown for Google Traffic Jams",
+            subtitle = "Early gentle speed cap ahead of confirmed red Traffic Jam segments on your route",
+            checked = ar.bridgeTrafficSlowdownEnabled,
+            accent = Obsidian.Orange,
+            onCheckedChange = { on ->
+                controller.updateSettings { it.copy(commaAr = it.commaAr.copy(bridgeTrafficSlowdownEnabled = on)) }
+            },
+        )
+        ObsidianToggleRow(
+            title = "Wet-Weather Following Headway Boost",
+            subtitle = "Advises +0.3 s extra following gap when heavy rain is active",
+            checked = ar.bridgeRainHeadwayEnabled,
+            accent = Obsidian.Cyan,
+            onCheckedChange = { on ->
+                controller.updateSettings { it.copy(commaAr = it.commaAr.copy(bridgeRainHeadwayEnabled = on)) }
+            },
+        )
     }
 
     ObsidianCollapsibleCard(

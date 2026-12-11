@@ -81,6 +81,17 @@ data class CommaArSettings(
     val leadAssistAudioAlerts: Boolean = true,
     val leadAssistVoiceWarnings: Boolean = false,
     val leadAssistMinSpeedMph: Int = 15,
+    // Tbox NPU Vision Co-Processor (5 FPS INT8 on Qualcomm Hexagon NNAPI + ML Kit OCR)
+    val tboxVisionEnabled: Boolean = true,
+    val visionTrafficLightsEnabled: Boolean = true,
+    val visionEmergencyLightsEnabled: Boolean = true,
+    val visionSpeedSignOcrEnabled: Boolean = true,
+    val visionHazardsEnabled: Boolean = true,
+    // Bidirectional Tactical & Vision Bridge back to Comma (sunnypilot advisory uplink)
+    val tboxTelemetryBridgeEnabled: Boolean = true,
+    val bridgeEnforcementSlowdownEnabled: Boolean = true,
+    val bridgeTrafficSlowdownEnabled: Boolean = true,
+    val bridgeRainHeadwayEnabled: Boolean = true,
 )
 
 /**

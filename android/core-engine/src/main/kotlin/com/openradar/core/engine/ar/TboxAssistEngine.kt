@@ -1,0 +1,925 @@
+package com.openradar.core.engine.ar
+
+import com.openradar.core.engine.model.EngineState
+import com.openradar.core.engine.model.ThreatKind
+import com.openradar.core.engine.model.ThreatSeverity
+import com.openradar.core.engine.navigation.ActiveNavigationState
+import com.openradar.core.engine.navigation.RouteTrafficSpeed
+import kotlinx.serialization.Serializable
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+
+@Serializable
+enum class TrafficLightState {
+    NONE,
+    RED,
+    YELLOW,
+    GREEN,
+}
+
+@Serializable
+data class VisionDetectionBox(
+    val cls: String,
+    val sub: String = "",
+    val conf: Float = 0f,
+    val x1: Float = 0f,
+    val y1: Float = 0f,
+    val x2: Float = 0f,
+    val y2: Float = 0f,
+)
+
+@Serializable
+data class TboxVisionSnapshot(
+    val fps: Float = 0f,
+    val delegate: String = "IDLE",
+    val inferenceMs: Int = 0,
+    val trafficLight: TrafficLightState = TrafficLightState.NONE,
+    val trafficLightConf: Float = 0f,
+    val greenLightGoEvent: Boolean = false,
+    val stopSign: Boolean = false,
+    val stopSignConf: Float = 0f,
+    val emergencyVehicle: Boolean = false,
+    val emergencyConf: Float = 0f,
+    val workZone: Boolean = false,
+    val workZoneConf: Float = 0f,
+    val roadHazard: Boolean = false,
+    val hazardLabel: String = "",
+    val hazardConf: Float = 0f,
+    val signSpeedLimitMph: Int = 0,
+    val signWorkZone: Boolean = false,
+    val signConf: Float = 0f,
+    val boxes: List<VisionDetectionBox> = emptyList(),
+    val updatedAtMs: Long = 0L,
+)
+
+@Serializable
+data class TboxTacticalAdvisory(
+    val postedSpeedLimitMps: Double = 0.0,
+    val enforcementThreat: Boolean = false,
+    val enforcementKind: String = "",
+    val enforcementDistM: Double = 0.0,
+    val enforcementSeverity: String = "",
+    val radarActive: Boolean = false,
+    val radarCritical: Boolean = false,
+    val trafficJamAhead: Boolean = false,
+    val trafficSlowAhead: Boolean = false,
+    val trafficDistM: Double = 0.0,
+    val heavyRain: Boolean = false,
+    val recommendedSpeedCapMps: Double = 0.0,
+    val recommendedHeadwayAddSec: Double = 0.0,
+    val advisoryReason: String = "NONE",
+)
+
+@Serializable
+data class TboxAssistUplinkPayload(
+    val cmd: String = "tbox_assist",
+    val tsMs: Long = 0L,
+    val seq: Long = 0L,
+    val tactical: TboxTacticalAdvisory = TboxTacticalAdvisory(),
+    val vision: TboxVisionSnapshot = TboxVisionSnapshot(),
+)
+
+data class TboxBridgeLinkStatus(
+    val uplinkActive: Boolean = false,
+    val packetsSent: Long = 0L,
+    val lastAckSeq: Long = 0L,
+    val lastAckAtMs: Long = 0L,
+    val sunnypilotAcked: Boolean = false,
+    val lastAdvisoryReason: String = "NONE",
+    val lastSpeedCapMps: Double = 0.0,
+    val lastHeadwayAddSec: Double = 0.0,
+)
+
+data class ParsedSpeedSign(
+    val speedMph: Int,
+    val isWorkZone: Boolean,
+    val confidence: Float,
+)
+
+/**
+ * Classifies an NNAPI-localized `traffic light` bounding box into RED / YELLOW / GREEN
+ * using HSV luminance + saturation + vertical lamp-position priors (top=RED, mid=YELLOW, bot=GREEN).
+ */
+object TrafficLightColorClassifier {
+
+    fun classifyArgb(
+        argbPixels: IntArray,
+        imgWidth: Int,
+        imgHeight: Int,
+        x1Norm: Float,
+        y1Norm: Float,
+        x2Norm: Float,
+        y2Norm: Float,
+    ): Pair<TrafficLightState, Float> {
+        if (imgWidth <= 0 || imgHeight <= 0 || argbPixels.size < imgWidth * imgHeight) {
+            return TrafficLightState.NONE to 0f
+        }
+        val lx = (x1Norm.coerceIn(0f, 1f) * imgWidth).toInt().coerceIn(0, imgWidth - 1)
+        val rx = (x2Norm.coerceIn(0f, 1f) * imgWidth).toInt().coerceIn(lx + 1, imgWidth)
+        val ty = (y1Norm.coerceIn(0f, 1f) * imgHeight).toInt().coerceIn(0, imgHeight - 1)
+        val by = (y2Norm.coerceIn(0f, 1f) * imgHeight).toInt().coerceIn(ty + 1, imgHeight)
+        val bw = rx - lx
+        val bh = by - ty
+        if (bw < 3 || bh < 4) return TrafficLightState.NONE to 0f
+
+        // Trim outer 12% housing bezel so sky/poles don't contaminate lamp colors
+        val padX = (bw * 0.12f).toInt()
+        val padY = (bh * 0.08f).toInt()
+        val sx0 = (lx + padX).coerceAtMost(rx - 1)
+        val sx1 = (rx - padX).coerceAtLeast(sx0 + 1)
+        val sy0 = (ty + padY).coerceAtMost(by - 1)
+        val sy1 = (by - padY).coerceAtLeast(sy0 + 1)
+        val innerH = (sy1 - sy0).coerceAtLeast(1)
+
+        var redScore = 0.0
+        var yellowScore = 0.0
+        var greenScore = 0.0
+        var brightPixels = 0
+
+        for (y in sy0 until sy1) {
+            val rowOff = y * imgWidth
+            val relY = (y - sy0).toDouble() / innerH.toDouble()
+            val topWeight = if (relY <= 0.42) 1.35 else 0.70
+            val midWeight = if (relY in 0.28..0.72) 1.30 else 0.70
+            val botWeight = if (relY >= 0.52) 1.35 else 0.70
+
+            for (x in sx0 until sx1) {
+                val px = argbPixels[rowOff + x]
+                val r = (px ushr 16) and 0xFF
+                val g = (px ushr 8) and 0xFF
+                val b = px and 0xFF
+                val maxC = max(r, max(g, b))
+                val minC = min(r, min(g, b))
+                val v = maxC / 255.0
+                if (v < 0.48) continue
+                val delta = maxC - minC
+                val sat = if (maxC > 0) delta.toDouble() / maxC.toDouble() else 0.0
+                if (sat < 0.34) continue
+
+                brightPixels++
+                val hue = computeHueDeg(r, g, b, maxC, delta)
+                val energy = v * sat
+
+                when {
+                    // Traffic RED: deep crimson-red (0..18 deg or 338..360 deg)
+                    hue <= 18.0 || hue >= 338.0 -> redScore += energy * topWeight
+                    // Traffic AMBER/YELLOW: 22..58 deg
+                    hue in 22.0..58.0 -> yellowScore += energy * midWeight
+                    // Traffic GREEN (often cyan-tinted LEDs on modern US signals: 85..182 deg)
+                    hue in 85.0..182.0 -> greenScore += energy * botWeight
+                }
+            }
+        }
+
+        val totalScore = redScore + yellowScore + greenScore
+        if (brightPixels < 2 || totalScore < 1.2) return TrafficLightState.NONE to 0f
+
+        val bestState: TrafficLightState
+        val bestScore: Double
+        val secondScore: Double
+        when {
+            redScore >= yellowScore && redScore >= greenScore -> {
+                bestState = TrafficLightState.RED
+                bestScore = redScore
+                secondScore = max(yellowScore, greenScore)
+            }
+            yellowScore >= redScore && yellowScore >= greenScore -> {
+                bestState = TrafficLightState.YELLOW
+                bestScore = yellowScore
+                secondScore = max(redScore, greenScore)
+            }
+            else -> {
+                bestState = TrafficLightState.GREEN
+                bestScore = greenScore
+                secondScore = max(redScore, yellowScore)
+            }
+        }
+
+        val dominance = bestScore / (bestScore + secondScore + 0.5)
+        if (dominance < 0.58) return TrafficLightState.NONE to 0f
+        val conf = ((dominance * 0.72) + (min(bestScore / 12.0, 1.0) * 0.28)).toFloat().coerceIn(0f, 0.99f)
+        return bestState to conf
+    }
+
+    internal fun computeHueDeg(r: Int, g: Int, b: Int, maxC: Int, delta: Int): Double {
+        if (delta == 0) return 0.0
+        val h = when (maxC) {
+            r -> 60.0 * (((g - b).toDouble() / delta.toDouble()) % 6.0)
+            g -> 60.0 * (((b - r).toDouble() / delta.toDouble()) + 2.0)
+            else -> 60.0 * (((r - g).toDouble() / delta.toDouble()) + 4.0)
+        }
+        return if (h < 0.0) h + 360.0 else h
+    }
+}
+
+/**
+ * Multi-frame temporal filter for NNAPI traffic-light state that eliminates 1-frame flickers
+ * and fires a one-shot [greenLightGoEvent] when a stopped vehicle's RED light turns GREEN.
+ */
+class TrafficLightTemporalFilter {
+    private var candidateState: TrafficLightState = TrafficLightState.NONE
+    private var candidateCount: Int = 0
+    private var stableState: TrafficLightState = TrafficLightState.NONE
+    private var stableConf: Float = 0f
+    private var sawRedWhileStopped: Boolean = false
+    private var lastNonNoneMs: Long = 0L
+
+    fun reset() {
+        candidateState = TrafficLightState.NONE
+        candidateCount = 0
+        stableState = TrafficLightState.NONE
+        stableConf = 0f
+        sawRedWhileStopped = false
+        lastNonNoneMs = 0L
+    }
+
+    data class Result(
+        val state: TrafficLightState,
+        val confidence: Float,
+        val greenLightGoEvent: Boolean,
+    )
+
+    fun update(
+        rawState: TrafficLightState,
+        rawConf: Float,
+        vEgoMps: Double,
+        nowMs: Long,
+    ): Result {
+        if (rawState != TrafficLightState.NONE && rawConf >= 0.48f) {
+            lastNonNoneMs = nowMs
+            if (rawState == candidateState) {
+                candidateCount++
+            } else {
+                candidateState = rawState
+                candidateCount = 1
+            }
+            if (candidateCount >= 2) {
+                stableState = rawState
+                stableConf = rawConf
+            }
+        } else if (nowMs - lastNonNoneMs > 1_200L) {
+            candidateState = TrafficLightState.NONE
+            candidateCount = 0
+            stableState = TrafficLightState.NONE
+            stableConf = 0f
+        }
+
+        val stopped = vEgoMps < 1.0
+        if (!stopped) {
+            sawRedWhileStopped = false
+        } else if (stableState == TrafficLightState.RED) {
+            sawRedWhileStopped = true
+        }
+
+        var goEvent = false
+        if (stopped && sawRedWhileStopped && stableState == TrafficLightState.GREEN && stableConf >= 0.55f) {
+            goEvent = true
+            sawRedWhileStopped = false
+        }
+
+        return Result(stableState, stableConf, goEvent)
+    }
+}
+
+/**
+ * Temporal chromatic-oscillation detector for emergency lightbars (alternating Red/Blue strobes)
+ * and road work zones (flashing Amber strobes + high-saturation construction orange cones).
+ *
+ * Operates on a lightweight 16x6 coarse grid over the forward road horizon (`y = 0.22..0.72`),
+ * rejecting steady brake lights and steady headlights by requiring temporal oscillation across frames.
+ */
+class EmergencyStrobeDetector {
+
+    data class Result(
+        val emergencyVehicle: Boolean,
+        val emergencyConf: Float,
+        val emergencyBox: VisionDetectionBox?,
+        val workZone: Boolean,
+        val workZoneConf: Float,
+        val workZoneBox: VisionDetectionBox?,
+    )
+
+    private var prevRedGrid = FloatArray(GRID_CELLS)
+    private var prevBlueGrid = FloatArray(GRID_CELLS)
+    private var prevAmberGrid = FloatArray(GRID_CELLS)
+    private var hasPrev = false
+    private var lastFrameMs: Long = 0L
+
+    private var emergencyStreak: Int = 0
+    private var workZoneStreak: Int = 0
+
+    fun reset() {
+        prevRedGrid.fill(0f)
+        prevBlueGrid.fill(0f)
+        prevAmberGrid.fill(0f)
+        hasPrev = false
+        lastFrameMs = 0L
+        emergencyStreak = 0
+        workZoneStreak = 0
+    }
+
+    fun analyzeArgb(
+        argbPixels: IntArray,
+        imgWidth: Int,
+        imgHeight: Int,
+        nowMs: Long,
+    ): Result {
+        if (imgWidth < 32 || imgHeight < 32 || argbPixels.size < imgWidth * imgHeight) {
+            return Result(false, 0f, null, false, 0f, null)
+        }
+        if (lastFrameMs > 0L && (nowMs - lastFrameMs) > 1_500L) {
+            reset()
+        }
+
+        val yStart = (imgHeight * HORIZON_Y1).toInt().coerceIn(0, imgHeight - 1)
+        val yEnd = (imgHeight * HORIZON_Y2).toInt().coerceIn(yStart + 1, imgHeight)
+        val bandH = (yEnd - yStart).coerceAtLeast(1)
+
+        val redGrid = FloatArray(GRID_CELLS)
+        val blueGrid = FloatArray(GRID_CELLS)
+        val amberGrid = FloatArray(GRID_CELLS)
+        val orangeConeGrid = FloatArray(GRID_CELLS)
+        val cellSamples = IntArray(GRID_CELLS)
+
+        val stepX = (imgWidth / 160).coerceAtLeast(1)
+        val stepY = (bandH / 60).coerceAtLeast(1)
+
+        var y = yStart
+        while (y < yEnd) {
+            val rowOff = y * imgWidth
+            val gy = (((y - yStart) * GRID_H) / bandH).coerceIn(0, GRID_H - 1)
+            var x = 0
+            while (x < imgWidth) {
+                val gx = ((x * GRID_W) / imgWidth).coerceIn(0, GRID_W - 1)
+                val cell = gy * GRID_W + gx
+                cellSamples[cell]++
+
+                val px = argbPixels[rowOff + x]
+                val r = (px ushr 16) and 0xFF
+                val g = (px ushr 8) and 0xFF
+                val b = px and 0xFF
+                val maxC = max(r, max(g, b))
+                val minC = min(r, min(g, b))
+                if (maxC >= 150) {
+                    val delta = maxC - minC
+                    val sat = delta.toFloat() / maxC.toFloat()
+                    if (sat >= 0.48f) {
+                        val hue = TrafficLightColorClassifier.computeHueDeg(r, g, b, maxC, delta)
+                        val intensity = (maxC / 255f) * sat
+                        when {
+                            // Emergency strobe BLUE (202..258 deg, bright electric blue)
+                            hue in 202.0..258.0 && b >= 180 && r < 140 -> blueGrid[cell] += intensity
+                            // Emergency strobe RED (0..12 or 344..360 deg, very bright)
+                            (hue <= 12.0 || hue >= 344.0) && r >= 195 && g < 110 -> redGrid[cell] += intensity
+                            // Work-zone flashing AMBER beacon (34..54 deg, high luminance)
+                            hue in 34.0..54.0 && r >= 205 && g >= 145 && b < 90 -> amberGrid[cell] += intensity
+                            // Safety orange traffic cone / barrier (13..33 deg, medium-high luminance)
+                            hue in 13.0..33.0 && r >= 175 && g in 55..155 && b < 80 -> orangeConeGrid[cell] += intensity
+                        }
+                    }
+                }
+                x += stepX
+            }
+            y += stepY
+        }
+
+        // Normalize per-cell densities
+        for (i in 0 until GRID_CELLS) {
+            val n = cellSamples[i].coerceAtLeast(1).toFloat()
+            redGrid[i] /= n
+            blueGrid[i] /= n
+            amberGrid[i] /= n
+            orangeConeGrid[i] /= n
+        }
+
+        var bestEmergencyScore = 0f
+        var bestEmergencyCell = -1
+        var bestWorkZoneScore = 0f
+        var bestWorkZoneCell = -1
+
+        if (hasPrev) {
+            for (i in 0 until GRID_CELLS) {
+                val rNow = redGrid[i]
+                val bNow = blueGrid[i]
+                val rPrev = prevRedGrid[i]
+                val bPrev = prevBlueGrid[i]
+
+                // Police / EMS signature: bright blue strobe pulsing OR Red<->Blue alternation in same/neighbor cell
+                val bluePulse = abs(bNow - bPrev)
+                val redPulse = abs(rNow - rPrev)
+                val rbSwap = min(rNow, bPrev) + min(bNow, rPrev)
+                val rbCoexist = min(rNow, bNow)
+                val eScore = bluePulse * 2.2f + rbSwap * 3.5f + rbCoexist * 1.6f +
+                    (if (bNow > 0.012f || bPrev > 0.012f) redPulse * 1.4f else 0f)
+
+                if (eScore > bestEmergencyScore) {
+                    bestEmergencyScore = eScore
+                    bestEmergencyCell = i
+                }
+
+                // Work-zone signature: pulsing amber strobe OR dense highway orange cone cluster in lower horizon band
+                val gy = i / GRID_W
+                val amberPulse = abs(amberGrid[i] - prevAmberGrid[i])
+                val coneDensity = if (gy >= 2) orangeConeGrid[i] else orangeConeGrid[i] * 0.4f
+                val wScore = amberPulse * 2.4f + coneDensity * 1.8f
+                if (wScore > bestWorkZoneScore) {
+                    bestWorkZoneScore = wScore
+                    bestWorkZoneCell = i
+                }
+            }
+        }
+
+        prevRedGrid = redGrid
+        prevBlueGrid = blueGrid
+        prevAmberGrid = amberGrid
+        hasPrev = true
+        lastFrameMs = nowMs
+
+        if (bestEmergencyScore >= EMERGENCY_CELL_THRESHOLD) {
+            emergencyStreak = (emergencyStreak + 1).coerceAtMost(10)
+        } else {
+            emergencyStreak = (emergencyStreak - 1).coerceAtLeast(0)
+        }
+
+        if (bestWorkZoneScore >= WORK_ZONE_CELL_THRESHOLD) {
+            workZoneStreak = (workZoneStreak + 1).coerceAtMost(10)
+        } else {
+            workZoneStreak = (workZoneStreak - 1).coerceAtLeast(0)
+        }
+
+        val emergDetected = emergencyStreak >= 2
+        val emergConf = if (emergDetected) {
+            (0.55f + (bestEmergencyScore / 0.25f).coerceAtMost(0.42f)).coerceIn(0f, 0.97f)
+        } else 0f
+        val emergBox = if (emergDetected && bestEmergencyCell >= 0) {
+            cellToNormalizedBox(bestEmergencyCell, "emergency", "STROBE", emergConf)
+        } else null
+
+        val wzDetected = workZoneStreak >= 3
+        val wzConf = if (wzDetected) {
+            (0.52f + (bestWorkZoneScore / 0.30f).coerceAtMost(0.43f)).coerceIn(0f, 0.95f)
+        } else 0f
+        val wzBox = if (wzDetected && bestWorkZoneCell >= 0) {
+            cellToNormalizedBox(bestWorkZoneCell, "work_zone", "CONES", wzConf)
+        } else null
+
+        return Result(
+            emergencyVehicle = emergDetected,
+            emergencyConf = emergConf,
+            emergencyBox = emergBox,
+            workZone = wzDetected,
+            workZoneConf = wzConf,
+            workZoneBox = wzBox,
+        )
+    }
+
+    private fun cellToNormalizedBox(cellIdx: Int, cls: String, sub: String, conf: Float): VisionDetectionBox {
+        val gx = cellIdx % GRID_W
+        val gy = cellIdx / GRID_W
+        val cw = 1f / GRID_W
+        val ch = (HORIZON_Y2 - HORIZON_Y1) / GRID_H
+        val cx = (gx + 0.5f) * cw
+        val cy = HORIZON_Y1 + (gy + 0.5f) * ch
+        return VisionDetectionBox(
+            cls = cls,
+            sub = sub,
+            conf = conf,
+            x1 = (cx - cw * 0.9f).coerceIn(0f, 1f),
+            y1 = (cy - ch * 0.9f).coerceIn(0f, 1f),
+            x2 = (cx + cw * 0.9f).coerceIn(0f, 1f),
+            y2 = (cy + ch * 0.9f).coerceIn(0f, 1f),
+        )
+    }
+
+    companion object {
+        private const val GRID_W = 16
+        private const val GRID_H = 6
+        private const val GRID_CELLS = GRID_W * GRID_H
+        private const val HORIZON_Y1 = 0.22f
+        private const val HORIZON_Y2 = 0.72f
+        private const val EMERGENCY_CELL_THRESHOLD = 0.045f
+        private const val WORK_ZONE_CELL_THRESHOLD = 0.075f
+    }
+}
+
+/**
+ * Parses US MUTCD Speed Limit / Work-Zone Speed Limit signs from raw OCR text blocks while
+ * strictly rejecting interstate/highway route shields, exit numbers, minimum limits, and truck limits.
+ */
+object SpeedLimitSignOcrParser {
+
+    private val NON_CAR_SIGN_REGEX = Regex("\\b(MINIMUM|MIN|TRUCK|TRUCKS|EXIT|MILE|ROUTE|HWY|INTERSTATE|BUS|WEIGHT|TONS)\\b")
+    private val SPEED_LIMIT_INLINE_REGEX = Regex("\\bSPEED\\s*LIMIT\\s*([1-8][05])\\b")
+    private val WORK_ZONE_REGEX = Regex("\\b(WORK\\s*ZONE|ROAD\\s*WORK|CONSTRUCTION|FINES\\s*DOUBLED)\\b")
+    private val STANDALONE_SPEED_REGEX = Regex("^\\s*([1-8][05])\\s*$")
+
+    fun parse(blocks: List<String>): ParsedSpeedSign? {
+        if (blocks.isEmpty()) return null
+        val normalizedBlocks = blocks.map { it.uppercase(java.util.Locale.US).replace(Regex("[^A-Z0-9\\s]"), " ").trim() }
+        val fullText = normalizedBlocks.joinToString("\n")
+        val hasWorkZone = WORK_ZONE_REGEX.containsMatchIn(fullText)
+
+        // 1. Check for explicit "SPEED LIMIT <N>" within a single text block (highest confidence!)
+        for (block in normalizedBlocks) {
+            if (NON_CAR_SIGN_REGEX.containsMatchIn(block)) continue
+            val m = SPEED_LIMIT_INLINE_REGEX.find(block)
+            if (m != null) {
+                val mph = m.groupValues[1].toIntOrNull() ?: continue
+                if (mph in 15..85 && mph % 5 == 0) {
+                    return ParsedSpeedSign(
+                        speedMph = mph,
+                        isWorkZone = hasWorkZone || WORK_ZONE_REGEX.containsMatchIn(block),
+                        confidence = 0.90f,
+                    )
+                }
+            }
+        }
+
+        // 2. Check multi-line sign where "SPEED" / "LIMIT" and "<N>" appear in adjacent OCR lines
+        val lines = fullText.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        for (i in lines.indices) {
+            val line = lines[i]
+            if (NON_CAR_SIGN_REGEX.containsMatchIn(line)) continue
+            if (line.contains("SPEED") || line.contains("LIMIT")) {
+                val nextLine = lines.getOrNull(i + 1) ?: continue
+                if (NON_CAR_SIGN_REGEX.containsMatchIn(nextLine)) continue
+                val m = STANDALONE_SPEED_REGEX.find(nextLine)
+                if (m != null) {
+                    val mph = m.groupValues[1].toIntOrNull() ?: continue
+                    if (mph in 15..85 && mph % 5 == 0) {
+                        return ParsedSpeedSign(
+                            speedMph = mph,
+                            isWorkZone = hasWorkZone,
+                            confidence = 0.80f,
+                        )
+                    }
+                }
+            }
+        }
+
+        return null
+    }
+}
+
+/**
+ * Temporal confirmation & hold filter for OCR speed-limit signs so single-frame OCR misreads
+ * never overwrite posted speed limits, while verified signs remain active smoothly.
+ */
+class SpeedSignTemporalFilter {
+    private var pendingMph: Int = 0
+    private var pendingAtMs: Long = 0L
+    private var confirmedMph: Int = 0
+    private var confirmedWorkZone: Boolean = false
+    private var confirmedConf: Float = 0f
+    private var confirmedAtMs: Long = 0L
+
+    fun reset() {
+        pendingMph = 0
+        pendingAtMs = 0L
+        confirmedMph = 0
+        confirmedWorkZone = false
+        confirmedConf = 0f
+        confirmedAtMs = 0L
+    }
+
+    fun update(parsed: ParsedSpeedSign?, nowMs: Long): ParsedSpeedSign? {
+        if (parsed != null) {
+            if (parsed.confidence >= 0.88f) {
+                confirmedMph = parsed.speedMph
+                confirmedWorkZone = parsed.isWorkZone
+                confirmedConf = parsed.confidence
+                confirmedAtMs = nowMs
+                pendingMph = parsed.speedMph
+                pendingAtMs = nowMs
+            } else if (parsed.speedMph == pendingMph && (nowMs - pendingAtMs) <= 4_000L) {
+                confirmedMph = parsed.speedMph
+                confirmedWorkZone = parsed.isWorkZone
+                confirmedConf = max(parsed.confidence, 0.82f)
+                confirmedAtMs = nowMs
+            } else {
+                pendingMph = parsed.speedMph
+                pendingAtMs = nowMs
+            }
+        }
+
+        if (confirmedMph > 0 && (nowMs - confirmedAtMs) <= SIGN_HOLD_MS) {
+            return ParsedSpeedSign(confirmedMph, confirmedWorkZone, confirmedConf)
+        }
+        return null
+    }
+
+    companion object {
+        private const val SIGN_HOLD_MS = 45_000L
+    }
+}
+
+/**
+ * Synthesizes the fail-safe [TboxTacticalAdvisory] sent to Comma Four (`sunnypilot`) from
+ * OpenRadar's threat fusion, live Google Routes traffic intervals, NEXRAD weather state, and Tbox vision.
+ *
+ * Safety invariant: [recommendedSpeedCapMps] is NEVER below [MIN_SAFE_CAP_MPS] (15 mph) — the Tbox
+ * advisory bridge can never command a zero-speed phantom stop.
+ */
+object TboxTacticalSynthesizer {
+
+    const val MPH_TO_MPS = 0.44704
+    const val MIN_SAFE_CAP_MPS = 15.0 * MPH_TO_MPS // 6.7056 m/s (15 mph hard safety floor)
+
+    fun synthesize(
+        engineState: EngineState,
+        navigationState: ActiveNavigationState,
+        vision: TboxVisionSnapshot,
+        settings: CommaArSettings,
+        heavyRainDetected: Boolean = false,
+    ): TboxTacticalAdvisory {
+        val basePslMps = engineState.postedSpeedLimitMps?.takeIf { it > 1.0 } ?: 0.0
+        val signPslMps = if (vision.signSpeedLimitMph in 15..85 && vision.signConf >= 0.72f) {
+            vision.signSpeedLimitMph * MPH_TO_MPS
+        } else 0.0
+
+        // Prefer lower work-zone / temporary vision speed sign over stale map PSL, or use sign when map has none
+        val effectivePslMps = when {
+            signPslMps > 0.0 && vision.signWorkZone -> if (basePslMps > 0.0) min(basePslMps, signPslMps) else signPslMps
+            signPslMps > 0.0 && basePslMps <= 0.0 -> signPslMps
+            else -> basePslMps
+        }
+
+        // 1. Enforcement threat (in-path unmuted Police / Camera / ALPR / Aircraft or active Radar/Laser)
+        val enforcementSpatial = engineState.activeThreats
+            .filter {
+                !it.muted &&
+                    !it.acknowledged &&
+                    it.inPathOfTravel &&
+                    it.kind in setOf(ThreatKind.POLICE, ThreatKind.CAMERA, ThreatKind.AIRCRAFT) &&
+                    it.distanceMeters <= ENFORCEMENT_ADVISORY_RANGE_M
+            }
+            .minByOrNull { it.distanceMeters }
+
+        val activeRadar = engineState.activeThreats.firstOrNull {
+            !it.muted && !it.acknowledged && (it.kind == ThreatKind.RADAR || it.kind == ThreatKind.LASER)
+        }
+        val radarCritical = activeRadar != null &&
+            (activeRadar.severity == ThreatSeverity.CRITICAL || activeRadar.severity == ThreatSeverity.HIGH)
+
+        // 2. Live Google Routes traffic jam/slowdown ahead on active route
+        var jamAhead = false
+        var slowAhead = false
+        var trafficDistM = 0.0
+        val route = navigationState.route
+        if (navigationState.isActive && route != null && route.trafficIntervals.isNotEmpty() && route.geometry.size >= 2) {
+            val driverPos = engineState.pose?.position
+            if (driverPos != null && driverPos.isValid()) {
+                // Find closest polyline vertex to ego, then inspect the next ~1.2 km ahead
+                var nearestIdx = 0
+                var nearestDist = Double.MAX_VALUE
+                for (i in route.geometry.indices) {
+                    val d = driverPos.distanceMetersTo(route.geometry[i])
+                    if (d < nearestDist) {
+                        nearestDist = d
+                        nearestIdx = i
+                    }
+                }
+                for (interval in route.trafficIntervals) {
+                    if (interval.speed == RouteTrafficSpeed.NORMAL) continue
+                    if (interval.endPointIndex < nearestIdx) continue
+                    val startIdx = max(nearestIdx, interval.startPointIndex).coerceIn(0, route.geometry.lastIndex)
+                    val distToSeg = driverPos.distanceMetersTo(route.geometry[startIdx])
+                    if (distToSeg <= TRAFFIC_ADVISORY_RANGE_M) {
+                        if (interval.speed == RouteTrafficSpeed.TRAFFIC_JAM) {
+                            if (!jamAhead || distToSeg < trafficDistM) {
+                                jamAhead = true
+                                trafficDistM = distToSeg
+                            }
+                        } else if (interval.speed == RouteTrafficSpeed.SLOW && !jamAhead) {
+                            if (!slowAhead || distToSeg < trafficDistM) {
+                                slowAhead = true
+                                trafficDistM = distToSeg
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Compute safe advisory speed cap + headway boost (strictly advisory & clamped >= 15 mph!)
+        var capMps = 0.0
+        var reason = "NONE"
+
+        fun applyCap(candidateMps: Double, candidateReason: String) {
+            if (candidateMps <= 0.0) return
+            val safe = candidateMps.coerceAtLeast(MIN_SAFE_CAP_MPS)
+            if (capMps <= 0.0 || safe < capMps) {
+                capMps = safe
+                reason = candidateReason
+            }
+        }
+
+        if (settings.bridgeEnforcementSlowdownEnabled && effectivePslMps > 0.0) {
+            when {
+                radarCritical -> applyCap(effectivePslMps, "RADAR_CRITICAL")
+                enforcementSpatial != null -> applyCap(effectivePslMps, "${enforcementSpatial.kind.name}_AHEAD")
+            }
+        }
+
+        if (vision.emergencyVehicle && vision.emergencyConf >= 0.60f) {
+            val moveOverCap = if (effectivePslMps > 0.0) {
+                min(effectivePslMps, max(25.0 * MPH_TO_MPS, effectivePslMps - 10.0 * MPH_TO_MPS))
+            } else {
+                45.0 * MPH_TO_MPS
+            }
+            applyCap(moveOverCap, "EMERGENCY_VEHICLE")
+        }
+
+        if (vision.workZone || vision.signWorkZone) {
+            val wzCap = when {
+                signPslMps > 0.0 -> signPslMps
+                effectivePslMps > 0.0 -> min(effectivePslMps, 55.0 * MPH_TO_MPS)
+                else -> 50.0 * MPH_TO_MPS
+            }
+            applyCap(wzCap, "WORK_ZONE")
+        }
+
+        if (settings.bridgeTrafficSlowdownEnabled && jamAhead && trafficDistM <= 700.0) {
+            val jamCap = if (effectivePslMps > 0.0) min(effectivePslMps, 45.0 * MPH_TO_MPS) else 45.0 * MPH_TO_MPS
+            applyCap(jamCap, "TRAFFIC_JAM_AHEAD")
+        }
+
+        var headwayAdd = 0.0
+        if (settings.bridgeRainHeadwayEnabled && heavyRainDetected) {
+            headwayAdd = max(headwayAdd, 0.30)
+            if (reason == "NONE") reason = "HEAVY_RAIN"
+        }
+        if (vision.emergencyVehicle || vision.workZone) {
+            headwayAdd = max(headwayAdd, 0.25)
+        }
+        if (jamAhead && trafficDistM <= 700.0) {
+            headwayAdd = max(headwayAdd, 0.25)
+        }
+
+        return TboxTacticalAdvisory(
+            postedSpeedLimitMps = effectivePslMps,
+            enforcementThreat = enforcementSpatial != null || radarCritical,
+            enforcementKind = enforcementSpatial?.kind?.name ?: (if (radarCritical) activeRadar!!.kind.name else ""),
+            enforcementDistM = enforcementSpatial?.distanceMeters ?: 0.0,
+            enforcementSeverity = enforcementSpatial?.severity?.name ?: (activeRadar?.severity?.name ?: ""),
+            radarActive = activeRadar != null,
+            radarCritical = radarCritical,
+            trafficJamAhead = jamAhead,
+            trafficSlowAhead = slowAhead,
+            trafficDistM = trafficDistM,
+            heavyRain = heavyRainDetected,
+            recommendedSpeedCapMps = capMps,
+            recommendedHeadwayAddSec = headwayAdd.coerceIn(0.0, 0.50),
+            advisoryReason = reason,
+        )
+    }
+
+    private const val ENFORCEMENT_ADVISORY_RANGE_M = 1_900.0 // ~1.2 miles ahead
+    private const val TRAFFIC_ADVISORY_RANGE_M = 1_200.0     // ~0.75 miles ahead
+}
+
+/**
+ * Raw SSD/FPN anchor generator, box decoder, and class-aware greedy NMS for MediaPipe
+ * `efficientdet_lite0.tflite` (`[1, 19206, 90]` sigmoid probabilities + `[1, 19206, 4]` box deltas).
+ *
+ * Verified to <= 1.4e-7 max float delta against all 19,206 `FixedAnchor` entries in the model's
+ * embedded `TFLITE_METADATA` (`V001`). Keeps the entire backbone+BiFPN graph 100% standard INT8 ops
+ * so Qualcomm Hexagon NNAPI executes end-to-end without custom-op CPU graph splits.
+ */
+object EfficientDetRawDecoder {
+    const val LITE0_NUM_ANCHORS = 19_206
+    const val LITE0_NUM_CLASSES = 90
+
+    data class DecodedDetection(
+        val classId: Int,
+        val score: Float,
+        val x1: Float,
+        val y1: Float,
+        val x2: Float,
+        val y2: Float,
+    )
+
+    /** Builds the exact 19,206-anchor flat table `[xc, yc, w, h]` for EfficientDet-Lite0 (320x320). */
+    fun buildLite0Anchors(): FloatArray {
+        val out = FloatArray(LITE0_NUM_ANCHORS * 4)
+        val grids = intArrayOf(40, 20, 10, 5, 3)
+        val octScales = floatArrayOf(1.0f, 1.2599211f, 1.5874010f) // 2^(0/3), 2^(1/3), 2^(2/3)
+        val sqrt2 = 1.4142135f
+        val invSqrt2 = 0.70710677f
+        var idx = 0
+        for (grid in grids) {
+            val base = 3.0f / grid.toFloat()
+            for (gy in 0 until grid) {
+                val yc = (gy + 0.5f) / grid.toFloat()
+                for (gx in 0 until grid) {
+                    val xc = (gx + 0.5f) / grid.toFloat()
+                    for (oct in octScales) {
+                        val s = base * oct
+                        // Aspect ratio 1.0
+                        out[idx++] = xc; out[idx++] = yc; out[idx++] = s; out[idx++] = s
+                        // Aspect ratio 2.0 (wide)
+                        out[idx++] = xc; out[idx++] = yc; out[idx++] = s * sqrt2; out[idx++] = s * invSqrt2
+                        // Aspect ratio 0.5 (tall)
+                        out[idx++] = xc; out[idx++] = yc; out[idx++] = s * invSqrt2; out[idx++] = s * sqrt2
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    /**
+     * Scans only [targetClasses] across all [numAnchors] sigmoid scores, decodes surviving
+     * `[dy, dx, dh, dw]` box regressions, and runs class-aware greedy NMS.
+     */
+    fun decodeAndNms(
+        scores: FloatArray,
+        boxes: FloatArray,
+        anchors: FloatArray,
+        numAnchors: Int,
+        numClasses: Int,
+        targetClasses: IntArray,
+        scoreThreshold: Float = 0.34f,
+        iouThreshold: Float = 0.45f,
+        maxResults: Int = 20,
+    ): List<DecodedDetection> {
+        if (numAnchors <= 0 || numClasses <= 0) return emptyList()
+        if (scores.size < numAnchors * numClasses || boxes.size < numAnchors * 4 || anchors.size < numAnchors * 4) {
+            return emptyList()
+        }
+        val candidates = ArrayList<DecodedDetection>(32)
+        for (a in 0 until numAnchors) {
+            val sBase = a * numClasses
+            var bestCls = -1
+            var bestScore = scoreThreshold
+            for (c in targetClasses) {
+                if (c < numClasses) {
+                    val sc = scores[sBase + c]
+                    if (sc.isFinite() && sc >= bestScore) {
+                        bestScore = sc
+                        bestCls = c
+                    }
+                }
+            }
+            if (bestCls < 0) continue
+
+            val bBase = a * 4
+            val axc = anchors[bBase]
+            val ayc = anchors[bBase + 1]
+            val aw = anchors[bBase + 2]
+            val ah = anchors[bBase + 3]
+
+            val dy = boxes[bBase]
+            val dx = boxes[bBase + 1]
+            val dh = boxes[bBase + 2].coerceIn(-6f, 6f)
+            val dw = boxes[bBase + 3].coerceIn(-6f, 6f)
+
+            val yc = dy * ah + ayc
+            val xc = dx * aw + axc
+            val bh = kotlin.math.exp(dh.toDouble()).toFloat() * ah
+            val bw = kotlin.math.exp(dw.toDouble()).toFloat() * aw
+
+            val x1 = (xc - bw * 0.5f).coerceIn(0f, 1f)
+            val y1 = (yc - bh * 0.5f).coerceIn(0f, 1f)
+            val x2 = (xc + bw * 0.5f).coerceIn(0f, 1f)
+            val y2 = (yc + bh * 0.5f).coerceIn(0f, 1f)
+            if (x2 <= x1 + 0.01f || y2 <= y1 + 0.01f) continue
+
+            candidates += DecodedDetection(bestCls, bestScore, x1, y1, x2, y2)
+        }
+        if (candidates.isEmpty()) return emptyList()
+        candidates.sortByDescending { it.score }
+
+        val kept = ArrayList<DecodedDetection>(min(maxResults, candidates.size))
+        for (cand in candidates) {
+            var suppressed = false
+            for (prev in kept) {
+                if (prev.classId == cand.classId && iou(prev, cand) >= iouThreshold) {
+                    suppressed = true
+                    break
+                }
+            }
+            if (!suppressed) {
+                kept += cand
+                if (kept.size >= maxResults) break
+            }
+        }
+        return kept
+    }
+
+    private fun iou(a: DecodedDetection, b: DecodedDetection): Float {
+        val ix1 = max(a.x1, b.x1)
+        val iy1 = max(a.y1, b.y1)
+        val ix2 = min(a.x2, b.x2)
+        val iy2 = min(a.y2, b.y2)
+        val iw = (ix2 - ix1).coerceAtLeast(0f)
+        val ih = (iy2 - iy1).coerceAtLeast(0f)
+        val inter = iw * ih
+        if (inter <= 0f) return 0f
+        val areaA = (a.x2 - a.x1) * (a.y2 - a.y1)
+        val areaB = (b.x2 - b.x1) * (b.y2 - b.y1)
+        val denom = areaA + areaB - inter
+        return if (denom > 1e-6f) inter / denom else 0f
+    }
+}

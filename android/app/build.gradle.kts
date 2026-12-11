@@ -76,6 +76,10 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
     }
+
+    androidResources {
+        noCompress += listOf("tflite")
+    }
 }
 
 dependencies {
@@ -105,6 +109,8 @@ dependencies {
     implementation(libs.maplibre.opengl)
     implementation(libs.play.services.maps)
     implementation(libs.okhttp)
+    implementation(libs.litert)
+    implementation(libs.mlkit.text.recognition)
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)

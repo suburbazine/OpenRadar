@@ -2,10 +2,12 @@ package com.openradar.app.engine
 
 import android.content.ComponentName
 import android.content.Context
+import android.graphics.Bitmap
 import android.os.SystemClock
 import android.view.Surface
 import com.openradar.app.BuildConfig
 import com.openradar.app.ar.CommaArClient
+import com.openradar.app.ar.TboxVisionEngine
 import com.openradar.app.navigation.CarPlayHudBridge
 import com.openradar.app.offline.OfflineDownloadProgress
 import com.openradar.app.offline.OfflineMapRegionManager
@@ -40,6 +42,7 @@ import com.openradar.core.data.weather.WeatherTileResolver
 import com.openradar.core.engine.ar.ArCameraLens
 import com.openradar.core.engine.ar.ArDisplayMode
 import com.openradar.core.engine.ar.ArModeArbiter
+import com.openradar.core.engine.ar.CommaArCodec
 import com.openradar.core.engine.ar.CommaArLinkState
 import com.openradar.core.engine.ar.CommaArTelemetry
 import com.openradar.core.engine.ar.CommaLeadAssistEngine
@@ -47,6 +50,10 @@ import com.openradar.core.engine.ar.CommaLeadAssistState
 import com.openradar.core.engine.ar.LeadAssistAlert
 import com.openradar.core.engine.ar.LeadAssistAlertKind
 import com.openradar.core.engine.ar.LeadAssistSeverity
+import com.openradar.core.engine.ar.TboxAssistUplinkPayload
+import com.openradar.core.engine.ar.TboxBridgeLinkStatus
+import com.openradar.core.engine.ar.TboxTacticalSynthesizer
+import com.openradar.core.engine.ar.TboxVisionSnapshot
 import com.openradar.core.engine.kinematics.KinematicInterpolator
 import com.openradar.core.engine.model.EngineState
 import com.openradar.core.engine.model.GeoPoint
@@ -170,15 +177,27 @@ class RadarEngineController(private val appContext: Context) {
     )
     private val rallyPacenoteEngine = RallyPacenoteEngine()
     private val carPlayHudBridge = CarPlayHudBridge(appContext)
+    private val tboxVisionEngine = TboxVisionEngine(
+        appContext = appContext,
+        onSnapshotUpdated = ::handleVisionSnapshotUpdated,
+    )
     val commaArClient = CommaArClient(
         appContext = appContext,
         onTelemetrySample = ::handleCommaTelemetrySample,
         onConnectionLost = ::handleCommaDisconnected,
+        onVisionArgbFrame = ::handleHeadlessVisionArgbFrame,
+        onAssistAck = ::handleBridgeAssistAck,
     )
     private val arModeArbiter = ArModeArbiter()
     private val leadAssistLock = Any()
     private val leadAssistEngine = CommaLeadAssistEngine()
     private var leadAssistPreviewJob: Job? = null
+    private val bridgeLock = Any()
+    private var bridgeSeq: Long = 0L
+    private var lastBridgeSendMs: Long = 0L
+    private var lastBridgeSig: String = ""
+    private var lastEmergencyAudioMs: Long = 0L
+    private var lastHazardAudioMs: Long = 0L
 
     private val standaloneDriver = StandaloneDetectorDriver()
     private val unidenDriver = UnidenBleDriver(
@@ -262,6 +281,9 @@ class RadarEngineController(private val appContext: Context) {
     val commaArState: StateFlow<CommaArLinkState> = commaArClient.state
     private val _leadAssistState = MutableStateFlow(CommaLeadAssistState())
     val leadAssistState: StateFlow<CommaLeadAssistState> = _leadAssistState.asStateFlow()
+    val visionState: StateFlow<TboxVisionSnapshot> = tboxVisionEngine.snapshot
+    private val _bridgeLinkStatus = MutableStateFlow(TboxBridgeLinkStatus())
+    val bridgeLinkStatus: StateFlow<TboxBridgeLinkStatus> = _bridgeLinkStatus.asStateFlow()
     private val _liveAircraftTracks = MutableStateFlow<List<AircraftTrack>>(emptyList())
     val liveAircraftTracks: StateFlow<List<AircraftTrack>> = _liveAircraftTracks.asStateFlow()
     private val _arManualDisplayOverride = MutableStateFlow<ArDisplayMode?>(null)
@@ -549,6 +571,7 @@ class RadarEngineController(private val appContext: Context) {
         sabreClient.stop(sendShutdownBroadcast = true)
         voiceListener.stop()
         commaArClient.stop()
+        tboxVisionEngine.reset()
         handleCommaDisconnected()
         carPlayHudBridge.clear(settings.value.navigation.autoNaviBroadcastEnabled)
     }
@@ -600,12 +623,147 @@ class RadarEngineController(private val appContext: Context) {
                 _engineState.update { it.copy(criticalFlashEpochMs = nowMs) }
             }
         }
+
+        // Pump bidirectional Tactical + Vision advisory bridge back to Comma (2 Hz steady / instant on change)
+        maybeSendTboxAssistUplink(nowMs, force = false)
+    }
+
+    private fun handleHeadlessVisionArgbFrame(argb: IntArray, width: Int, height: Int, nowMs: Long) {
+        val cfg = settings.value.commaAr
+        if (!cfg.enabled || !cfg.tboxVisionEnabled) return
+        tboxVisionEngine.submitArgbFrame(
+            argb = argb,
+            width = width,
+            height = height,
+            vEgoMps = currentEgoSpeedMps(),
+            settings = cfg,
+            nowMs = nowMs,
+        )
+    }
+
+    fun submitArVisionBitmap(bitmap: Bitmap) {
+        val cfg = settings.value.commaAr
+        if (!cfg.enabled || !cfg.tboxVisionEnabled) return
+        if (commaArState.value.telemetry?.started != true) return
+        tboxVisionEngine.submitBitmapFrame(
+            bitmap = bitmap,
+            vEgoMps = currentEgoSpeedMps(),
+            settings = cfg,
+            nowMs = System.currentTimeMillis(),
+        )
+    }
+
+    private fun currentEgoSpeedMps(): Double =
+        commaArState.value.telemetry?.vEgoMps?.takeIf { it.isFinite() && it >= 0.0 }
+            ?: _engineState.value.pose?.speedMps
+            ?: 0.0
+
+    private fun handleVisionSnapshotUpdated(snap: TboxVisionSnapshot) {
+        val cfg = settings.value.commaAr
+        val nowMs = snap.updatedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis()
+        if (cfg.leadAssistAudioAlerts) {
+            if (snap.greenLightGoEvent) {
+                audioRouter.playGreenLightChime()
+            } else if (snap.emergencyVehicle && (nowMs - lastEmergencyAudioMs) >= 12_000L) {
+                lastEmergencyAudioMs = nowMs
+                audioRouter.playVisionHazardChime(
+                    spokenText = "Emergency vehicle ahead",
+                    isEmergency = true,
+                    speakVoice = cfg.leadAssistVoiceWarnings,
+                )
+            } else if (snap.roadHazard && (nowMs - lastHazardAudioMs) >= 10_000L) {
+                lastHazardAudioMs = nowMs
+                val spoken = when (snap.hazardLabel) {
+                    "PEDESTRIAN" -> "Pedestrian ahead"
+                    "CYCLIST" -> "Cyclist ahead"
+                    "ANIMAL" -> "Animal near road"
+                    else -> "Road hazard ahead"
+                }
+                audioRouter.playVisionHazardChime(
+                    spokenText = spoken,
+                    isEmergency = false,
+                    speakVoice = cfg.leadAssistVoiceWarnings,
+                )
+            }
+        }
+        val urgentVision = snap.greenLightGoEvent || snap.emergencyVehicle || snap.workZone || snap.signSpeedLimitMph > 0
+        maybeSendTboxAssistUplink(nowMs, force = urgentVision)
+    }
+
+    private fun maybeSendTboxAssistUplink(nowMs: Long, force: Boolean) {
+        val cfg = settings.value
+        if (!cfg.commaAr.enabled || !cfg.commaAr.tboxTelemetryBridgeEnabled) {
+            if (_bridgeLinkStatus.value.uplinkActive) {
+                _bridgeLinkStatus.update { it.copy(uplinkActive = false) }
+            }
+            return
+        }
+        val vision = tboxVisionEngine.snapshot.value
+        val tactical = TboxTacticalSynthesizer.synthesize(
+            engineState = _engineState.value,
+            navigationState = _navigationState.value,
+            vision = vision,
+            settings = cfg.commaAr,
+            heavyRainDetected = false,
+        )
+        val sig = "${tactical.advisoryReason}|${(tactical.recommendedSpeedCapMps * 10).toInt()}|${vision.trafficLight}|${vision.greenLightGoEvent}|${vision.emergencyVehicle}|${vision.workZone}|${vision.signSpeedLimitMph}"
+
+        val seqToSend = synchronized(bridgeLock) {
+            val changed = sig != lastBridgeSig
+            val due = (nowMs - lastBridgeSendMs) >= 500L
+            if (!force && !changed && !due) return
+            if (changed && (nowMs - lastBridgeSendMs) < 120L && !force) return
+            lastBridgeSendMs = nowMs
+            lastBridgeSig = sig
+            ++bridgeSeq
+        }
+
+        val payload = TboxAssistUplinkPayload(
+            cmd = "tbox_assist",
+            tsMs = nowMs,
+            seq = seqToSend,
+            tactical = tactical,
+            vision = vision,
+        )
+        val json = runCatching {
+            CommaArCodec.json.encodeToString(TboxAssistUplinkPayload.serializer(), payload)
+        }.getOrNull() ?: return
+
+        val sent = commaArClient.sendTboxAssistJson(json)
+        if (sent) {
+            _bridgeLinkStatus.update { prev ->
+                prev.copy(
+                    uplinkActive = true,
+                    packetsSent = prev.packetsSent + 1L,
+                    sunnypilotAcked = prev.lastAckAtMs > 0L && (nowMs - prev.lastAckAtMs) < 10_000L,
+                    lastAdvisoryReason = tactical.advisoryReason,
+                    lastSpeedCapMps = tactical.recommendedSpeedCapMps,
+                    lastHeadwayAddSec = tactical.recommendedHeadwayAddSec,
+                )
+            }
+        }
+    }
+
+    private fun handleBridgeAssistAck(seq: Long, reason: String, speedCapMps: Double) {
+        val nowMs = System.currentTimeMillis()
+        _bridgeLinkStatus.update { prev ->
+            prev.copy(
+                uplinkActive = true,
+                lastAckSeq = seq,
+                lastAckAtMs = nowMs,
+                sunnypilotAcked = true,
+                lastAdvisoryReason = reason.ifBlank { prev.lastAdvisoryReason },
+                lastSpeedCapMps = if (speedCapMps > 0.0) speedCapMps else prev.lastSpeedCapMps,
+            )
+        }
     }
 
     private fun handleCommaDisconnected() {
         synchronized(leadAssistLock) {
             leadAssistEngine.reset()
         }
+        tboxVisionEngine.reset()
+        _bridgeLinkStatus.update { it.copy(uplinkActive = false, sunnypilotAcked = false) }
         val prev = _leadAssistState.value
         if (prev.activeAlert?.isPreview != true) {
             _leadAssistState.value = CommaLeadAssistState(commaPaired = false, active = false)

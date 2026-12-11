@@ -1,10 +1,12 @@
 package com.openradar.app.ui.ar
 
+import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.SurfaceTexture
 import android.graphics.Typeface
+import android.os.SystemClock
 import android.view.Surface
 import android.view.TextureView
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -79,6 +81,8 @@ import com.openradar.core.engine.ar.ArLeadMarker
 import com.openradar.core.engine.ar.LeadAssistAlert
 import com.openradar.core.engine.ar.LeadAssistAlertKind
 import com.openradar.core.engine.ar.LeadAssistSeverity
+import com.openradar.core.engine.ar.TboxVisionSnapshot
+import com.openradar.core.engine.ar.VisionDetectionBox
 import com.openradar.core.engine.ar.ArNavTurnMarker
 import com.openradar.core.engine.ar.ArRenderScene
 import com.openradar.core.engine.ar.ArSceneBuilder
@@ -122,6 +126,8 @@ fun CommaArCameraSurface(
     effectiveMode: ArDisplayMode,
     isFullscreen: Boolean,
     leadAssistAlert: LeadAssistAlert? = null,
+    visionSnapshot: TboxVisionSnapshot = TboxVisionSnapshot(),
+    onVisionBitmapSample: ((Bitmap) -> Unit)? = null,
     syncedTelemetryProvider: () -> com.openradar.core.engine.ar.CommaArTelemetry?,
     onAttachSurface: (Surface?) -> Unit,
     onCycleLens: () -> Unit,
@@ -134,6 +140,9 @@ fun CommaArCameraSurface(
     modifier: Modifier = Modifier,
 ) {
     val latestAttach by rememberUpdatedState(onAttachSurface)
+    val latestVisionEnabled by rememberUpdatedState(arSettings.tboxVisionEnabled)
+    val latestVisionSampler by rememberUpdatedState(onVisionBitmapSample)
+    val lastVisionSampleMs = remember { longArrayOf(0L) }
     val density = LocalDensity.current.density
 
     var boundSurface by remember { mutableIntStateOf(0) }
@@ -205,7 +214,16 @@ fun CommaArCameraSurface(
                             return true
                         }
 
-                        override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+                        override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
+                            val sampler = latestVisionSampler ?: return
+                            if (!latestVisionEnabled) return
+                            val now = SystemClock.elapsedRealtime()
+                            if (now - lastVisionSampleMs[0] < 200L) return
+                            lastVisionSampleMs[0] = now
+                            val bmp = runCatching { this@apply.getBitmap(320, 320) }.getOrNull() ?: return
+                            sampler(bmp)
+                            if (!bmp.isRecycled) bmp.recycle()
+                        }
                     }
                     textureViewHolder[0] = this
                 }
@@ -415,6 +433,20 @@ fun CommaArCameraSurface(
                 )
             }
 
+            // Layer 5b: Tbox NPU Vision Bounding Boxes (traffic lights, stop signs, emergency strobes, work zones, hazards)
+            if (arSettings.tboxVisionEnabled && visionSnapshot.boxes.isNotEmpty()) {
+                for (box in visionSnapshot.boxes) {
+                    drawVisionDetectionBox(
+                        box = box,
+                        pulse = pulsePhase,
+                        scaleFactor = scaleFactor,
+                        textPaint = textPaint,
+                        bgPaint = bgPaint,
+                        borderPaint = borderPaint,
+                    )
+                }
+            }
+
             // Layer 6: Mercedes MBUX Floating 3D Navigation Turn Arrow
             scene.navTurnArrow?.let { turn ->
                 drawNavTurnMarker(
@@ -549,6 +581,51 @@ private fun DrawScope.drawArPolyline(
         path = p,
         color = color,
         style = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round),
+    )
+}
+
+private fun DrawScope.drawVisionDetectionBox(
+    box: VisionDetectionBox,
+    pulse: Float,
+    scaleFactor: Float,
+    textPaint: Paint,
+    bgPaint: Paint,
+    borderPaint: Paint,
+) {
+    val left = (box.x1 * size.width).coerceIn(2f, size.width - 4f)
+    val top = (box.y1 * size.height).coerceIn(2f, size.height - 4f)
+    val right = (box.x2 * size.width).coerceIn(left + 8f, size.width - 2f)
+    val bottom = (box.y2 * size.height).coerceIn(top + 8f, size.height - 2f)
+
+    val (accent, label) = when (box.cls) {
+        "traffic_light" -> when (box.sub) {
+            "RED" -> Color(0xFFEF4444) to "RED"
+            "YELLOW" -> Color(0xFFFACC15) to "YELLOW"
+            "GREEN" -> Color(0xFF22C55E) to "GREEN"
+            else -> Color(0xFF94A3B8) to "SIGNAL"
+        }
+        "stop_sign" -> Color(0xFFEF4444) to "STOP"
+        "emergency" -> (if (pulse > 0.5f) Color(0xFF3B82F6) else Color(0xFFEF4444)) to "EMERGENCY"
+        "work_zone" -> Color(0xFFF97316) to "WORK ZONE"
+        "hazard" -> Color(0xFFF97316) to box.sub.ifBlank { "HAZARD" }
+        else -> Color(0xFF38BDF8) to box.cls.uppercase()
+    }
+
+    drawRect(
+        color = accent.copy(alpha = 0.85f),
+        topLeft = Offset(left, top),
+        size = androidx.compose.ui.geometry.Size(right - left, bottom - top),
+        style = Stroke(width = 2.2f * scaleFactor),
+    )
+    drawTagPill(
+        centerX = ((left + right) * 0.5f).safeCoerceIn(42f * scaleFactor, size.width - 42f * scaleFactor),
+        bottomY = (top - 4f * scaleFactor).coerceAtLeast(22f * scaleFactor),
+        text = label,
+        accent = accent,
+        textSizePx = 10f * scaleFactor * (density / 1.5f).coerceIn(0.85f, 1.4f),
+        textPaint = textPaint,
+        bgPaint = bgPaint,
+        borderPaint = borderPaint,
     )
 }
 

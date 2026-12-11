@@ -146,6 +146,8 @@ import com.openradar.core.engine.ar.CommaLeadAssistState
 import com.openradar.core.engine.ar.LeadAssistAlert
 import com.openradar.core.engine.ar.LeadAssistAlertKind
 import com.openradar.core.engine.ar.LeadAssistSeverity
+import com.openradar.core.engine.ar.TboxVisionSnapshot
+import com.openradar.core.engine.ar.TrafficLightState
 import com.openradar.core.engine.model.EngineState
 import com.openradar.core.engine.model.GeoPoint
 import com.openradar.core.engine.model.GpsHealthState
@@ -220,6 +222,7 @@ fun TacticalHudScreen(
     val voiceState by controller.voiceState.collectAsState()
     val commaArState by controller.commaArState.collectAsState()
     val leadAssistState by controller.leadAssistState.collectAsState()
+    val visionState by controller.visionState.collectAsState()
     val effectiveArMode by controller.effectiveArDisplayMode.collectAsState()
     val liveAircraftTracks by controller.liveAircraftTracks.collectAsState()
 
@@ -374,6 +377,8 @@ fun TacticalHudScreen(
                 effectiveMode = effectiveArMode,
                 isFullscreen = true,
                 leadAssistAlert = leadAssistState.activeAlert,
+                visionSnapshot = visionState,
+                onVisionBitmapSample = controller::submitArVisionBitmap,
                 syncedTelemetryProvider = controller::syncedArTelemetry,
                 onAttachSurface = controller::attachArSurface,
                 onCycleLens = controller::cycleArCameraLens,
@@ -424,6 +429,8 @@ fun TacticalHudScreen(
                     effectiveMode = effectiveArMode,
                     isFullscreen = false,
                     leadAssistAlert = leadAssistState.activeAlert,
+                    visionSnapshot = visionState,
+                    onVisionBitmapSample = controller::submitArVisionBitmap,
                     syncedTelemetryProvider = controller::syncedArTelemetry,
                     onAttachSurface = controller::attachArSurface,
                     onCycleLens = controller::cycleArCameraLens,
@@ -448,6 +455,7 @@ fun TacticalHudScreen(
                     state = engineState,
                     detectorStatus = detectorStatus,
                     leadAssistState = leadAssistState,
+                    visionState = visionState,
                     navigationState = navigationState,
                     spatialThreats = spatialThreats,
                     rallyState = rallyState,
@@ -1367,6 +1375,7 @@ private fun LeftTacticalSideRail(
     state: EngineState,
     detectorStatus: DetectorStatus,
     leadAssistState: CommaLeadAssistState,
+    visionState: TboxVisionSnapshot,
     navigationState: ActiveNavigationState,
     spatialThreats: List<MapThreat>,
     rallyState: RallyCopilotState,
@@ -1631,6 +1640,11 @@ private fun LeftTacticalSideRail(
                         unitMetric = state.unitMetric,
                     )
                 }
+
+                RailVisionAssistPill(
+                    vision = visionState,
+                    speedMph = state.pose?.speedMph ?: 0.0,
+                )
 
                 val primaryBogey = detectorStatus.activeBogeys.firstOrNull()
                 if (primaryBogey != null) {
@@ -1973,6 +1987,72 @@ private fun CompactPslSign(
                 fontWeight = FontWeight.Black,
                 fontFamily = FontFamily.Monospace,
                 maxLines = 1,
+            )
+        }
+    }
+}
+
+@Composable
+private fun RailVisionAssistPill(
+    vision: TboxVisionSnapshot,
+    speedMph: Double,
+) {
+    val badge: Triple<String, Color, androidx.compose.ui.graphics.vector.ImageVector>? = when {
+        vision.emergencyVehicle -> Triple("EMERGENCY", AccentRed, Icons.Default.WarningAmber)
+        vision.roadHazard -> Triple(vision.hazardLabel.ifBlank { "HAZARD" }, Color(0xFFF97316), Icons.Default.WarningAmber)
+        vision.workZone -> Triple(
+            if (vision.signSpeedLimitMph > 0) "WORK ZONE · ${vision.signSpeedLimitMph}" else "WORK ZONE",
+            Color(0xFFF97316),
+            Icons.Default.WarningAmber,
+        )
+        vision.stopSign && speedMph < 45.0 -> Triple("STOP SIGN", AccentRed, Icons.Default.Traffic)
+        vision.trafficLight != TrafficLightState.NONE && speedMph < 55.0 -> when (vision.trafficLight) {
+            TrafficLightState.RED -> Triple("RED LIGHT", AccentRed, Icons.Default.Traffic)
+            TrafficLightState.YELLOW -> Triple("YELLOW", Color(0xFFFACC15), Icons.Default.Traffic)
+            TrafficLightState.GREEN -> Triple("GREEN", AccentGreen, Icons.Default.Traffic)
+            TrafficLightState.NONE -> null
+        }
+        vision.signSpeedLimitMph > 0 -> Triple("SIGN ${vision.signSpeedLimitMph} MPH", AccentCyan, Icons.Default.Sensors)
+        else -> null
+    }
+    if (badge == null) return
+    val (label, accent, icon) = badge
+
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = accent.copy(alpha = 0.16f),
+        border = BorderStroke(1.2.dp, accent.copy(alpha = 0.85f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 7.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = accent,
+                modifier = Modifier.size(14.dp),
+            )
+            Text(
+                text = label,
+                color = accent,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Black,
+                letterSpacing = 0.4.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = "NPU",
+                color = TextMuted,
+                fontSize = 8.5.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
             )
         }
     }

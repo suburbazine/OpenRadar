@@ -1,7 +1,9 @@
 package com.openradar.app.ar
 
 import android.content.Context
+import android.media.Image
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -67,6 +69,8 @@ class CommaArClient(
     private val appContext: Context,
     private val onTelemetrySample: ((CommaArTelemetry, Long) -> Unit)? = null,
     private val onConnectionLost: (() -> Unit)? = null,
+    private val onVisionArgbFrame: ((IntArray, Int, Int, Long) -> Unit)? = null,
+    private val onAssistAck: ((Long, String, Double) -> Unit)? = null,
 ) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -115,6 +119,11 @@ class CommaArClient(
 
     // Hardware MediaCodec decoder state (ONLY accessed on decoderExecutor!)
     private var outputSurface: Surface? = null
+    private var configuredHeadless: Boolean = false
+    private var visionArgbScratch: IntArray = IntArray(VISION_SAMPLE_SIZE * VISION_SAMPLE_SIZE)
+    private var lastVisionEmitMs: Long = 0L
+    private var headlessFramesEmitted: Long = 0L
+    private var loggedNullOutputImage: Boolean = false
     private var mediaCodec: MediaCodec? = null
     private var configuredMime: String? = null
     private var configuredWidth: Int = 0
@@ -246,11 +255,13 @@ class CommaArClient(
             if (surface == null || !surface.isValid) {
                 releaseCodecLocked()
                 configuredSurface = null
+                configuredHeadless = false
                 awaitingKeyframe = true
             } else {
-                // Force clean reconfigure onto the new Surface on next IDR keyframe
+                // Switching to visible TextureView Surface
                 releaseCodecLocked()
                 configuredSurface = null
+                configuredHeadless = false
                 awaitingKeyframe = true
                 // Ask server to immediately burst cached IDR GOP so new Surface renders in <50 ms!
                 val ws = activeWebSocket
@@ -260,6 +271,13 @@ class CommaArClient(
                 }
             }
         }
+    }
+
+    /** Sends a JSON tactical+vision advisory packet back to sunnypilot over the active WebSocket. */
+    fun sendTboxAssistJson(payloadJson: String): Boolean {
+        val ws = activeWebSocket ?: return false
+        if (!wsConnected.get()) return false
+        return runCatching { ws.send(payloadJson) }.getOrDefault(false)
     }
 
     /**
@@ -524,6 +542,13 @@ class CommaArClient(
                 _state.update { it.copy(activeCamera = newCam) }
             }
 
+            "tbox_assist_ack" -> {
+                val seq = root["seq"]?.jsonPrimitive?.longOrNull ?: 0L
+                val reason = root["advisoryReason"]?.jsonPrimitive?.content ?: "NONE"
+                val cap = root["speedCapMps"]?.jsonPrimitive?.content?.toDoubleOrNull() ?: 0.0
+                onAssistAck?.invoke(seq, reason, cap)
+            }
+
             "telemetry" -> {
                 val telem = CommaArCodec.parseTelemetry(text).getOrNull() ?: return
                 val nowMs = System.currentTimeMillis()
@@ -576,8 +601,17 @@ class CommaArClient(
         }
         lastDecodedFrameId = hdr.frameId
 
-        val surface = outputSurface
-        if (surface == null || !surface.isValid) {
+        val uiSurface = outputSurface?.takeIf { it.isValid }
+        val useHeadlessVision = uiSurface == null &&
+            currentSettings.tboxVisionEnabled &&
+            onVisionArgbFrame != null &&
+            latestTelemetry?.started == true
+
+        if (uiSurface == null && !useHeadlessVision) {
+            if (configuredHeadless) {
+                releaseCodecLocked()
+                configuredHeadless = false
+            }
             _state.update {
                 it.copy(
                     status = CommaArConnectionStatus.STREAMING,
@@ -602,7 +636,8 @@ class CommaArClient(
             configuredMime != mime ||
             configuredWidth != hdr.width ||
             configuredHeight != hdr.height ||
-            configuredSurface !== surface
+            configuredHeadless != useHeadlessVision ||
+            (!useHeadlessVision && configuredSurface !== uiSurface)
 
         if (needsReconfigure) {
             if (!hdr.isKeyframe) {
@@ -610,9 +645,10 @@ class CommaArClient(
                 awaitingKeyframe = true
                 return
             }
-            if (!reconfigureCodecLocked(mime, hdr.width, hdr.height, surface)) {
+            if (!reconfigureCodecLocked(mime, hdr.width, hdr.height, if (useHeadlessVision) null else uiSurface)) {
                 return
             }
+            configuredHeadless = useHeadlessVision
             awaitingKeyframe = false
         } else if (awaitingKeyframe) {
             if (!hdr.isKeyframe) return
@@ -647,7 +683,36 @@ class CommaArClient(
                 val outIdx = codec.dequeueOutputBuffer(info, 0L)
                 when {
                     outIdx >= 0 -> {
-                        codec.releaseOutputBuffer(outIdx, true)
+                        if (useHeadlessVision) {
+                            if ((nowMs - lastVisionEmitMs) >= VISION_MIN_INTERVAL_MS) {
+                                lastVisionEmitMs = nowMs
+                                val outImg = runCatching { codec.getOutputImage(outIdx) }.getOrNull()
+                                if (outImg != null) {
+                                    try {
+                                        if (subsampleYuv420ToArgb(outImg, visionArgbScratch, VISION_SAMPLE_SIZE, VISION_SAMPLE_SIZE)) {
+                                            headlessFramesEmitted++
+                                            if (headlessFramesEmitted == 1L) {
+                                                Log.i(TAG, "Headless vision decode active (${hdr.codecName} ${outImg.width}x${outImg.height}, crop=${outImg.cropRect})")
+                                            }
+                                            onVisionArgbFrame?.invoke(
+                                                visionArgbScratch,
+                                                VISION_SAMPLE_SIZE,
+                                                VISION_SAMPLE_SIZE,
+                                                System.currentTimeMillis(),
+                                            )
+                                        }
+                                    } finally {
+                                        runCatching { outImg.close() }
+                                    }
+                                } else if (!loggedNullOutputImage) {
+                                    loggedNullOutputImage = true
+                                    Log.w(TAG, "Headless MediaCodec getOutputImage returned null for ${hdr.codecName} ${hdr.width}x${hdr.height}")
+                                }
+                            }
+                            codec.releaseOutputBuffer(outIdx, false)
+                        } else {
+                            codec.releaseOutputBuffer(outIdx, true)
+                        }
                     }
                     outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                         // Format changes handled automatically by Surface pipeline
@@ -679,12 +744,70 @@ class CommaArClient(
         }
     }
 
-    private fun reconfigureCodecLocked(mime: String, width: Int, height: Int, surface: Surface): Boolean {
+    /** Fast subsampled YUV_420_888 -> 320x320 ARGB conversion (~1.2 ms, zero allocations). */
+    private fun subsampleYuv420ToArgb(image: Image, outArgb: IntArray, dstW: Int, dstH: Int): Boolean {
+        val planes = image.planes
+        if (planes.size < 3) return false
+        val crop = image.cropRect
+        val cropLeft = crop.left.coerceAtLeast(0)
+        val cropTop = crop.top.coerceAtLeast(0)
+        val srcW = crop.width().takeIf { it > 0 } ?: image.width
+        val srcH = crop.height().takeIf { it > 0 } ?: image.height
+        if (srcW <= 0 || srcH <= 0 || outArgb.size < dstW * dstH) return false
+
+        val yPlane = planes[0]
+        val uPlane = planes[1]
+        val vPlane = planes[2]
+        val yBuf = yPlane.buffer
+        val uBuf = uPlane.buffer
+        val vBuf = vPlane.buffer
+        val yOffset = yBuf.position()
+        val uOffset = uBuf.position()
+        val vOffset = vBuf.position()
+        val yRowStride = yPlane.rowStride
+        val yPixStride = yPlane.pixelStride
+        val uRowStride = uPlane.rowStride
+        val uPixStride = uPlane.pixelStride
+        val vRowStride = vPlane.rowStride
+        val vPixStride = vPlane.pixelStride
+        val yLimit = yBuf.limit()
+        val uLimit = uBuf.limit()
+        val vLimit = vBuf.limit()
+
+        var outIdx = 0
+        for (dy in 0 until dstH) {
+            val sy = cropTop + (dy * srcH) / dstH
+            val yRowBase = yOffset + sy * yRowStride
+            val uvRow = sy ushr 1
+            val uRowBase = uOffset + uvRow * uRowStride
+            val vRowBase = vOffset + uvRow * vRowStride
+            for (dx in 0 until dstW) {
+                val sx = cropLeft + (dx * srcW) / dstW
+                val yPos = yRowBase + sx * yPixStride
+                val uvCol = sx ushr 1
+                val uPos = uRowBase + uvCol * uPixStride
+                val vPos = vRowBase + uvCol * vPixStride
+                val yVal = if (yPos < yLimit) (yBuf.get(yPos).toInt() and 0xFF) else 0
+                val uVal = (if (uPos < uLimit) (uBuf.get(uPos).toInt() and 0xFF) else 128) - 128
+                val vVal = (if (vPos < vLimit) (vBuf.get(vPos).toInt() and 0xFF) else 128) - 128
+                val r = (yVal + ((1436 * vVal) shr 10)).coerceIn(0, 255)
+                val g = (yVal - ((352 * uVal + 731 * vVal) shr 10)).coerceIn(0, 255)
+                val b = (yVal + ((1814 * uVal) shr 10)).coerceIn(0, 255)
+                outArgb[outIdx++] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            }
+        }
+        return true
+    }
+
+    private fun reconfigureCodecLocked(mime: String, width: Int, height: Int, surface: Surface?): Boolean {
         releaseCodecLocked()
         return try {
             val codec = MediaCodec.createDecoderByType(mime)
             val format = MediaFormat.createVideoFormat(mime, width, height)
             format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(width * height, 512 * 1024))
+            if (surface == null) {
+                format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+            }
             runCatching { format.setInteger(MediaFormat.KEY_PRIORITY, 0) }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 runCatching { format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1) }
@@ -718,6 +841,9 @@ class CommaArClient(
         configuredMime = null
         configuredWidth = 0
         configuredHeight = 0
+        configuredSurface = null
+        configuredHeadless = false
+        loggedNullOutputImage = false
         runCatching { codec.stop() }
         runCatching { codec.release() }
     }
@@ -829,5 +955,7 @@ class CommaArClient(
         private const val DISCOVERY_PROBE_TOKEN = "OPENRADAR_AR_DISCOVER"
         private const val TELEMETRY_RING_CAPACITY = 32
         private const val INPUT_DEQUEUE_TIMEOUT_US = 8_000L
+        private const val VISION_SAMPLE_SIZE = 320
+        private const val VISION_MIN_INTERVAL_MS = 200L // 5 FPS thermal-safe NPU budget
     }
 }

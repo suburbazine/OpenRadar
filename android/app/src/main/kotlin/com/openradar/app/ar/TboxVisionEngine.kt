@@ -1,0 +1,716 @@
+package com.openradar.app.ar
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.os.Build
+import android.os.SystemClock
+import android.util.Log
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.TextRecognizer
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import com.openradar.core.engine.ar.CommaArSettings
+import com.openradar.core.engine.ar.EfficientDetRawDecoder
+import com.openradar.core.engine.ar.EmergencyStrobeDetector
+import com.openradar.core.engine.ar.SpeedLimitSignOcrParser
+import com.openradar.core.engine.ar.SpeedSignTemporalFilter
+import com.openradar.core.engine.ar.TboxVisionSnapshot
+import com.openradar.core.engine.ar.TrafficLightColorClassifier
+import com.openradar.core.engine.ar.TrafficLightState
+import com.openradar.core.engine.ar.TrafficLightTemporalFilter
+import com.openradar.core.engine.ar.VisionDetectionBox
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import org.tensorflow.lite.DataType
+import org.tensorflow.lite.Interpreter
+import org.tensorflow.lite.nnapi.NnApiDelegate
+import java.io.FileInputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.MappedByteBuffer
+import java.nio.channels.FileChannel
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.max
+import kotlin.math.min
+
+/**
+ * Tbox NPU Vision Co-Processor running quantized EfficientDet-Lite0 INT8 on Qualcomm Hexagon HTA
+ * via Android NNAPI (with automatic XNNPACK CPU fallback), fused with:
+ * - HSV + lamp-position traffic-light state classification (RED / YELLOW / GREEN + Green-Light Go),
+ * - Multi-frame chromatic strobe detection (Emergency Police/EMS lightbars & Work-Zone cones/amber),
+ * - Throttled offline ML Kit OCR for dynamic/construction Speed Limit signs.
+ *
+ * Strictly drop-if-busy on a single low-priority background thread at <= 5 FPS so CarPlay video
+ * encoding and 60 FPS map rendering stay thermally & CPU isolated.
+ */
+class TboxVisionEngine(
+    private val appContext: Context,
+    private val onSnapshotUpdated: ((TboxVisionSnapshot) -> Unit)? = null,
+) {
+    private val executor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "TboxVisionNpu").apply {
+            isDaemon = true
+            priority = Thread.NORM_PRIORITY - 1
+        }
+    }
+
+    private val busy = AtomicBoolean(false)
+    private val ocrBusy = AtomicBoolean(false)
+
+    private val _snapshot = MutableStateFlow(TboxVisionSnapshot())
+    val snapshot: StateFlow<TboxVisionSnapshot> = _snapshot.asStateFlow()
+
+    @Volatile private var closed = false
+    @Volatile private var activeDelegateName = "INIT"
+    @Volatile private var lastOcrStartMs = 0L
+
+    // Interpreter & delegates (ONLY touched on executor!)
+    private var initialized = false
+    private var nnApiFailed = false
+    private var interpreter: Interpreter? = null
+    private var nnApiDelegate: NnApiDelegate? = null
+    private var textRecognizer: TextRecognizer? = null
+    private var inputWidth = MODEL_INPUT_SIZE
+    private var inputHeight = MODEL_INPUT_SIZE
+    private var inputIsUint8 = true
+
+    // Dynamic output schema (supports MediaPipe 2-tensor raw SSD outputs AND 4-tensor postprocessed exports)
+    private var useRawSsdOutputs = false
+    private var idxRawScores = 0
+    private var idxRawBoxes = 1
+    private var rawNumAnchors = EfficientDetRawDecoder.LITE0_NUM_ANCHORS
+    private var rawNumClasses = EfficientDetRawDecoder.LITE0_NUM_CLASSES
+    private var rawAnchors: FloatArray = FloatArray(0)
+    private var rawScoresBuf: ByteBuffer? = null
+    private var rawBoxesBuf: ByteBuffer? = null
+    private var rawScoresArray: FloatArray = FloatArray(0)
+    private var rawBoxesArray: FloatArray = FloatArray(0)
+
+    private var idxLocations = 0
+    private var idxClasses = 1
+    private var idxScores = 2
+    private var idxCount = 3
+    private var maxDetections = 25
+
+    // Pre-allocated inference buffers (ONLY touched on executor!)
+    private var inputBuffer: ByteBuffer? = null
+    private var outLocations: Array<Array<FloatArray>> = Array(1) { Array(25) { FloatArray(4) } }
+    private var outClasses: Array<FloatArray> = Array(1) { FloatArray(25) }
+    private var outScores: Array<FloatArray> = Array(1) { FloatArray(25) }
+    private var outCount: FloatArray = FloatArray(1)
+    private var lastDiagLogMs: Long = 0L
+    private var totalInferredFrames: Long = 0L
+
+    // Temporal filters
+    private val trafficLightFilter = TrafficLightTemporalFilter()
+    private val strobeDetector = EmergencyStrobeDetector()
+    private val speedSignFilter = SpeedSignTemporalFilter()
+
+    // FPS tracking
+    private var fpsWindowStartMs = 0L
+    private var fpsCount = 0
+    private var currentFps = 0f
+
+    // Latest async OCR parse result (safe cross-thread handoff)
+    @Volatile private var latestRawOcrBlocks: List<String>? = null
+    @Volatile private var latestRawOcrAtMs: Long = 0L
+
+    fun reset() {
+        executor.execute {
+            trafficLightFilter.reset()
+            strobeDetector.reset()
+            speedSignFilter.reset()
+            latestRawOcrBlocks = null
+            fpsWindowStartMs = 0L
+            fpsCount = 0
+            currentFps = 0f
+            val idle = TboxVisionSnapshot(delegate = if (interpreter != null) activeDelegateName else "IDLE")
+            _snapshot.value = idle
+            onSnapshotUpdated?.invoke(idle)
+        }
+    }
+
+    /**
+     * Submits a 320x320 ARGB frame (from headless MediaCodec ImageReader or TextureView) for NPU inference.
+     * Drops immediately if the previous frame is still running (zero queue lag).
+     */
+    fun submitArgbFrame(
+        argb: IntArray,
+        width: Int,
+        height: Int,
+        vEgoMps: Double,
+        settings: CommaArSettings,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        if (closed || !settings.enabled || !settings.tboxVisionEnabled) return
+        if (width < 32 || height < 32 || argb.size < width * height) return
+        if (!busy.compareAndSet(false, true)) return
+
+        // Copy lightweight 320x320 int array so caller can reuse its scratch buffer immediately
+        val frameCopy = argb.copyOf(width * height)
+        executor.execute {
+            try {
+                processFrameLocked(frameCopy, width, height, vEgoMps, settings, nowMs)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Vision inference frame error: ${t.message}")
+            } finally {
+                busy.set(false)
+            }
+        }
+    }
+
+    fun submitBitmapFrame(
+        bitmap: Bitmap,
+        vEgoMps: Double,
+        settings: CommaArSettings,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        if (closed || !settings.enabled || !settings.tboxVisionEnabled) return
+        if (bitmap.isRecycled || bitmap.width < 32 || bitmap.height < 32) return
+        if (!busy.compareAndSet(false, true)) return
+
+        val scaled = if (bitmap.width == MODEL_INPUT_SIZE && bitmap.height == MODEL_INPUT_SIZE) {
+            bitmap
+        } else {
+            runCatching { Bitmap.createScaledBitmap(bitmap, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE, false) }.getOrNull()
+        }
+        if (scaled == null) {
+            busy.set(false)
+            return
+        }
+        val pixels = IntArray(scaled.width * scaled.height)
+        scaled.getPixels(pixels, 0, scaled.width, 0, 0, scaled.width, scaled.height)
+        val w = scaled.width
+        val h = scaled.height
+        if (scaled !== bitmap) scaled.recycle()
+
+        executor.execute {
+            try {
+                processFrameLocked(pixels, w, h, vEgoMps, settings, nowMs)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Vision bitmap inference error: ${t.message}")
+            } finally {
+                busy.set(false)
+            }
+        }
+    }
+
+    fun shutdown() {
+        closed = true
+        executor.execute {
+            runCatching { interpreter?.close() }
+            runCatching { nnApiDelegate?.close() }
+            runCatching { textRecognizer?.close() }
+            interpreter = null
+            nnApiDelegate = null
+            textRecognizer = null
+        }
+        executor.shutdown()
+    }
+
+    private fun ensureInitializedLocked() {
+        if (initialized) return
+        initialized = true
+        val modelBuf = loadModelAsset(MODEL_ASSET_PATH)
+        if (modelBuf == null) {
+            activeDelegateName = "NO_MODEL"
+            Log.e(TAG, "Missing asset $MODEL_ASSET_PATH")
+            return
+        }
+
+        // 1. Try Qualcomm Hexagon HTA / Android NNAPI delegate first (dedicated low-power INT8 NPU)
+        var interp: Interpreter? = null
+        if (!nnApiFailed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            try {
+                val nnOpts = NnApiDelegate.Options().apply {
+                    setExecutionPreference(NnApiDelegate.Options.EXECUTION_PREFERENCE_SUSTAINED_SPEED)
+                    setAllowFp16(true)
+                    setUseNnapiCpu(false)
+                }
+                val delegate = NnApiDelegate(nnOpts)
+                val opts = Interpreter.Options().apply {
+                    addDelegate(delegate)
+                    setNumThreads(2)
+                }
+                interp = Interpreter(modelBuf, opts)
+                nnApiDelegate = delegate
+                activeDelegateName = "NNAPI_NPU"
+                Log.i(TAG, "EfficientDet-Lite0 initialized on Qualcomm NNAPI/Hexagon NPU")
+            } catch (t: Throwable) {
+                Log.w(TAG, "NNAPI delegate init failed (${t.message}); falling back to XNNPACK CPU")
+                runCatching { nnApiDelegate?.close() }
+                nnApiDelegate = null
+                interp = null
+            }
+        }
+
+        // 2. Clean XNNPACK 2-thread CPU fallback
+        if (interp == null) {
+            try {
+                val opts = Interpreter.Options().apply {
+                    setUseXNNPACK(true)
+                    setNumThreads(2)
+                }
+                interp = Interpreter(modelBuf, opts)
+                activeDelegateName = "XNNPACK_CPU"
+                Log.i(TAG, "EfficientDet-Lite0 initialized on XNNPACK 2-thread CPU")
+            } catch (t: Throwable) {
+                activeDelegateName = "INIT_ERR"
+                Log.e(TAG, "LiteRT interpreter failed to initialize: ${t.message}")
+                return
+            }
+        }
+
+        interpreter = interp
+        inspectModelTensorsLocked(interp)
+        textRecognizer = runCatching { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }.getOrNull()
+    }
+
+    private fun inspectModelTensorsLocked(interp: Interpreter) {
+        val inTensor = interp.getInputTensor(0)
+        val inShape = inTensor.shape()
+        if (inShape.size >= 3) {
+            inputHeight = inShape[1].coerceAtLeast(160)
+            inputWidth = inShape[2].coerceAtLeast(160)
+        }
+        inputIsUint8 = inTensor.dataType() == DataType.UINT8
+        val bytesPerElem = if (inputIsUint8) 1 else 4
+        inputBuffer = ByteBuffer.allocateDirect(inputWidth * inputHeight * 3 * bytesPerElem)
+            .order(ByteOrder.nativeOrder())
+
+        // Inspect all output tensors: detect MediaPipe 2-tensor raw SSD ([1,19206,90] + [1,19206,4])
+        // vs 4-tensor postprocessed DetectionPostProcess ([1,N,4], [1,N], [1,N], [1]).
+        val outCountTotal = interp.outputTensorCount
+        useRawSsdOutputs = false
+        idxRawScores = -1
+        idxRawBoxes = -1
+        idxLocations = -1
+        idxClasses = -1
+        idxScores = -1
+        idxCount = -1
+        val twoDimIndices = mutableListOf<Int>()
+
+        for (i in 0 until outCountTotal) {
+            val t = interp.getOutputTensor(i)
+            val s = t.shape()
+            val n = t.name().lowercase()
+            Log.i(TAG, "Output[$i] name=${t.name()} shape=${s.contentToString()} type=${t.dataType()}")
+            if (outCountTotal == 2 && s.size == 3) {
+                if (s[2] == 4) {
+                    idxRawBoxes = i
+                    rawNumAnchors = s[1]
+                } else if (s[2] > 4) {
+                    idxRawScores = i
+                    rawNumAnchors = s[1]
+                    rawNumClasses = s[2]
+                }
+            } else {
+                when {
+                    s.size == 3 && s[2] == 4 -> {
+                        idxLocations = i
+                        maxDetections = s[1].coerceIn(1, 100)
+                    }
+                    s.size == 1 && s[0] == 1 -> idxCount = i
+                    s.size == 2 -> {
+                        maxDetections = s[1].coerceIn(1, 100)
+                        twoDimIndices += i
+                        if (n.contains("score")) idxScores = i
+                        else if (n.contains("cat") || n.contains("class")) idxClasses = i
+                    }
+                }
+            }
+        }
+
+        if (outCountTotal == 2 && idxRawScores >= 0 && idxRawBoxes >= 0) {
+            useRawSsdOutputs = true
+            rawAnchors = EfficientDetRawDecoder.buildLite0Anchors()
+            rawScoresBuf = ByteBuffer.allocateDirect(rawNumAnchors * rawNumClasses * 4).order(ByteOrder.nativeOrder())
+            rawBoxesBuf = ByteBuffer.allocateDirect(rawNumAnchors * 4 * 4).order(ByteOrder.nativeOrder())
+            rawScoresArray = FloatArray(rawNumAnchors * rawNumClasses)
+            rawBoxesArray = FloatArray(rawNumAnchors * 4)
+            Log.i(
+                TAG,
+                "Model tensors bound (MediaPipe Raw SSD): in=${inputWidth}x${inputHeight} uint8=$inputIsUint8 " +
+                    "scoresIdx=$idxRawScores boxesIdx=$idxRawBoxes anchors=$rawNumAnchors classes=$rawNumClasses",
+            )
+            return
+        }
+
+        if (idxLocations < 0) idxLocations = 0
+        if (idxCount < 0) idxCount = 3
+        if (idxScores < 0 || idxClasses < 0) {
+            if (twoDimIndices.size >= 2) {
+                if (idxClasses < 0) idxClasses = twoDimIndices[0]
+                if (idxScores < 0) idxScores = twoDimIndices.firstOrNull { it != idxClasses } ?: twoDimIndices[1]
+            } else {
+                idxClasses = 1
+                idxScores = 2
+            }
+        }
+
+        outLocations = Array(1) { Array(maxDetections) { FloatArray(4) } }
+        outClasses = Array(1) { FloatArray(maxDetections) }
+        outScores = Array(1) { FloatArray(maxDetections) }
+        outCount = FloatArray(1)
+        Log.i(
+            TAG,
+            "Model tensors bound (PostProcess): in=${inputWidth}x${inputHeight} uint8=$inputIsUint8 " +
+                "loc=$idxLocations cls=$idxClasses score=$idxScores cnt=$idxCount max=$maxDetections",
+        )
+    }
+
+    private fun processFrameLocked(
+        argb: IntArray,
+        width: Int,
+        height: Int,
+        vEgoMps: Double,
+        settings: CommaArSettings,
+        nowMs: Long,
+    ) {
+        ensureInitializedLocked()
+        val t0 = SystemClock.elapsedRealtime()
+
+        val boxes = mutableListOf<VisionDetectionBox>()
+        var bestTlState = TrafficLightState.NONE
+        var bestTlConf = 0f
+        var stopSign = false
+        var stopSignConf = 0f
+        var roadHazard = false
+        var hazardLabel = ""
+        var hazardConf = 0f
+
+        // 1. Run EfficientDet-Lite0 INT8 on Qualcomm Hexagon NNAPI / XNNPACK
+        val interp = interpreter
+        val inBuf = inputBuffer
+        if (interp != null && inBuf != null &&
+            (settings.visionTrafficLightsEnabled || settings.visionHazardsEnabled)
+        ) {
+            fillInputBuffer(argb, width, height, inBuf)
+            try {
+                val decodedList: List<EfficientDetRawDecoder.DecodedDetection> = if (useRawSsdOutputs) {
+                    val sBuf = rawScoresBuf!!
+                    val bBuf = rawBoxesBuf!!
+                    sBuf.rewind()
+                    bBuf.rewind()
+                    val outputs = HashMap<Int, Any>(2).apply {
+                        put(idxRawScores, sBuf)
+                        put(idxRawBoxes, bBuf)
+                    }
+                    interp.runForMultipleInputsOutputs(arrayOf(inBuf), outputs)
+                    sBuf.rewind()
+                    bBuf.rewind()
+                    sBuf.asFloatBuffer().get(rawScoresArray)
+                    bBuf.asFloatBuffer().get(rawBoxesArray)
+                    EfficientDetRawDecoder.decodeAndNms(
+                        scores = rawScoresArray,
+                        boxes = rawBoxesArray,
+                        anchors = rawAnchors,
+                        numAnchors = rawNumAnchors,
+                        numClasses = rawNumClasses,
+                        targetClasses = TARGET_COCO_CLASSES,
+                        scoreThreshold = MIN_DET_SCORE,
+                        iouThreshold = 0.45f,
+                        maxResults = 20,
+                    )
+                } else {
+                    val outputs = HashMap<Int, Any>(4).apply {
+                        put(idxLocations, outLocations)
+                        put(idxClasses, outClasses)
+                        put(idxScores, outScores)
+                        put(idxCount, outCount)
+                    }
+                    interp.runForMultipleInputsOutputs(arrayOf(inBuf), outputs)
+                    var scoreArr = outScores[0]
+                    var classArr = outClasses[0]
+                    val count = outCount[0].toInt().coerceIn(0, maxDetections)
+                    if (count > 0 && scoreArr[0] > 1.05f && classArr[0] in 0f..1.01f) {
+                        val tmp = idxScores
+                        idxScores = idxClasses
+                        idxClasses = tmp
+                        val tmpArr = scoreArr
+                        scoreArr = classArr
+                        classArr = tmpArr
+                    }
+                    buildList(count) {
+                        for (i in 0 until count) {
+                            val score = scoreArr[i]
+                            if (!score.isFinite() || score < MIN_DET_SCORE) continue
+                            val loc = outLocations[0][i]
+                            val y1 = loc[0].coerceIn(0f, 1f)
+                            val x1 = loc[1].coerceIn(0f, 1f)
+                            val y2 = loc[2].coerceIn(0f, 1f)
+                            val x2 = loc[3].coerceIn(0f, 1f)
+                            if (x2 <= x1 + 0.01f || y2 <= y1 + 0.01f) continue
+                            add(EfficientDetRawDecoder.DecodedDetection(classArr[i].toInt(), score, x1, y1, x2, y2))
+                        }
+                    }
+                }
+
+                for (det in decodedList) {
+                    val clsId = det.classId
+                    val score = det.score
+                    val x1 = det.x1
+                    val y1 = det.y1
+                    val x2 = det.x2
+                    val y2 = det.y2
+
+                    when (clsId) {
+                        COCO_TRAFFIC_LIGHT -> {
+                            // Ignore bottom-dashboard reflections; real overhead traffic lights live in upper 70%
+                            if (settings.visionTrafficLightsEnabled && score >= 0.36f && y1 < 0.68f) {
+                                val (tlState, tlColorConf) = TrafficLightColorClassifier.classifyArgb(
+                                    argbPixels = argb,
+                                    imgWidth = width,
+                                    imgHeight = height,
+                                    x1Norm = x1,
+                                    y1Norm = y1,
+                                    x2Norm = x2,
+                                    y2Norm = y2,
+                                )
+                                val combined = if (tlState != TrafficLightState.NONE) {
+                                    (score * 0.55f + tlColorConf * 0.45f).coerceIn(0f, 0.99f)
+                                } else {
+                                    0f
+                                }
+                                if (tlState != TrafficLightState.NONE && combined > bestTlConf) {
+                                    bestTlState = tlState
+                                    bestTlConf = combined
+                                }
+                                boxes += VisionDetectionBox(
+                                    cls = "traffic_light",
+                                    sub = tlState.name,
+                                    conf = if (combined > 0f) combined else score,
+                                    x1 = x1,
+                                    y1 = y1,
+                                    x2 = x2,
+                                    y2 = y2,
+                                )
+                            }
+                        }
+
+                        COCO_STOP_SIGN -> {
+                            if (settings.visionHazardsEnabled && score >= 0.48f) {
+                                stopSign = true
+                                stopSignConf = max(stopSignConf, score)
+                                boxes += VisionDetectionBox("stop_sign", "STOP", score, x1, y1, x2, y2)
+                            }
+                        }
+
+                        COCO_PERSON, COCO_BICYCLE, COCO_CAT, COCO_DOG, COCO_HORSE, COCO_SHEEP, COCO_COW, COCO_BEAR -> {
+                            // Only flag pedestrians / cyclists / animals near the driving corridor (not distant sidewalks)
+                            val cx = (x1 + x2) * 0.5f
+                            val boxH = y2 - y1
+                            val inRoadCorridor = cx in 0.18f..0.82f && y2 >= 0.42f && boxH >= 0.08f
+                            if (settings.visionHazardsEnabled && inRoadCorridor && score >= 0.46f) {
+                                val label = when (clsId) {
+                                    COCO_PERSON -> "PEDESTRIAN"
+                                    COCO_BICYCLE -> "CYCLIST"
+                                    else -> "ANIMAL"
+                                }
+                                if (score > hazardConf) {
+                                    roadHazard = true
+                                    hazardLabel = label
+                                    hazardConf = score
+                                }
+                                boxes += VisionDetectionBox("hazard", label, score, x1, y1, x2, y2)
+                            }
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "LiteRT inference failed on $activeDelegateName: ${t.message}")
+                if (activeDelegateName == "NNAPI_NPU") {
+                    // Permanent graceful downgrade to XNNPACK CPU if NNAPI runtime rejects a frame
+                    nnApiFailed = true
+                    runCatching { interp.close() }
+                    runCatching { nnApiDelegate?.close() }
+                    nnApiDelegate = null
+                    interpreter = null
+                    initialized = false
+                }
+            }
+        }
+
+        val tlFiltered = if (settings.visionTrafficLightsEnabled) {
+            trafficLightFilter.update(bestTlState, bestTlConf, vEgoMps, nowMs)
+        } else {
+            TrafficLightTemporalFilter.Result(TrafficLightState.NONE, 0f, false)
+        }
+
+        // 2. Run Multi-Frame Emergency Strobe & Work-Zone Detector (<1 ms!)
+        val strobe = if (settings.visionEmergencyLightsEnabled) {
+            strobeDetector.analyzeArgb(argb, width, height, nowMs)
+        } else {
+            EmergencyStrobeDetector.Result(false, 0f, null, false, 0f, null)
+        }
+        strobe.emergencyBox?.let { boxes += it }
+        strobe.workZoneBox?.let { boxes += it }
+
+        // 3. Throttled Offline ML Kit Speed Limit Sign OCR (~1.5 Hz on highway sign ROI while moving)
+        if (settings.visionSpeedSignOcrEnabled && vEgoMps >= 3.0 && (nowMs - lastOcrStartMs) >= OCR_INTERVAL_MS) {
+            triggerSignOcrAsync(argb, width, height, nowMs)
+        }
+        val freshOcrBlocks = if ((nowMs - latestRawOcrAtMs) <= 1_500L) latestRawOcrBlocks else null
+        val parsedSign = if (freshOcrBlocks != null) SpeedLimitSignOcrParser.parse(freshOcrBlocks) else null
+        val confirmedSign = if (settings.visionSpeedSignOcrEnabled) {
+            speedSignFilter.update(parsedSign, nowMs)
+        } else {
+            null
+        }
+
+        val inferMs = (SystemClock.elapsedRealtime() - t0).toInt().coerceAtLeast(1)
+        totalInferredFrames++
+        if (fpsWindowStartMs == 0L) fpsWindowStartMs = nowMs
+        fpsCount++
+        val winElapsed = nowMs - fpsWindowStartMs
+        if (winElapsed >= 1_500L) {
+            currentFps = (fpsCount * 1000f) / winElapsed.toFloat()
+            fpsCount = 0
+            fpsWindowStartMs = nowMs
+        }
+        if (totalInferredFrames == 1L || (nowMs - lastDiagLogMs) >= 15_000L) {
+            lastDiagLogMs = nowMs
+            Log.i(
+                TAG,
+                "Vision heartbeat #$totalInferredFrames: delegate=$activeDelegateName infer=${inferMs}ms " +
+                    "fps=${"%.1f".format(currentFps)} tl=${tlFiltered.state} boxes=${boxes.size}",
+            )
+        }
+
+        val snap = TboxVisionSnapshot(
+            fps = currentFps,
+            delegate = activeDelegateName,
+            inferenceMs = inferMs,
+            trafficLight = tlFiltered.state,
+            trafficLightConf = tlFiltered.confidence,
+            greenLightGoEvent = tlFiltered.greenLightGoEvent,
+            stopSign = stopSign,
+            stopSignConf = stopSignConf,
+            emergencyVehicle = strobe.emergencyVehicle,
+            emergencyConf = strobe.emergencyConf,
+            workZone = strobe.workZone || (confirmedSign?.isWorkZone == true),
+            workZoneConf = max(strobe.workZoneConf, if (confirmedSign?.isWorkZone == true) confirmedSign.confidence else 0f),
+            roadHazard = roadHazard,
+            hazardLabel = hazardLabel,
+            hazardConf = hazardConf,
+            signSpeedLimitMph = confirmedSign?.speedMph ?: 0,
+            signWorkZone = confirmedSign?.isWorkZone == true,
+            signConf = confirmedSign?.confidence ?: 0f,
+            boxes = boxes.take(8),
+            updatedAtMs = nowMs,
+        )
+        _snapshot.value = snap
+        onSnapshotUpdated?.invoke(snap)
+    }
+
+    private fun triggerSignOcrAsync(argb: IntArray, width: Int, height: Int, nowMs: Long) {
+        val recognizer = textRecognizer ?: return
+        if (!ocrBusy.compareAndSet(false, true)) return
+        lastOcrStartMs = nowMs
+
+        // Crop right-side & overhead sign zone (x = 38%..98%, y = 8%..62%) to maximize OCR speed & precision
+        val rx0 = (width * 0.38f).toInt().coerceIn(0, width - 2)
+        val ry0 = (height * 0.08f).toInt().coerceIn(0, height - 2)
+        val rw = ((width * 0.60f).toInt()).coerceIn(16, width - rx0)
+        val rh = ((height * 0.54f).toInt()).coerceIn(16, height - ry0)
+        val roiPixels = IntArray(rw * rh)
+        for (row in 0 until rh) {
+            System.arraycopy(argb, (ry0 + row) * width + rx0, roiPixels, row * rw, rw)
+        }
+        val bmp = Bitmap.createBitmap(roiPixels, rw, rh, Bitmap.Config.ARGB_8888)
+        val img = InputImage.fromBitmap(bmp, 0)
+        recognizer.process(img)
+            .addOnSuccessListener { result ->
+                val blocks = result.textBlocks.mapNotNull { it.text?.trim()?.takeIf { s -> s.isNotEmpty() } }
+                latestRawOcrBlocks = blocks
+                latestRawOcrAtMs = System.currentTimeMillis()
+            }
+            .addOnCompleteListener {
+                bmp.recycle()
+                ocrBusy.set(false)
+            }
+    }
+
+    private fun fillInputBuffer(argb: IntArray, srcW: Int, srcH: Int, dst: ByteBuffer) {
+        dst.rewind()
+        val dstW = inputWidth
+        val dstH = inputHeight
+        if (srcW == dstW && srcH == dstH) {
+            if (inputIsUint8) {
+                for (px in argb) {
+                    dst.put(((px ushr 16) and 0xFF).toByte())
+                    dst.put(((px ushr 8) and 0xFF).toByte())
+                    dst.put((px and 0xFF).toByte())
+                }
+            } else {
+                for (px in argb) {
+                    dst.putFloat((((px ushr 16) and 0xFF) - 127.5f) / 127.5f)
+                    dst.putFloat((((px ushr 8) and 0xFF) - 127.5f) / 127.5f)
+                    dst.putFloat(((px and 0xFF) - 127.5f) / 127.5f)
+                }
+            }
+        } else {
+            for (y in 0 until dstH) {
+                val sy = min((y * srcH) / dstH, srcH - 1)
+                val rowOff = sy * srcW
+                for (x in 0 until dstW) {
+                    val sx = min((x * srcW) / dstW, srcW - 1)
+                    val px = argb[rowOff + sx]
+                    if (inputIsUint8) {
+                        dst.put(((px ushr 16) and 0xFF).toByte())
+                        dst.put(((px ushr 8) and 0xFF).toByte())
+                        dst.put((px and 0xFF).toByte())
+                    } else {
+                        dst.putFloat((((px ushr 16) and 0xFF) - 127.5f) / 127.5f)
+                        dst.putFloat((((px ushr 8) and 0xFF) - 127.5f) / 127.5f)
+                        dst.putFloat(((px and 0xFF) - 127.5f) / 127.5f)
+                    }
+                }
+            }
+        }
+        dst.rewind()
+    }
+
+    private fun loadModelAsset(assetPath: String): MappedByteBuffer? = runCatching {
+        appContext.assets.openFd(assetPath).use { afd ->
+            FileInputStream(afd.fileDescriptor).use { fis ->
+                fis.channel.map(FileChannel.MapMode.READ_ONLY, afd.startOffset, afd.declaredLength)
+            }
+        }
+    }.getOrNull()
+
+    companion object {
+        private const val TAG = "TboxVisionEngine"
+        private const val MODEL_ASSET_PATH = "models/efficientdet_lite0.tflite"
+        const val MODEL_INPUT_SIZE = 320
+        private const val MIN_DET_SCORE = 0.34f
+        private const val OCR_INTERVAL_MS = 650L
+
+        // Verified 0-based indices against labels.txt embedded inside official efficientdet_lite0.tflite
+        private const val COCO_PERSON = 0
+        private const val COCO_BICYCLE = 1
+        private const val COCO_TRAFFIC_LIGHT = 9
+        private const val COCO_STOP_SIGN = 12
+        private const val COCO_CAT = 16
+        private const val COCO_DOG = 17
+        private const val COCO_HORSE = 18
+        private const val COCO_SHEEP = 19
+        private const val COCO_COW = 20
+        private const val COCO_BEAR = 22
+
+        private val TARGET_COCO_CLASSES = intArrayOf(
+            COCO_PERSON,
+            COCO_BICYCLE,
+            COCO_TRAFFIC_LIGHT,
+            COCO_STOP_SIGN,
+            COCO_CAT,
+            COCO_DOG,
+            COCO_HORSE,
+            COCO_SHEEP,
+            COCO_COW,
+            COCO_BEAR,
+        )
+    }
+}

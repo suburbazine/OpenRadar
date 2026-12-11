@@ -570,6 +570,49 @@ class PriorityAudioRouter(context: Context) {
         playPlan(plan)
     }
 
+    /** Pleasant 2-note chime when a stopped vehicle's red traffic light turns green. */
+    fun playGreenLightChime() {
+        if (muted || audioSettings.masterMuted) return
+        val g = audioSettings.volumeGain.coerceIn(0.25f, 2.0f)
+        val plan = AudioAlertPlan(
+            alertKey = "vision_green_light",
+            priority = AlertAudioPriority.ADVISORY_MIX,
+            tones = listOf(
+                ToneSegment(784.0, 75, 25, (0.58f * g).coerceAtMost(0.90f)),
+                ToneSegment(1046.5, 110, 30, (0.68f * g).coerceAtMost(0.92f)),
+            ),
+            spokenText = null,
+            triggerVibrate = false,
+        )
+        playPlan(plan)
+    }
+
+    /** Distinct alert chime when Tbox NPU vision detects an emergency lightbar or corridor road hazard. */
+    fun playVisionHazardChime(spokenText: String?, isEmergency: Boolean, speakVoice: Boolean) {
+        if (muted || audioSettings.masterMuted) return
+        val cfg = audioSettings
+        val g = cfg.volumeGain.coerceIn(0.25f, 2.0f)
+        val tones = if (isEmergency) {
+            listOf(
+                ToneSegment(932.0, 90, 28, (0.76f * g).coerceAtMost(0.95f)),
+                ToneSegment(1397.0, 105, 30, (0.82f * g).coerceAtMost(0.95f)),
+            )
+        } else {
+            listOf(
+                ToneSegment(880.0, 80, 30, (0.68f * g).coerceAtMost(0.92f)),
+                ToneSegment(698.5, 95, 30, (0.68f * g).coerceAtMost(0.92f)),
+            )
+        }
+        val plan = AudioAlertPlan(
+            alertKey = if (isEmergency) "vision_emergency" else "vision_hazard",
+            priority = AlertAudioPriority.ADVISORY_MIX,
+            tones = tones,
+            spokenText = if (speakVoice) spokenText?.takeIf { it.isNotBlank() } else null,
+            triggerVibrate = isEmergency && cfg.vibrateOnCritical,
+        )
+        playPlan(plan)
+    }
+
     /** Triggered from the Obsidian Settings Studio to live-test tones, TTS, ducking, and vibration. */
     fun playTestAlert(critical: Boolean) {
         val cfg = audioSettings
