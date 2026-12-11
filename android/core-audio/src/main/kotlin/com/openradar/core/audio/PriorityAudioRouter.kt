@@ -15,6 +15,8 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import com.openradar.core.engine.ar.LeadAssistAlertKind
+import com.openradar.core.engine.ar.LeadAssistSeverity
 import com.openradar.core.engine.model.MapThreat
 import com.openradar.core.engine.settings.AudioSettings
 import com.openradar.core.engine.settings.AudioStreamMode
@@ -508,6 +510,64 @@ class PriorityAudioRouter(context: Context) {
             }
             playPcmTones(listOf(seg), attrs)
         }
+    }
+
+    /**
+     * Fires an immediate, distinct automotive ADAS chime (and optional voice callout) for Comma
+     * lead-vehicle driver assistance warnings (High Closing Speed / FCW and Vehicle Cut-In).
+     */
+    fun playDriverAssistAlert(
+        kind: LeadAssistAlertKind,
+        severity: LeadAssistSeverity,
+        spokenText: String?,
+        speakVoice: Boolean,
+    ) {
+        if (muted || audioSettings.masterMuted) return
+        val cfg = audioSettings
+        val g = cfg.volumeGain.coerceIn(0.25f, 2.0f)
+        val isCrit = severity == LeadAssistSeverity.CRITICAL
+        val tones = when (kind) {
+            LeadAssistAlertKind.CLOSING_FAST -> if (isCrit) {
+                // Urgent 3-pulse rising automotive FCW chime (distinct from K/Ka radar tones)
+                listOf(
+                    ToneSegment(1320.0, 80, 28, (0.84f * g).coerceAtMost(0.96f)),
+                    ToneSegment(1760.0, 80, 28, (0.88f * g).coerceAtMost(0.96f)),
+                    ToneSegment(2093.0, 115, 30, (0.92f * g).coerceAtMost(0.98f)),
+                )
+            } else {
+                // Crisp 2-pulse forward closing caution chime
+                listOf(
+                    ToneSegment(1046.0, 80, 32, (0.72f * g).coerceAtMost(0.95f)),
+                    ToneSegment(1318.0, 95, 30, (0.78f * g).coerceAtMost(0.95f)),
+                )
+            }
+            LeadAssistAlertKind.CUT_IN -> if (isCrit) {
+                // Distinct high-low-high rapid cut-in warble
+                listOf(
+                    ToneSegment(1568.0, 70, 24, (0.84f * g).coerceAtMost(0.96f)),
+                    ToneSegment(1175.0, 70, 24, (0.82f * g).coerceAtMost(0.96f)),
+                    ToneSegment(1568.0, 110, 30, (0.90f * g).coerceAtMost(0.98f)),
+                )
+            } else {
+                // Clean 2-pulse side-entry cut-in caution chirp
+                listOf(
+                    ToneSegment(988.0, 70, 28, (0.70f * g).coerceAtMost(0.95f)),
+                    ToneSegment(1318.0, 85, 30, (0.76f * g).coerceAtMost(0.95f)),
+                )
+            }
+        }
+        val plan = AudioAlertPlan(
+            alertKey = "adas_${kind.name}_${severity.name}",
+            priority = if (isCrit && cfg.duckMusicOnCritical) {
+                AlertAudioPriority.CRITICAL_DUCK
+            } else {
+                AlertAudioPriority.ADVISORY_MIX
+            },
+            tones = tones,
+            spokenText = if (speakVoice) spokenText?.takeIf { it.isNotBlank() } else null,
+            triggerVibrate = isCrit && cfg.vibrateOnCritical,
+        )
+        playPlan(plan)
     }
 
     /** Triggered from the Obsidian Settings Studio to live-test tones, TTS, ducking, and vibration. */

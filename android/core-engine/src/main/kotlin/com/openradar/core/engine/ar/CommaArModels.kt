@@ -46,6 +46,13 @@ enum class ArCameraLens {
 }
 
 @Serializable
+enum class LeadAssistSensitivity {
+    EARLY,
+    NORMAL,
+    LATE,
+}
+
+@Serializable
 data class CommaArSettings(
     val enabled: Boolean = true,
     val autoDiscover: Boolean = true,
@@ -66,6 +73,14 @@ data class CommaArSettings(
     val showRoadThreats: Boolean = true,
     val showSkyAircraft: Boolean = true,
     val showCommaStatusPills: Boolean = true,
+    // Comma Driver Assistance (Lead-Vehicle Closing Speed / FCW & Cut-In Warnings)
+    val leadAssistEnabled: Boolean = true,
+    val closingSpeedWarningEnabled: Boolean = true,
+    val cutInWarningEnabled: Boolean = true,
+    val leadAssistSensitivity: LeadAssistSensitivity = LeadAssistSensitivity.NORMAL,
+    val leadAssistAudioAlerts: Boolean = true,
+    val leadAssistVoiceWarnings: Boolean = false,
+    val leadAssistMinSpeedMph: Int = 15,
 )
 
 /**

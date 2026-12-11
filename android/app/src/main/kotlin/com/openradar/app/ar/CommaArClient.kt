@@ -63,7 +63,11 @@ import kotlin.math.abs
  *    rendering straight onto an attached [Surface] with automatic H.264 `qcam` fallback if a device
  *    cannot decode HEVC, plus `frameId`-matched telemetry ring buffer for lockstep AR overlays.
  */
-class CommaArClient(private val appContext: Context) {
+class CommaArClient(
+    private val appContext: Context,
+    private val onTelemetrySample: ((CommaArTelemetry, Long) -> Unit)? = null,
+    private val onConnectionLost: (() -> Unit)? = null,
+) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -178,6 +182,7 @@ class CommaArClient(private val appContext: Context) {
             telemetryRing.clear()
             latestTelemetry = null
         }
+        onConnectionLost?.invoke()
 
         _state.value = CommaArLinkState(
             status = if (currentSettings.enabled) CommaArConnectionStatus.DISCOVERING else CommaArConnectionStatus.DISABLED,
@@ -444,6 +449,7 @@ class CommaArClient(private val appContext: Context) {
                             wsConnected.set(false)
                             activeWebSocket = null
                             activeServerCamera = null
+                            onConnectionLost?.invoke()
                         }
                         closedSignal.set(true)
                     }
@@ -453,6 +459,7 @@ class CommaArClient(private val appContext: Context) {
                             wsConnected.set(false)
                             activeWebSocket = null
                             activeServerCamera = null
+                            onConnectionLost?.invoke()
                             _state.update {
                                 it.copy(
                                     status = CommaArConnectionStatus.RECONNECTING,
@@ -519,6 +526,7 @@ class CommaArClient(private val appContext: Context) {
 
             "telemetry" -> {
                 val telem = CommaArCodec.parseTelemetry(text).getOrNull() ?: return
+                val nowMs = System.currentTimeMillis()
                 synchronized(telemetryLock) {
                     if (telemetryRing.size >= TELEMETRY_RING_CAPACITY) {
                         telemetryRing.removeFirst()
@@ -526,6 +534,7 @@ class CommaArClient(private val appContext: Context) {
                     telemetryRing.addLast(telem)
                     latestTelemetry = telem
                 }
+                onTelemetrySample?.invoke(telem, nowMs)
                 _state.update { prev ->
                     val nextStatus = when {
                         !telem.started -> CommaArConnectionStatus.CONNECTED_IDLE

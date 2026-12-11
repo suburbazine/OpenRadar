@@ -142,6 +142,10 @@ import com.openradar.core.data.sabre.SabreReportType
 import com.openradar.core.data.update.UpdateState
 import com.openradar.core.engine.ar.ArDisplayMode
 import com.openradar.core.engine.ar.CommaArConnectionStatus
+import com.openradar.core.engine.ar.CommaLeadAssistState
+import com.openradar.core.engine.ar.LeadAssistAlert
+import com.openradar.core.engine.ar.LeadAssistAlertKind
+import com.openradar.core.engine.ar.LeadAssistSeverity
 import com.openradar.core.engine.model.EngineState
 import com.openradar.core.engine.model.GeoPoint
 import com.openradar.core.engine.model.GpsHealthState
@@ -215,6 +219,7 @@ fun TacticalHudScreen(
     val sabreFeedback by controller.sabreFeedback.collectAsState()
     val voiceState by controller.voiceState.collectAsState()
     val commaArState by controller.commaArState.collectAsState()
+    val leadAssistState by controller.leadAssistState.collectAsState()
     val effectiveArMode by controller.effectiveArDisplayMode.collectAsState()
     val liveAircraftTracks by controller.liveAircraftTracks.collectAsState()
 
@@ -368,6 +373,7 @@ fun TacticalHudScreen(
                 alertFilters = settings.alerts,
                 effectiveMode = effectiveArMode,
                 isFullscreen = true,
+                leadAssistAlert = leadAssistState.activeAlert,
                 syncedTelemetryProvider = controller::syncedArTelemetry,
                 onAttachSurface = controller::attachArSurface,
                 onCycleLens = controller::cycleArCameraLens,
@@ -417,6 +423,7 @@ fun TacticalHudScreen(
                     alertFilters = settings.alerts,
                     effectiveMode = effectiveArMode,
                     isFullscreen = false,
+                    leadAssistAlert = leadAssistState.activeAlert,
                     syncedTelemetryProvider = controller::syncedArTelemetry,
                     onAttachSurface = controller::attachArSurface,
                     onCycleLens = controller::cycleArCameraLens,
@@ -440,6 +447,7 @@ fun TacticalHudScreen(
                 LeftTacticalSideRail(
                     state = engineState,
                     detectorStatus = detectorStatus,
+                    leadAssistState = leadAssistState,
                     navigationState = navigationState,
                     spatialThreats = spatialThreats,
                     rallyState = rallyState,
@@ -583,6 +591,13 @@ fun TacticalHudScreen(
                     .padding(start = leftPad, top = topPad, end = 52.dp),
                 verticalArrangement = Arrangement.spacedBy(5.dp),
             ) {
+                leadAssistState.activeAlert?.let { leadAlert ->
+                    RailLeadAssistAlertCard(
+                        alert = leadAlert,
+                        unitMetric = engineState.unitMetric,
+                    )
+                }
+
                 val primaryBogey = detectorStatus.activeBogeys.firstOrNull()
                 if (primaryBogey != null) {
                     RadarBogeyBanner(
@@ -1351,6 +1366,7 @@ private fun rememberSpeedingBorderStyle(tier: SpeedingTier): SpeedingBorderStyle
 private fun LeftTacticalSideRail(
     state: EngineState,
     detectorStatus: DetectorStatus,
+    leadAssistState: CommaLeadAssistState,
     navigationState: ActiveNavigationState,
     spatialThreats: List<MapThreat>,
     rallyState: RallyCopilotState,
@@ -1601,7 +1617,7 @@ private fun LeftTacticalSideRail(
                 }
             }
 
-            // Zone 3: In-Rail Tactical Card Stack (Bogey · Turn-by-Turn · Alerts · Rally · Voice/Toast/Update)
+            // Zone 3: In-Rail Tactical Card Stack (ADAS Lead · Bogey · Turn-by-Turn · Alerts · Rally · Voice/Toast/Update)
             Column(
                 modifier = Modifier
                     .weight(1f)
@@ -1609,6 +1625,13 @@ private fun LeftTacticalSideRail(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(5.dp),
             ) {
+                leadAssistState.activeAlert?.let { leadAlert ->
+                    RailLeadAssistAlertCard(
+                        alert = leadAlert,
+                        unitMetric = state.unitMetric,
+                    )
+                }
+
                 val primaryBogey = detectorStatus.activeBogeys.firstOrNull()
                 if (primaryBogey != null) {
                     RailBogeyCard(
@@ -1951,6 +1974,75 @@ private fun CompactPslSign(
                 fontFamily = FontFamily.Monospace,
                 maxLines = 1,
             )
+        }
+    }
+}
+
+@Composable
+private fun RailLeadAssistAlertCard(
+    alert: LeadAssistAlert,
+    unitMetric: Boolean,
+) {
+    val isCrit = alert.severity == LeadAssistSeverity.CRITICAL
+    val accent = if (isCrit) AccentRed else Color(0xFFF97316)
+    val bg = if (isCrit) Color(0xF22D0A0E) else Color(0xEE261507)
+    val icon = when (alert.kind) {
+        LeadAssistAlertKind.CLOSING_FAST -> Icons.Default.CarCrash
+        LeadAssistAlertKind.CUT_IN -> Icons.Default.Merge
+    }
+
+    Surface(
+        shape = RoundedCornerShape(9.dp),
+        color = bg,
+        border = BorderStroke(if (isCrit) 1.8.dp else 1.3.dp, accent),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 7.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = alert.title(),
+                tint = accent,
+                modifier = Modifier.size(18.dp),
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = alert.title(),
+                        color = if (isCrit) Color(0xFFFFD6D9) else Color(0xFFFFE4C4),
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Black,
+                        letterSpacing = 0.4.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (alert.radarConfirmed) {
+                        Box(
+                            modifier = Modifier
+                                .size(5.dp)
+                                .clip(CircleShape)
+                                .background(AccentCyan),
+                        )
+                    }
+                }
+                Text(
+                    text = alert.compactMetricLine(unitMetric),
+                    color = accent,
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
     }
 }

@@ -1,0 +1,300 @@
+package com.openradar.core.engine
+
+import com.openradar.core.engine.ar.CommaArLead
+import com.openradar.core.engine.ar.CommaArSettings
+import com.openradar.core.engine.ar.CommaArTelemetry
+import com.openradar.core.engine.ar.CommaLeadAssistEngine
+import com.openradar.core.engine.ar.LeadAssistAlertKind
+import com.openradar.core.engine.ar.LeadAssistSensitivity
+import com.openradar.core.engine.ar.LeadAssistSeverity
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class CommaLeadAssistEngineTests {
+
+    private val defaultSettings = CommaArSettings(
+        enabled = true,
+        leadAssistEnabled = true,
+        closingSpeedWarningEnabled = true,
+        cutInWarningEnabled = true,
+        leadAssistSensitivity = LeadAssistSensitivity.NORMAL,
+        leadAssistMinSpeedMph = 15,
+    )
+
+    private fun telem(
+        vEgoMps: Double = 31.3, // ~70 mph
+        leads: List<CommaArLead> = emptyList(),
+        path: List<List<Double>> = emptyList(),
+        started: Boolean = true,
+        leftBlinker: Boolean = false,
+        rightBlinker: Boolean = false,
+        steerDeg: Double = 0.0,
+    ) = CommaArTelemetry(
+        started = started,
+        vEgoMps = vEgoMps,
+        leads = leads,
+        path = path,
+        leftBlinker = leftBlinker,
+        rightBlinker = rightBlinker,
+        steerDeg = steerDeg,
+    )
+
+    @Test
+    fun inactiveWhenCommaDisconnectedOrParkedOrDisabled() {
+        val engine = CommaLeadAssistEngine()
+        val sample = telem(leads = listOf(CommaArLead(dRel = 18.0, yRel = 0.0, vRel = -12.0, prob = 0.95, radar = true)))
+
+        val disc = engine.evaluate(sample, commaConnected = false, settings = defaultSettings, nowMs = 1_000L)
+        assertFalse(disc.commaPaired)
+        assertFalse(disc.active)
+        assertNull(disc.activeAlert)
+
+        val parked = engine.evaluate(sample.copy(started = false), commaConnected = true, settings = defaultSettings, nowMs = 1_050L)
+        assertTrue(parked.commaPaired)
+        assertFalse(parked.active)
+        assertNull(parked.activeAlert)
+
+        val disabled = engine.evaluate(
+            sample,
+            commaConnected = true,
+            settings = defaultSettings.copy(leadAssistEnabled = false),
+            nowMs = 1_100L,
+        )
+        assertFalse(disabled.active)
+        assertNull(disabled.activeAlert)
+    }
+
+    @Test
+    fun closingSpeedWarning_triggersCautionThenEscalatesToCriticalWithInstantAudio() {
+        val engine = CommaLeadAssistEngine()
+        // Steady following behind the same lead car at ~26 m (no warning, no step-drop teleportation)
+        for (i in 0 until 4) {
+            val st = engine.evaluate(
+                telem(leads = listOf(CommaArLead(dRel = 26.0 - i * 0.2, yRel = 0.05, vRel = -1.0, prob = 0.9, radar = true))),
+                commaConnected = true,
+                settings = defaultSettings,
+                nowMs = 1_000L + i * 50L,
+            )
+            assertNull("No alert on gentle closing at ~26 m", st.activeAlert)
+        }
+
+        // Lead car brakes hard: dRel = 24.4 -> 24.0 m, vRel = -8.0 m/s (~18 mph closing, TTC = 3.0s -> CAUTION after 2 frames)
+        val c1 = engine.evaluate(
+            telem(leads = listOf(CommaArLead(dRel = 24.4, yRel = 0.0, vRel = -8.0, prob = 0.95, radar = true))),
+            commaConnected = true,
+            settings = defaultSettings,
+            nowMs = 1_250L,
+        )
+        assertNull("1st frame debounced before CAUTION fires", c1.activeAlert)
+
+        val c2 = engine.evaluate(
+            telem(leads = listOf(CommaArLead(dRel = 24.0, yRel = 0.0, vRel = -8.0, prob = 0.95, radar = true))),
+            commaConnected = true,
+            settings = defaultSettings,
+            nowMs = 1_300L,
+        )
+        assertNotNull("2nd sustained frame must trigger CAUTION", c2.activeAlert)
+        assertEquals(LeadAssistAlertKind.CLOSING_FAST, c2.activeAlert!!.kind)
+        assertEquals(LeadAssistSeverity.CAUTION, c2.activeAlert!!.severity)
+        assertTrue("First CAUTION should trigger audio", c2.activeAlert!!.shouldTriggerAudio)
+
+        // Rapid escalation to CRITICAL: continuous approach 21 -> 18.5 -> 16.5 -> 16.0 m at -11.0 m/s (TTC = 1.45s)
+        engine.evaluate(
+            telem(leads = listOf(CommaArLead(dRel = 21.0, yRel = 0.0, vRel = -8.5, prob = 0.98, radar = true))),
+            commaConnected = true,
+            settings = defaultSettings,
+            nowMs = 1_350L,
+        )
+        engine.evaluate(
+            telem(leads = listOf(CommaArLead(dRel = 18.5, yRel = 0.0, vRel = -10.5, prob = 0.98, radar = true))),
+            commaConnected = true,
+            settings = defaultSettings,
+            nowMs = 1_400L,
+        )
+        val crit = engine.evaluate(
+            telem(leads = listOf(CommaArLead(dRel = 16.5, yRel = 0.0, vRel = -11.0, prob = 0.98, radar = true))),
+            commaConnected = true,
+            settings = defaultSettings,
+            nowMs = 1_450L,
+        )
+        assertNotNull(crit.activeAlert)
+        assertEquals(LeadAssistAlertKind.CLOSING_FAST, crit.activeAlert!!.kind)
+        assertEquals(LeadAssistSeverity.CRITICAL, crit.activeAlert!!.severity)
+        assertTrue("Escalation from CAUTION to CRITICAL must bypass audio cooldown", crit.activeAlert!!.shouldTriggerAudio)
+    }
+
+    @Test
+    fun closingSpeedWarning_ignoresSingleFrameRadarGlitchAndLowParkingLotSpeed() {
+        val engine = CommaLeadAssistEngine()
+        // Single noisy frame should be ignored by 2-frame debounce
+        val spike = engine.evaluate(
+            telem(leads = listOf(CommaArLead(dRel = 14.0, yRel = 0.0, vRel = -12.0, prob = 0.9, radar = true))),
+            commaConnected = true,
+            settings = defaultSettings,
+            nowMs = 1_000L,
+        )
+        assertNull("Single-frame spike must not alert", spike.activeAlert)
+
+        // Next frame returns to safe cruise -> counter resets
+        val normal = engine.evaluate(
+            telem(leads = listOf(CommaArLead(dRel = 55.0, yRel = 0.0, vRel = 0.0, prob = 0.9, radar = true))),
+            commaConnected = true,
+            settings = defaultSettings,
+            nowMs = 1_050L,
+        )
+        assertNull(normal.activeAlert)
+
+        // Below minimum speed gate (10 mph < 15 mph): no alert even at tight distance
+        for (i in 0 until 5) {
+            val slow = engine.evaluate(
+                telem(
+                    vEgoMps = 4.4, // ~9.8 mph
+                    leads = listOf(CommaArLead(dRel = 6.0, yRel = 0.0, vRel = -4.0, prob = 0.95, radar = true)),
+                ),
+                commaConnected = true,
+                settings = defaultSettings,
+                nowMs = 2_000L + i * 50L,
+            )
+            assertNull("Must suppress alerts below minimum speed", slow.activeAlert)
+        }
+    }
+
+    @Test
+    fun cutInDetection_catchesSuddenStepDropInFrontOfFarLead_andSuppressesDuringOwnLaneChange() {
+        val engine = CommaLeadAssistEngine()
+        // Steady following behind a distant lead at 60 m at 70 mph (31.3 m/s)
+        for (i in 0 until 4) {
+            val st = engine.evaluate(
+                telem(leads = listOf(CommaArLead(dRel = 60.0, yRel = 0.0, vRel = 0.0, prob = 0.95, radar = true))),
+                commaConnected = true,
+                settings = defaultSettings,
+                nowMs = 1_000L + i * 50L,
+            )
+            assertNull(st.activeAlert)
+        }
+
+        // Another vehicle jumps into the lane 22 m ahead (~0.70 s headway -> CRITICAL CUT-IN!)
+        val cutIn = engine.evaluate(
+            telem(leads = listOf(CommaArLead(dRel = 22.0, yRel = 0.2, vRel = -2.0, prob = 0.9, radar = true))),
+            commaConnected = true,
+            settings = defaultSettings,
+            nowMs = 1_200L,
+        )
+        assertNotNull("Sudden close step-drop must fire CUT_IN", cutIn.activeAlert)
+        assertEquals(LeadAssistAlertKind.CUT_IN, cutIn.activeAlert!!.kind)
+        assertEquals(LeadAssistSeverity.CRITICAL, cutIn.activeAlert!!.severity)
+        assertTrue(cutIn.activeAlert!!.shouldTriggerAudio)
+
+        // Now verify ego blinker suppresses cut-in false positives when WE change lanes behind someone
+        val engine2 = CommaLeadAssistEngine()
+        for (i in 0 until 4) {
+            engine2.evaluate(
+                telem(leads = listOf(CommaArLead(dRel = 65.0, yRel = 0.0, vRel = 0.0, prob = 0.95, radar = true))),
+                commaConnected = true,
+                settings = defaultSettings,
+                nowMs = 5_000L + i * 50L,
+            )
+        }
+        val ownLaneChange = engine2.evaluate(
+            telem(
+                leads = listOf(CommaArLead(dRel = 24.0, yRel = 0.1, vRel = -1.5, prob = 0.9, radar = true)),
+                leftBlinker = true,
+            ),
+            commaConnected = true,
+            settings = defaultSettings,
+            nowMs = 5_200L,
+        )
+        assertNull("Driver's own signaled lane change must suppress CUT_IN alert", ownLaneChange.activeAlert)
+    }
+
+    @Test
+    fun cutInDetection_catchesSmooth20HzLateralEncroachment_andIgnoresFastPasserPullingAway() {
+        val engine = CommaLeadAssistEngine()
+        // Adjacent-lane vehicle at 26 m smoothly merges inward across 10 frames (500 ms) from yRel=2.3m -> 1.1m
+        var triggeredCutIn = false
+        for (i in 0..10) {
+            val yRel = 2.3 - (i * 0.12) // 2.3 -> 1.1 m (2.4 m/s inward!)
+            val st = engine.evaluate(
+                telem(leads = listOf(CommaArLead(dRel = 26.0, yRel = yRel, vRel = -1.0, prob = 0.92, radar = true))),
+                commaConnected = true,
+                settings = defaultSettings,
+                nowMs = 10_000L + i * 50L,
+            )
+            if (st.activeAlert?.kind == LeadAssistAlertKind.CUT_IN) {
+                triggeredCutIn = true
+                break
+            }
+        }
+        assertTrue("20 Hz smooth lateral encroachment into lane must fire CUT_IN", triggeredCutIn)
+
+        // Car overtaking fast and pulling away (+6 m/s = +13 mph faster than us) should NOT alert cut-in
+        val engineFastPass = CommaLeadAssistEngine()
+        for (i in 0 until 4) {
+            engineFastPass.evaluate(
+                telem(leads = emptyList()),
+                commaConnected = true,
+                settings = defaultSettings,
+                nowMs = 20_000L + i * 50L,
+            )
+        }
+        val fastPass = engineFastPass.evaluate(
+            telem(leads = listOf(CommaArLead(dRel = 20.0, yRel = 0.1, vRel = +6.0, prob = 0.95, radar = true))),
+            commaConnected = true,
+            settings = defaultSettings,
+            nowMs = 20_200L,
+        )
+        assertNull("Faster vehicle pulling away must not fire CUT_IN", fastPass.activeAlert)
+    }
+
+    @Test
+    fun curvePathTracking_followsCurvedEgoPathSoInLaneLeadTriggersAndAdjacentLaneIgnored() {
+        val engine = CommaLeadAssistEngine()
+        // Sweeping right curve: at xFwd=30m, ego path bends right to yRight=+3.0m (openpilot yRel=-3.0m!)
+        val curvedPath = listOf(
+            listOf(0.0, 0.0, 0.0),
+            listOf(15.0, 1.0, 0.0),
+            listOf(30.0, 3.0, 0.0),
+            listOf(50.0, 6.0, 0.0),
+        )
+
+        // Car straight ahead at yRel=0.0m is actually 3.0m LEFT of our curved path -> adjacent lane, MUST IGNORE!
+        for (i in 0 until 5) {
+            val adj = engine.evaluate(
+                telem(
+                    leads = listOf(CommaArLead(dRel = 30.0, yRel = 0.0, vRel = -12.0, prob = 0.95, radar = true)),
+                    path = curvedPath,
+                ),
+                commaConnected = true,
+                settings = defaultSettings,
+                nowMs = 1_000L + i * 50L,
+            )
+            assertNull("Car in adjacent lane on a curve must not false-trigger", adj.activeAlert)
+        }
+
+        // Car ON the curved path at yRel=-3.0m (yRight=+3.0m) closing fast -> MUST TRIGGER!
+        engine.evaluate(
+            telem(
+                leads = listOf(CommaArLead(dRel = 20.0, yRel = -1.67, vRel = -10.0, prob = 0.95, radar = true)),
+                path = curvedPath,
+            ),
+            commaConnected = true,
+            settings = defaultSettings,
+            nowMs = 2_000L,
+        )
+        val inCurve = engine.evaluate(
+            telem(
+                leads = listOf(CommaArLead(dRel = 19.5, yRel = -1.60, vRel = -10.0, prob = 0.95, radar = true)),
+                path = curvedPath,
+            ),
+            commaConnected = true,
+            settings = defaultSettings,
+            nowMs = 2_050L,
+        )
+        assertNotNull("In-path closing lead on a curved road must trigger", inCurve.activeAlert)
+        assertEquals(LeadAssistAlertKind.CLOSING_FAST, inCurve.activeAlert!!.kind)
+    }
+}

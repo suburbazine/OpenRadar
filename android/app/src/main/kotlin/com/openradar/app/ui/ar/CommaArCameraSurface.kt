@@ -76,6 +76,9 @@ import com.openradar.core.engine.ar.ArCameraLens
 import com.openradar.core.engine.ar.ArCameraModel
 import com.openradar.core.engine.ar.ArDisplayMode
 import com.openradar.core.engine.ar.ArLeadMarker
+import com.openradar.core.engine.ar.LeadAssistAlert
+import com.openradar.core.engine.ar.LeadAssistAlertKind
+import com.openradar.core.engine.ar.LeadAssistSeverity
 import com.openradar.core.engine.ar.ArNavTurnMarker
 import com.openradar.core.engine.ar.ArRenderScene
 import com.openradar.core.engine.ar.ArSceneBuilder
@@ -118,6 +121,7 @@ fun CommaArCameraSurface(
     alertFilters: AlertFilterSettings,
     effectiveMode: ArDisplayMode,
     isFullscreen: Boolean,
+    leadAssistAlert: LeadAssistAlert? = null,
     syncedTelemetryProvider: () -> com.openradar.core.engine.ar.CommaArTelemetry?,
     onAttachSurface: (Surface?) -> Unit,
     onCycleLens: () -> Unit,
@@ -384,9 +388,12 @@ fun CommaArCameraSurface(
             }
 
             // Layer 4: Lead Vehicle Tactical Brackets
-            for (lead in scene.leads) {
+            val closestLeadIdx = scene.leads.indices.minByOrNull { scene.leads[it].dRel }
+            for ((idx, lead) in scene.leads.withIndex()) {
                 drawLeadBracket(
                     lead = lead,
+                    activeAssistAlert = if (idx == closestLeadIdx) leadAssistAlert else null,
+                    pulse = pulsePhase,
                     scaleFactor = scaleFactor,
                     unitMetric = unitMetric,
                     textPaint = textPaint,
@@ -547,6 +554,8 @@ private fun DrawScope.drawArPolyline(
 
 private fun DrawScope.drawLeadBracket(
     lead: ArLeadMarker,
+    activeAssistAlert: LeadAssistAlert?,
+    pulse: Float,
     scaleFactor: Float,
     unitMetric: Boolean,
     textPaint: Paint,
@@ -565,13 +574,22 @@ private fun DrawScope.drawLeadBracket(
     val corner = (w * 0.22f).safeCoerceIn(8f * scaleFactor, 22f * scaleFactor)
 
     val closingFast = lead.vRel < -2.5
+    val isAlertCrit = activeAssistAlert?.severity == LeadAssistSeverity.CRITICAL
+    val isAlertCaut = activeAssistAlert?.severity == LeadAssistSeverity.CAUTION
     val accent = when {
+        isAlertCrit -> Color(0xFFEF4444).copy(alpha = 0.72f + 0.28f * pulse)
+        isAlertCaut -> Color(0xFFF97316).copy(alpha = 0.78f + 0.22f * pulse)
         closingFast && lead.dRel < 35.0 -> Color(0xFFEF4444)
         closingFast -> Color(0xFFF97316)
         lead.radar -> Color(0xFF38BDF8)
         else -> Color(0xFFFACC15)
     }
-    val strokeW = (if (closingFast) 3.4f else 2.6f) * scaleFactor
+    val strokeW = (when {
+        isAlertCrit -> 4.6f
+        isAlertCaut -> 3.8f
+        closingFast -> 3.4f
+        else -> 2.6f
+    }) * scaleFactor
 
     // 4 tactical corner brackets around lead vehicle
     val corners = listOf(
@@ -604,7 +622,16 @@ private fun DrawScope.drawLeadBracket(
         (lead.vRel * MPS_TO_MPH).roundToInt()
     }
     val label = buildString {
-        if (lead.radar) append("● ")
+        if (activeAssistAlert != null) {
+            append(
+                when (activeAssistAlert.kind) {
+                    LeadAssistAlertKind.CUT_IN -> "CUT-IN · "
+                    LeadAssistAlertKind.CLOSING_FAST -> if (isAlertCrit) "BRAKE · " else "CLOSING · "
+                },
+            )
+        } else if (lead.radar) {
+            append("● ")
+        }
         append(distLabel)
         if (abs(relDelta) >= 3) {
             append(if (relDelta > 0) " +$relDelta" else " $relDelta")

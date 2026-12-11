@@ -115,6 +115,9 @@ import com.openradar.core.engine.ar.ArCameraLens
 import com.openradar.core.engine.ar.ArDisplayMode
 import com.openradar.core.engine.ar.CommaArConnectionStatus
 import com.openradar.core.engine.ar.CommaArLinkState
+import com.openradar.core.engine.ar.CommaLeadAssistState
+import com.openradar.core.engine.ar.LeadAssistAlertKind
+import com.openradar.core.engine.ar.LeadAssistSensitivity
 import com.openradar.core.engine.model.GeoPoint
 import com.openradar.core.engine.model.GpsHealthState
 import com.openradar.core.engine.navigation.ActiveNavigationState
@@ -204,6 +207,7 @@ fun ObsidianSettingsStudio(
     val voiceState by controller.voiceState.collectAsState()
     val ttsState by controller.ttsState.collectAsState()
     val commaArState by controller.commaArState.collectAsState()
+    val leadAssistState by controller.leadAssistState.collectAsState()
     val arHealthBusy by controller.arHealthTestBusy.collectAsState()
     val arHealthResult by controller.arHealthTestResult.collectAsState()
 
@@ -409,6 +413,7 @@ fun ObsidianSettingsStudio(
                         controller = controller,
                         settings = settings,
                         arState = commaArState,
+                        leadAssistState = leadAssistState,
                         healthBusy = arHealthBusy,
                         healthResult = arHealthResult,
                     )
@@ -2653,6 +2658,7 @@ private fun CommaArLinkPane(
     controller: RadarEngineController,
     settings: com.openradar.core.engine.settings.OpenRadarSettings,
     arState: CommaArLinkState,
+    leadAssistState: CommaLeadAssistState,
     healthBusy: Boolean,
     healthResult: String?,
 ) {
@@ -2895,6 +2901,142 @@ private fun CommaArLinkPane(
                 }
             },
         )
+    }
+
+    ObsidianCollapsibleCard(
+        title = "Driver Assistance (Comma Lead Alerts)",
+        subtitle = "Uses Comma radar/vision lead tracking to warn on rapid closing speed (FCW) and close vehicle cut-ins",
+        accent = Obsidian.Crimson,
+    ) {
+        val unitMetric = settings.display.unitSystem == UnitSystem.METRIC
+        val assistStatusText = when {
+            !ar.leadAssistEnabled -> "OFF"
+            leadAssistState.active && leadAssistState.hasLead -> {
+                val d = leadAssistState.leadDistanceMeters ?: 0.0
+                val distTxt = if (unitMetric) "${d.roundToInt()} m" else "${(d * 3.28084).roundToInt()} ft"
+                val gapTxt = leadAssistState.leadTimeHeadwaySec?.let { String.format(Locale.US, " · %.1fs gap", it) }.orEmpty()
+                "TRACKING LEAD · $distTxt$gapTxt"
+            }
+            leadAssistState.active -> "ACTIVE · CLEAR ROAD"
+            leadAssistState.commaPaired -> "PAIRED · PARKED"
+            else -> "STANDBY (PAIR COMMA)"
+        }
+        val assistColor = when {
+            !ar.leadAssistEnabled -> Obsidian.TextMuted
+            leadAssistState.activeAlert != null -> Obsidian.Crimson
+            leadAssistState.active -> Obsidian.Emerald
+            leadAssistState.commaPaired -> Obsidian.Cyan
+            else -> Obsidian.Amber
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "Live ADAS Status",
+                color = Obsidian.TextSecondary,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            ObsidianStatusPill(label = assistStatusText, color = assistColor)
+        }
+        ObsidianToggleRow(
+            title = "Enable Comma Lead Driver Assistance",
+            subtitle = "Runs continuously whenever Comma Four is paired & onroad (even in map-only view)",
+            checked = ar.leadAssistEnabled,
+            accent = Obsidian.Crimson,
+            onCheckedChange = { on ->
+                controller.updateSettings { it.copy(commaAr = it.commaAr.copy(leadAssistEnabled = on)) }
+            },
+        )
+        ObsidianToggleRow(
+            title = "High Closing Speed Warning (FCW)",
+            subtitle = "Warns when Time-To-Collision or required braking deceleration becomes unsafe",
+            checked = ar.closingSpeedWarningEnabled,
+            accent = Obsidian.Crimson,
+            onCheckedChange = { on ->
+                controller.updateSettings { it.copy(commaAr = it.commaAr.copy(closingSpeedWarningEnabled = on)) }
+            },
+        )
+        ObsidianToggleRow(
+            title = "Vehicle Cut-In Detection",
+            subtitle = "Alerts when a vehicle abruptly enters your path at a close gap (suppressed during your own lane change)",
+            checked = ar.cutInWarningEnabled,
+            accent = Obsidian.Orange,
+            onCheckedChange = { on ->
+                controller.updateSettings { it.copy(commaAr = it.commaAr.copy(cutInWarningEnabled = on)) }
+            },
+        )
+        ObsidianChipSelector(
+            label = "Warning Sensitivity",
+            options = listOf(
+                LeadAssistSensitivity.EARLY to "Early",
+                LeadAssistSensitivity.NORMAL to "Normal",
+                LeadAssistSensitivity.LATE to "Late",
+            ),
+            selected = ar.leadAssistSensitivity,
+            accent = Obsidian.Crimson,
+            onSelect = { sens ->
+                controller.updateSettings { it.copy(commaAr = it.commaAr.copy(leadAssistSensitivity = sens)) }
+            },
+        )
+        ObsidianSliderRow(
+            title = "Minimum Activation Speed",
+            subtitle = "Suppresses FCW & cut-in alerts below this speed to avoid parking-lot chatter",
+            valueLabel = "${ar.leadAssistMinSpeedMph} mph",
+            value = ar.leadAssistMinSpeedMph.toFloat(),
+            range = 5f..45f,
+            accent = Obsidian.Amber,
+            onValueChange = { v ->
+                controller.updateSettings { it.copy(commaAr = it.commaAr.copy(leadAssistMinSpeedMph = v.roundToInt().coerceIn(5, 45))) }
+            },
+        )
+        ObsidianToggleRow(
+            title = "Audible ADAS Chimes",
+            subtitle = "Distinct automotive FCW & Cut-In chimes over your configured alert channel",
+            checked = ar.leadAssistAudioAlerts,
+            accent = Obsidian.Emerald,
+            onCheckedChange = { on ->
+                controller.updateSettings { it.copy(commaAr = it.commaAr.copy(leadAssistAudioAlerts = on)) }
+            },
+        )
+        ObsidianToggleRow(
+            title = "Spoken Voice Callouts",
+            subtitle = "Also speaks \"Brake! Closing fast\" / \"Vehicle cut in\" via TTS",
+            checked = ar.leadAssistVoiceWarnings,
+            accent = Obsidian.Cyan,
+            onCheckedChange = { on ->
+                controller.updateSettings { it.copy(commaAr = it.commaAr.copy(leadAssistVoiceWarnings = on)) }
+            },
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedButton(
+                onClick = { controller.triggerTestLeadAssistAlert(LeadAssistAlertKind.CLOSING_FAST) },
+                modifier = Modifier.weight(1f),
+            ) {
+                Text(
+                    "Test Closing",
+                    color = Obsidian.Crimson,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+            OutlinedButton(
+                onClick = { controller.triggerTestLeadAssistAlert(LeadAssistAlertKind.CUT_IN) },
+                modifier = Modifier.weight(1f),
+            ) {
+                Text(
+                    "Test Cut-In",
+                    color = Obsidian.Orange,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        }
     }
 
     ObsidianCollapsibleCard(

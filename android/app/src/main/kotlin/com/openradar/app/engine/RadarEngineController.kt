@@ -42,6 +42,11 @@ import com.openradar.core.engine.ar.ArDisplayMode
 import com.openradar.core.engine.ar.ArModeArbiter
 import com.openradar.core.engine.ar.CommaArLinkState
 import com.openradar.core.engine.ar.CommaArTelemetry
+import com.openradar.core.engine.ar.CommaLeadAssistEngine
+import com.openradar.core.engine.ar.CommaLeadAssistState
+import com.openradar.core.engine.ar.LeadAssistAlert
+import com.openradar.core.engine.ar.LeadAssistAlertKind
+import com.openradar.core.engine.ar.LeadAssistSeverity
 import com.openradar.core.engine.kinematics.KinematicInterpolator
 import com.openradar.core.engine.model.EngineState
 import com.openradar.core.engine.model.GeoPoint
@@ -165,8 +170,15 @@ class RadarEngineController(private val appContext: Context) {
     )
     private val rallyPacenoteEngine = RallyPacenoteEngine()
     private val carPlayHudBridge = CarPlayHudBridge(appContext)
-    val commaArClient = CommaArClient(appContext)
+    val commaArClient = CommaArClient(
+        appContext = appContext,
+        onTelemetrySample = ::handleCommaTelemetrySample,
+        onConnectionLost = ::handleCommaDisconnected,
+    )
     private val arModeArbiter = ArModeArbiter()
+    private val leadAssistLock = Any()
+    private val leadAssistEngine = CommaLeadAssistEngine()
+    private var leadAssistPreviewJob: Job? = null
 
     private val standaloneDriver = StandaloneDetectorDriver()
     private val unidenDriver = UnidenBleDriver(
@@ -248,6 +260,8 @@ class RadarEngineController(private val appContext: Context) {
     val voiceState: StateFlow<VoiceListenerState> = voiceListener.state
     val ttsState: StateFlow<TtsEngineState> = audioRouter.ttsState
     val commaArState: StateFlow<CommaArLinkState> = commaArClient.state
+    private val _leadAssistState = MutableStateFlow(CommaLeadAssistState())
+    val leadAssistState: StateFlow<CommaLeadAssistState> = _leadAssistState.asStateFlow()
     private val _liveAircraftTracks = MutableStateFlow<List<AircraftTrack>>(emptyList())
     val liveAircraftTracks: StateFlow<List<AircraftTrack>> = _liveAircraftTracks.asStateFlow()
     private val _arManualDisplayOverride = MutableStateFlow<ArDisplayMode?>(null)
@@ -535,6 +549,7 @@ class RadarEngineController(private val appContext: Context) {
         sabreClient.stop(sendShutdownBroadcast = true)
         voiceListener.stop()
         commaArClient.stop()
+        handleCommaDisconnected()
         carPlayHudBridge.clear(settings.value.navigation.autoNaviBroadcastEnabled)
     }
 
@@ -550,6 +565,107 @@ class RadarEngineController(private val appContext: Context) {
 
     fun reconnectCommaAr() {
         commaArClient.reconnectNow()
+    }
+
+    private fun handleCommaTelemetrySample(telem: CommaArTelemetry, nowMs: Long) {
+        val cfg = settings.value
+        val nextState = synchronized(leadAssistLock) {
+            leadAssistEngine.evaluate(
+                telemetry = telem,
+                commaConnected = true,
+                settings = cfg.commaAr,
+                nowMs = nowMs,
+            )
+        }
+        // Preserve any active manual Settings preview banner unless a real live alert takes priority
+        val current = _leadAssistState.value
+        val merged = if (nextState.activeAlert == null && current.activeAlert?.isPreview == true) {
+            nextState.copy(activeAlert = current.activeAlert)
+        } else {
+            nextState
+        }
+        _leadAssistState.value = merged
+
+        val alert = nextState.activeAlert
+        if (alert != null && alert.shouldTriggerAudio) {
+            if (cfg.commaAr.leadAssistAudioAlerts) {
+                audioRouter.playDriverAssistAlert(
+                    kind = alert.kind,
+                    severity = alert.severity,
+                    spokenText = alert.spokenCallout(),
+                    speakVoice = cfg.commaAr.leadAssistVoiceWarnings,
+                )
+            }
+            if (alert.severity == LeadAssistSeverity.CRITICAL && cfg.audio.visualScreenFlashOnCritical) {
+                _engineState.update { it.copy(criticalFlashEpochMs = nowMs) }
+            }
+        }
+    }
+
+    private fun handleCommaDisconnected() {
+        synchronized(leadAssistLock) {
+            leadAssistEngine.reset()
+        }
+        val prev = _leadAssistState.value
+        if (prev.activeAlert?.isPreview != true) {
+            _leadAssistState.value = CommaLeadAssistState(commaPaired = false, active = false)
+        }
+    }
+
+    fun triggerTestLeadAssistAlert(kind: LeadAssistAlertKind) {
+        val nowMs = System.currentTimeMillis()
+        val cfg = settings.value
+        val preview = when (kind) {
+            LeadAssistAlertKind.CLOSING_FAST -> LeadAssistAlert(
+                kind = LeadAssistAlertKind.CLOSING_FAST,
+                severity = LeadAssistSeverity.CRITICAL,
+                distanceMeters = 18.5,
+                closingSpeedMps = 9.4, // ~21 mph closing
+                ttcSeconds = 1.9,
+                timeHeadwaySeconds = 0.65,
+                requiredDecelMps2 = 4.6,
+                radarConfirmed = true,
+                triggeredAtMs = nowMs,
+                shouldTriggerAudio = true,
+                isPreview = true,
+            )
+            LeadAssistAlertKind.CUT_IN -> LeadAssistAlert(
+                kind = LeadAssistAlertKind.CUT_IN,
+                severity = LeadAssistSeverity.CRITICAL,
+                distanceMeters = 14.5,
+                closingSpeedMps = 4.5, // ~10 mph closing
+                ttcSeconds = 3.2,
+                timeHeadwaySeconds = 0.52,
+                requiredDecelMps2 = 2.4,
+                radarConfirmed = true,
+                triggeredAtMs = nowMs,
+                shouldTriggerAudio = true,
+                isPreview = true,
+            )
+        }
+        if (cfg.commaAr.leadAssistAudioAlerts) {
+            audioRouter.playDriverAssistAlert(
+                kind = preview.kind,
+                severity = preview.severity,
+                spokenText = preview.spokenCallout(),
+                speakVoice = cfg.commaAr.leadAssistVoiceWarnings,
+            )
+        }
+        if (cfg.audio.visualScreenFlashOnCritical) {
+            _engineState.update { it.copy(criticalFlashEpochMs = nowMs) }
+        }
+        _leadAssistState.update { it.copy(activeAlert = preview) }
+        leadAssistPreviewJob?.cancel()
+        leadAssistPreviewJob = scope.launch {
+            delay(3_500L)
+            _leadAssistState.update { st ->
+                if (st.activeAlert?.triggeredAtMs == nowMs && st.activeAlert?.isPreview == true) {
+                    st.copy(activeAlert = null)
+                } else {
+                    st
+                }
+            }
+        }
     }
 
     fun cycleArDisplayMode() {
