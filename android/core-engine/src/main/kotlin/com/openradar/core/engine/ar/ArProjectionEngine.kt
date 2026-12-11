@@ -14,6 +14,7 @@ import com.openradar.core.engine.threat.ThreatFusionEngine
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.hypot
@@ -327,6 +328,21 @@ data class ArNavTurnMarker(
     val instruction: String,
     val screenPoint: ArScreenPoint?,
     val offScreenDir: Int, // -1 = left of FOV, 0 = inside FOV, +1 = right of FOV
+    val lockedToPlanner: Boolean = false,
+    val plannerWidthPx: Float = 0f,
+)
+
+/**
+ * 3D perspective road-surface chevron or directional turn arrow painted on the road plane
+ * strictly inside the C4 planner ribbon (or along the diverging navigation branch).
+ */
+data class ArRoadArrow(
+    val polygon: List<ArScreenPoint>,
+    val outline: List<ArScreenPoint>,
+    val distanceMeters: Double,
+    val phaseIndex: Int,
+    val isTurnArrow: Boolean,
+    val isDiverged: Boolean,
 )
 
 data class ArThreatMarker(
@@ -360,6 +376,10 @@ data class ArRenderScene(
     val leads: List<ArLeadMarker> = emptyList(),
     val navCarpetLeft: List<ArScreenPoint> = emptyList(),
     val navCarpetRight: List<ArScreenPoint> = emptyList(),
+    val navCarpetLockedToPlanner: Boolean = false,
+    val navCarpetDiverged: Boolean = false,
+    val navDivergeIndex: Int = -1,
+    val navRoadArrows: List<ArRoadArrow> = emptyList(),
     val navTurnArrow: ArNavTurnMarker? = null,
     val roadThreats: List<ArThreatMarker> = emptyList(),
     val skyAircraft: List<ArAircraftMarker> = emptyList(),
@@ -374,6 +394,10 @@ object ArSceneBuilder {
     const val DEFAULT_CAM_HEIGHT_M = 1.22
     const val CHRONOS_PATH_HALF_WIDTH_M = 0.9
     const val NAV_CARPET_HALF_WIDTH_M = 1.2
+    const val NAV_LOCKED_HALF_WIDTH_M = 0.58
+    const val NAV_DIVERGED_HALF_WIDTH_M = 0.86
+    const val NAV_DIVERGE_LAT_THRESHOLD_M = 3.2
+    const val NAV_DIVERGE_HEADING_DEG = 22.0
     const val NAV_CARPET_MAX_DISTANCE_M = 350.0
     const val NAV_CARPET_RESAMPLE_STEP_M = 5.0
     const val NAV_TURN_MAX_DISTANCE_M = 2_000.0
@@ -457,7 +481,9 @@ object ArSceneBuilder {
             emptyList()
         }
 
-        // 4. OpenRadar Navigation Route Carpet (±1.2 m up to 350 m ahead)
+        // 4. OpenRadar Navigation Route Spine & Carpet (locked inside C4 planner unless route diverges!)
+        val rawPath = telemetry?.path ?: emptyList()
+        val plannerPts = extractPlannerPoints(rawPath, camHeightM)
         val trimmedNavRoute = if (navState != null && navState.isActive && navState.route != null && resolvedEgoPos != null) {
             trimAndResampleRouteAhead(
                 egoPos = resolvedEgoPos,
@@ -469,26 +495,54 @@ object ArSceneBuilder {
             emptyList()
         }
 
-        val (navCarpetLeft, navCarpetRight) = if (
-            settings.showNavRouteCarpet &&
+        val fusedNavSpine = if (
             trimmedNavRoute.size >= 2 &&
+            navState != null &&
             resolvedEgoPos != null &&
             resolvedBearingDeg != null
         ) {
-            projectNavCarpetRibbon(
+            buildFusedNavSpine(
                 routePoints = trimmedNavRoute,
+                navState = navState,
+                plannerPts = plannerPts,
+                rawPath = rawPath,
                 egoPos = resolvedEgoPos,
                 egoBearingDeg = resolvedBearingDeg,
                 egoAltM = resolvedEgoAltM,
                 camHeightM = camHeightM,
+            )
+        } else {
+            null
+        }
+
+        val projectedCarpet = if (settings.showNavRouteCarpet && fusedNavSpine != null && fusedNavSpine.samples.size >= 2) {
+            projectFusedNavCarpet(fusedNavSpine, camera, viewport)
+        } else {
+            ProjectedNavCarpet()
+        }
+
+        // 4b. 3D Road-Surface Perspective Chevrons & Turn Arrows Painted Inside Planner Line
+        val navRoadArrows = if (
+            settings.showNavTurnArrows &&
+            navState != null &&
+            navState.isActive &&
+            fusedNavSpine != null &&
+            fusedNavSpine.samples.size >= 2
+        ) {
+            projectNavRoadArrows(
+                spine = fusedNavSpine,
+                navState = navState,
+                rawPath = rawPath,
+                leads = telemetry?.leads ?: emptyList(),
+                horizonY = horizonY,
                 camera = camera,
                 viewport = viewport,
             )
         } else {
-            emptyList<ArScreenPoint>() to emptyList()
+            emptyList()
         }
 
-        // 5. OpenRadar Navigation Turn Arrow
+        // 5. OpenRadar Navigation Turn Guidance Badge (anchored cleanly inside C4 planner corridor!)
         val navTurnArrow = if (
             settings.showNavTurnArrows &&
             navState != null &&
@@ -499,6 +553,8 @@ object ArSceneBuilder {
             projectNavTurnArrow(
                 navState = navState,
                 trimmedRoute = trimmedNavRoute,
+                spine = fusedNavSpine,
+                leads = telemetry?.leads ?: emptyList(),
                 egoPos = resolvedEgoPos,
                 egoBearingDeg = resolvedBearingDeg,
                 egoAltM = resolvedEgoAltM,
@@ -560,8 +616,12 @@ object ArSceneBuilder {
             laneLines = laneLines,
             roadEdges = roadEdges,
             leads = leads,
-            navCarpetLeft = navCarpetLeft,
-            navCarpetRight = navCarpetRight,
+            navCarpetLeft = projectedCarpet.left,
+            navCarpetRight = projectedCarpet.right,
+            navCarpetLockedToPlanner = fusedNavSpine?.lockedToPlanner == true,
+            navCarpetDiverged = fusedNavSpine?.diverged == true,
+            navDivergeIndex = projectedCarpet.divergeIndex,
+            navRoadArrows = navRoadArrows,
             navTurnArrow = navTurnArrow,
             roadThreats = roadThreats,
             skyAircraft = skyAircraft,
@@ -704,16 +764,178 @@ object ArSceneBuilder {
         return prevZ
     }
 
-    private fun projectNavCarpetRibbon(
+    private data class NavSpineSample(
+        val xFwd: Double,
+        val yRight: Double,
+        val zDown: Double,
+        val arcMeters: Double,
+        val halfWidthM: Double,
+        val diverged: Boolean,
+        val tx: Double = 1.0,
+        val ty: Double = 0.0,
+    )
+
+    private data class FusedNavSpine(
+        val samples: List<NavSpineSample>,
+        val lockedToPlanner: Boolean,
+        val diverged: Boolean,
+        val plannerMinX: Double,
+        val plannerMaxX: Double,
+    )
+
+    private data class ProjectedNavCarpet(
+        val left: List<ArScreenPoint> = emptyList(),
+        val right: List<ArScreenPoint> = emptyList(),
+        val divergeIndex: Int = -1,
+    )
+
+    private fun extractPlannerPoints(
+        rawPath: List<List<Double>>,
+        camHeightM: Double,
+    ): List<CarFramePoint> {
+        if (rawPath.size < 2) return emptyList()
+        val out = ArrayList<CarFramePoint>(rawPath.size)
+        var lastX = Double.NEGATIVE_INFINITY
+        for (pt in rawPath) {
+            if (pt.size < 2) continue
+            val x = pt[0]
+            val y = pt[1]
+            val z = if (pt.size >= 3) pt[2] else camHeightM
+            if (!x.isFinite() || !y.isFinite() || !z.isFinite() || x < 0.6) continue
+            if (x <= lastX + 0.05) continue
+            out.add(CarFramePoint(xFwd = x, yRight = y, zDown = z))
+            lastX = x
+        }
+        return if (out.size >= 2) out else emptyList()
+    }
+
+    private fun samplePlannerYZ(planner: List<CarFramePoint>, xTarget: Double): Pair<Double, Double> {
+        if (planner.isEmpty()) return 0.0 to DEFAULT_CAM_HEIGHT_M
+        if (xTarget <= planner.first().xFwd) return planner.first().yRight to planner.first().zDown
+        if (xTarget >= planner.last().xFwd) return planner.last().yRight to planner.last().zDown
+        for (i in 0 until planner.lastIndex) {
+            val a = planner[i]
+            val b = planner[i + 1]
+            if (xTarget <= b.xFwd) {
+                val dx = b.xFwd - a.xFwd
+                val t = if (dx > 1e-6) ((xTarget - a.xFwd) / dx).coerceIn(0.0, 1.0) else 0.0
+                return (a.yRight + (b.yRight - a.yRight) * t) to (a.zDown + (b.zDown - a.zDown) * t)
+            }
+        }
+        return planner.last().yRight to planner.last().zDown
+    }
+
+    private fun samplePlannerTangent(planner: List<CarFramePoint>, xTarget: Double): Pair<Double, Double> {
+        if (planner.size < 2) return 1.0 to 0.0
+        var idx = 0
+        for (i in 0 until planner.lastIndex) {
+            idx = i
+            if (xTarget <= planner[i + 1].xFwd) break
+        }
+        val a = planner[idx]
+        val b = planner[(idx + 1).coerceAtMost(planner.lastIndex)]
+        val dx = b.xFwd - a.xFwd
+        val dy = b.yRight - a.yRight
+        val len = hypot(dx, dy)
+        return if (len > 1e-5) (dx / len) to (dy / len) else 1.0 to 0.0
+    }
+
+    private fun densifyPlannerSegment(
+        planner: List<CarFramePoint>,
+        minX: Double,
+        maxX: Double,
+        maxStepM: Double = 3.5,
+    ): List<NavSpineSample> {
+        if (planner.size < 2 || maxX <= minX + 0.1) return emptyList()
+        val raw = ArrayList<CarFramePoint>(planner.size * 2)
+        val (yStart, zStart) = samplePlannerYZ(planner, minX)
+        raw.add(CarFramePoint(minX, yStart, zStart))
+        for (pt in planner) {
+            if (pt.xFwd > minX + 0.1 && pt.xFwd < maxX - 0.1) {
+                raw.add(pt)
+            }
+        }
+        val (yEnd, zEnd) = samplePlannerYZ(planner, maxX)
+        raw.add(CarFramePoint(maxX, yEnd, zEnd))
+
+        val out = ArrayList<NavSpineSample>(raw.size * 2)
+        var accArc = raw.first().xFwd
+        out.add(
+            NavSpineSample(
+                xFwd = raw.first().xFwd,
+                yRight = raw.first().yRight,
+                zDown = raw.first().zDown,
+                arcMeters = accArc,
+                halfWidthM = NAV_LOCKED_HALF_WIDTH_M,
+                diverged = false,
+            ),
+        )
+        for (i in 0 until raw.lastIndex) {
+            val a = raw[i]
+            val b = raw[i + 1]
+            val segLen = hypot(b.xFwd - a.xFwd, b.yRight - a.yRight)
+            if (segLen < 0.05) continue
+            val steps = max(1, ceil(segLen / maxStepM).toInt())
+            for (k in 1..steps) {
+                val f = k.toDouble() / steps.toDouble()
+                val x = a.xFwd + (b.xFwd - a.xFwd) * f
+                val y = a.yRight + (b.yRight - a.yRight) * f
+                val z = a.zDown + (b.zDown - a.zDown) * f
+                accArc += segLen / steps.toDouble()
+                out.add(
+                    NavSpineSample(
+                        xFwd = x,
+                        yRight = y,
+                        zDown = z,
+                        arcMeters = accArc,
+                        halfWidthM = NAV_LOCKED_HALF_WIDTH_M,
+                        diverged = false,
+                    ),
+                )
+            }
+        }
+        return out
+    }
+
+    private fun withComputedTangents(samples: List<NavSpineSample>): List<NavSpineSample> {
+        if (samples.size < 2) return samples
+        return samples.mapIndexed { i, cur ->
+            val prev = samples[(i - 1).coerceAtLeast(0)]
+            val next = samples[(i + 1).coerceAtMost(samples.lastIndex)]
+            val dx = next.xFwd - prev.xFwd
+            val dy = next.yRight - prev.yRight
+            val len = hypot(dx, dy)
+            if (len > 1e-4) cur.copy(tx = dx / len, ty = dy / len) else cur.copy(tx = 1.0, ty = 0.0)
+        }
+    }
+
+    private fun isActionableManeuver(maneuver: NavManeuverType?): Boolean =
+        maneuver != null &&
+            maneuver != NavManeuverType.DEPART &&
+            maneuver != NavManeuverType.STRAIGHT &&
+            maneuver != NavManeuverType.MERGE
+
+    /**
+     * Builds the unified 3D navigation spine fused with Comma Four's calibrated planner path:
+     * - When C4 planner telemetry is present, locks the navigation path strictly INSIDE the C4
+     *   planner ribbon (`±0.58 m` inset inside `±0.90 m`), absorbing steady-state multi-lane / GPS
+     *   lateral bias and matching road slope (`zPlan(x)`).
+     * - Automatically detects when the route genuinely needs to diverge (exit ramp, fork, or turn
+     *   separating laterally or in heading from the C4 planner) and smoothly peels the nav ribbon
+     *   out of the C4 planner into the turn/exit leg.
+     * - Gracefully falls back to pure GPS projection when no C4 planner path is available.
+     */
+    private fun buildFusedNavSpine(
         routePoints: List<GeoPoint>,
+        navState: ActiveNavigationState,
+        plannerPts: List<CarFramePoint>,
+        rawPath: List<List<Double>>,
         egoPos: GeoPoint,
         egoBearingDeg: Double,
         egoAltM: Double,
         camHeightM: Double,
-        camera: ArCameraModel,
-        viewport: ArViewport,
-    ): Pair<List<ArScreenPoint>, List<ArScreenPoint>> {
-        val carPts = routePoints.map { pt ->
+    ): FusedNavSpine {
+        val gpsCarPts = routePoints.map { pt ->
             geoToCarFrame(
                 egoLat = egoPos.lat,
                 egoLon = egoPos.lon,
@@ -726,36 +948,253 @@ object ArSceneBuilder {
             )
         }
 
-        val leftOut = ArrayList<ArScreenPoint>(carPts.size)
-        val rightOut = ArrayList<ArScreenPoint>(carPts.size)
+        // GPS-only fallback when C4 planner path is unavailable
+        if (plannerPts.size < 2) {
+            val fallback = ArrayList<NavSpineSample>(gpsCarPts.size)
+            var arc = 0.0
+            for (i in gpsCarPts.indices) {
+                val cur = gpsCarPts[i]
+                if (i > 0) {
+                    arc += hypot(cur.xFwd - gpsCarPts[i - 1].xFwd, cur.yRight - gpsCarPts[i - 1].yRight)
+                }
+                fallback.add(
+                    NavSpineSample(
+                        xFwd = cur.xFwd,
+                        yRight = cur.yRight,
+                        zDown = cur.zDown,
+                        arcMeters = arc,
+                        halfWidthM = NAV_CARPET_HALF_WIDTH_M,
+                        diverged = false,
+                    ),
+                )
+            }
+            return FusedNavSpine(
+                samples = withComputedTangents(fallback),
+                lockedToPlanner = false,
+                diverged = false,
+                plannerMinX = 0.0,
+                plannerMaxX = 0.0,
+            )
+        }
+
+        val planMinX = plannerPts.first().xFwd
+        val planMaxX = plannerPts.last().xFwd
+
+        // 1. Estimate near-car lateral bias (multi-lane highway lane choice + GPS lateral offset)
+        var biasSum = 0.0
+        var biasCount = 0
+        for (pt in gpsCarPts) {
+            if (pt.xFwd in -2.0..18.0) {
+                val (yPlan, _) = samplePlannerYZ(plannerPts, pt.xFwd.coerceAtLeast(planMinX))
+                biasSum += (pt.yRight - yPlan)
+                biasCount++
+            }
+        }
+        val nearBiasY = if (biasCount > 0) {
+            (biasSum / biasCount.toDouble()).coerceIn(-8.0, 8.0)
+        } else {
+            val firstAhead = gpsCarPts.firstOrNull { it.xFwd in 0.5..30.0 }
+            if (firstAhead != null) {
+                val (yPlan, _) = samplePlannerYZ(plannerPts, firstAhead.xFwd.coerceAtLeast(planMinX))
+                (firstAhead.yRight - yPlan).coerceIn(-8.0, 8.0)
+            } else {
+                0.0
+            }
+        }
+
+        // Precompute cumulative arc distances along gpsCarPts
+        val gpsArc = DoubleArray(gpsCarPts.size)
+        for (i in 1 until gpsCarPts.size) {
+            gpsArc[i] = gpsArc[i - 1] + hypot(
+                gpsCarPts[i].xFwd - gpsCarPts[i - 1].xFwd,
+                gpsCarPts[i].yRight - gpsCarPts[i - 1].yRight,
+            )
+        }
+
+        val step = navState.currentStep
+        val actionableTurn = isActionableManeuver(step?.maneuver)
+        val distToManeuver = navState.distanceToManeuverMeters
+
+        // 2. Detect genuine navigation divergence from the C4 planner path
+        var diverges = false
+        var divergeX = planMaxX
+        var divergeIdx = -1
+
+        for (i in gpsCarPts.indices) {
+            val pt = gpsCarPts[i]
+            if (pt.xFwd < 6.0 || pt.xFwd > planMaxX) continue
+            val prev = gpsCarPts[(i - 1).coerceAtLeast(0)]
+            val next = gpsCarPts[(i + 1).coerceAtMost(gpsCarPts.lastIndex)]
+            val rdx = next.xFwd - prev.xFwd
+            val rdy = next.yRight - prev.yRight
+            val rLen = hypot(rdx, rdy)
+            val rtx = if (rLen > 1e-4) rdx / rLen else 1.0
+            val rty = if (rLen > 1e-4) rdy / rLen else 0.0
+
+            val (yPlan, _) = samplePlannerYZ(plannerPts, pt.xFwd)
+            val (ptx, pty) = samplePlannerTangent(plannerPts, pt.xFwd)
+            val latDev = (pt.yRight - nearBiasY) - yPlan
+            val headingDiffDeg = abs(Math.toDegrees(atan2(ptx * rty - pty * rtx, ptx * rtx + pty * rty)))
+
+            val nearManeuverSplit = actionableTurn &&
+                distToManeuver in 1.0..NAV_CARPET_MAX_DISTANCE_M &&
+                gpsArc[i] >= (distToManeuver - 10.0) &&
+                abs(latDev) >= 1.4
+
+            if (abs(latDev) >= NAV_DIVERGE_LAT_THRESHOLD_M ||
+                (headingDiffDeg >= NAV_DIVERGE_HEADING_DEG && abs(latDev) >= 1.8) ||
+                nearManeuverSplit
+            ) {
+                diverges = true
+                divergeX = pt.xFwd
+                divergeIdx = i
+                break
+            }
+        }
+
+        // If no divergence occurred inside planMaxX, ONLY extend past planMaxX when an actionable
+        // upcoming turn/exit within NAV_CARPET_MAX_DISTANCE_M actually turns away from the planner ray.
+        if (!diverges && actionableTurn && distToManeuver in 1.0..NAV_CARPET_MAX_DISTANCE_M) {
+            val planEnd = plannerPts.last()
+            val (endTx, endTy) = samplePlannerTangent(plannerPts, planMaxX)
+            for (i in gpsCarPts.indices) {
+                val pt = gpsCarPts[i]
+                if (gpsArc[i] < (distToManeuver - 8.0)) continue
+                val prev = gpsCarPts[(i - 1).coerceAtLeast(0)]
+                val next = gpsCarPts[(i + 1).coerceAtMost(gpsCarPts.lastIndex)]
+                val rdx = next.xFwd - prev.xFwd
+                val rdy = next.yRight - prev.yRight
+                val rLen = hypot(rdx, rdy)
+                val rtx = if (rLen > 1e-4) rdx / rLen else 1.0
+                val rty = if (rLen > 1e-4) rdy / rLen else 0.0
+                val headingDiffDeg = abs(Math.toDegrees(atan2(endTx * rty - endTy * rtx, endTx * rtx + endTy * rty)))
+                val relX = pt.xFwd - planEnd.xFwd
+                val relY = (pt.yRight - nearBiasY) - planEnd.yRight
+                val perpOffset = abs(-relX * endTy + relY * endTx)
+                if (headingDiffDeg >= 18.0 || perpOffset >= NAV_DIVERGE_LAT_THRESHOLD_M) {
+                    diverges = true
+                    divergeX = planMaxX
+                    divergeIdx = i
+                    break
+                }
+            }
+        }
+
+        // 3A. Fully locked inside C4 planner line (no divergence needed!)
+        if (!diverges) {
+            val locked = densifyPlannerSegment(plannerPts, planMinX, planMaxX, maxStepM = 3.5)
+            return FusedNavSpine(
+                samples = withComputedTangents(locked),
+                lockedToPlanner = true,
+                diverged = false,
+                plannerMinX = planMinX,
+                plannerMaxX = planMaxX,
+            )
+        }
+
+        // 3B. Locked inside C4 planner up to blendStartX, then smoothly peeling out along the diverging route
+        val blendStartX = (divergeX - 12.0).coerceIn(planMinX.coerceAtLeast(4.0), planMaxX)
+        val blendSpanM = 16.0
+        val out = ArrayList<NavSpineSample>(gpsCarPts.size + plannerPts.size)
+        val lockedPrefix = densifyPlannerSegment(plannerPts, planMinX, blendStartX, maxStepM = 3.5)
+        out.addAll(lockedPrefix)
+
+        val lockedEndX = out.lastOrNull()?.xFwd ?: planMinX
+        val lockedEndY = out.lastOrNull()?.yRight ?: samplePlannerYZ(plannerPts, lockedEndX).first
+        var accArc = out.lastOrNull()?.arcMeters ?: lockedEndX
+
+        // Find the GPS route start index right after lockedEndX so there is zero backward jump
+        val gpsStartIdx = gpsCarPts.indexOfFirst { it.xFwd > lockedEndX + 0.5 }
+            .let { idx -> if (idx >= 0) idx else (divergeIdx.coerceAtLeast(0)) }
+
+        val anchorGps = gpsCarPts.getOrNull(gpsStartIdx)
+        val spliceDeltaY = if (anchorGps != null) {
+            ((anchorGps.yRight - nearBiasY) - lockedEndY).coerceIn(-6.0, 6.0)
+        } else {
+            0.0
+        }
+        val startArc = gpsArc.getOrElse(gpsStartIdx) { lockedEndX }
+
+        var prevX = lockedEndX
+        var prevY = lockedEndY
+        for (i in gpsStartIdx until gpsCarPts.size) {
+            val pt = gpsCarPts[i]
+            val progressM = (gpsArc[i] - startArc).coerceAtLeast(0.0)
+            val tRaw = (progressM / blendSpanM).coerceIn(0.0, 1.0)
+            val smooth = tRaw * tRaw * (3.0 - 2.0 * tRaw)
+
+            val (fusedY, fusedZ) = if (pt.xFwd <= planMaxX && smooth < 0.999) {
+                val (yPlan, zPlan) = samplePlannerYZ(plannerPts, pt.xFwd.coerceAtLeast(planMinX))
+                val yTarget = pt.yRight - nearBiasY
+                (yPlan + (yTarget - yPlan) * smooth) to zPlan
+            } else {
+                val yTarget = (pt.yRight - nearBiasY) - spliceDeltaY * (1.0 - smooth)
+                val zRoad = samplePathZ(rawPath, pt.xFwd.coerceIn(planMinX, planMaxX), defaultZ = camHeightM)
+                yTarget to zRoad
+            }
+
+            accArc += hypot(pt.xFwd - prevX, fusedY - prevY)
+            prevX = pt.xFwd
+            prevY = fusedY
+
+            val halfW = NAV_LOCKED_HALF_WIDTH_M + (NAV_DIVERGED_HALF_WIDTH_M - NAV_LOCKED_HALF_WIDTH_M) * smooth
+            out.add(
+                NavSpineSample(
+                    xFwd = pt.xFwd,
+                    yRight = fusedY,
+                    zDown = fusedZ,
+                    arcMeters = accArc,
+                    halfWidthM = halfW,
+                    diverged = smooth >= 0.15,
+                ),
+            )
+        }
+
+        return FusedNavSpine(
+            samples = withComputedTangents(out),
+            lockedToPlanner = true,
+            diverged = true,
+            plannerMinX = planMinX,
+            plannerMaxX = planMaxX,
+        )
+    }
+
+    private fun projectFusedNavCarpet(
+        spine: FusedNavSpine,
+        camera: ArCameraModel,
+        viewport: ArViewport,
+    ): ProjectedNavCarpet {
+        val samples = spine.samples
+        if (samples.size < 2) return ProjectedNavCarpet()
+
+        val leftOut = ArrayList<ArScreenPoint>(samples.size)
+        val rightOut = ArrayList<ArScreenPoint>(samples.size)
         val clipMarginX = viewport.widthPx * 1.5f
         val clipMarginY = viewport.heightPx * 1.5f
         var started = false
+        var minLockedYSeen = Float.POSITIVE_INFINITY
+        var divergeIdx = -1
 
-        for (i in carPts.indices) {
-            val cur = carPts[i]
-            val prev = carPts[(i - 1).coerceAtLeast(0)]
-            val next = carPts[(i + 1).coerceAtMost(carPts.lastIndex)]
-
-            var tx = next.xFwd - prev.xFwd
-            var ty = next.yRight - prev.yRight
-            val tLen = hypot(tx, ty)
-            if (tLen > 1e-4) {
-                tx /= tLen
-                ty /= tLen
+        for (cur in samples) {
+            val lx: Double
+            val ly: Double
+            val rx: Double
+            val ry: Double
+            if (spine.lockedToPlanner && !cur.diverged) {
+                // Exact lateral offset matches projectChronosPathRibbon so locked edges nest concentrically
+                lx = cur.xFwd
+                ly = cur.yRight - cur.halfWidthM
+                rx = cur.xFwd
+                ry = cur.yRight + cur.halfWidthM
             } else {
-                tx = 1.0
-                ty = 0.0
+                // Right-hand perpendicular normal in (xFwd, yRight) is (-ty, +tx)
+                val rightNx = -cur.ty
+                val rightNy = cur.tx
+                lx = cur.xFwd - rightNx * cur.halfWidthM
+                ly = cur.yRight - rightNy * cur.halfWidthM
+                rx = cur.xFwd + rightNx * cur.halfWidthM
+                ry = cur.yRight + rightNy * cur.halfWidthM
             }
-
-            // Right-hand perpendicular normal in (xFwd, yRight) is (-ty, +tx)
-            val rightNx = -ty
-            val rightNy = tx
-
-            val lx = cur.xFwd - rightNx * NAV_CARPET_HALF_WIDTH_M
-            val ly = cur.yRight - rightNy * NAV_CARPET_HALF_WIDTH_M
-            val rx = cur.xFwd + rightNx * NAV_CARPET_HALF_WIDTH_M
-            val ry = cur.yRight + rightNy * NAV_CARPET_HALF_WIDTH_M
 
             val lScreen = camera.project(lx, ly, cur.zDown, viewport)
             val rScreen = camera.project(rx, ry, cur.zDown, viewport)
@@ -764,21 +1203,272 @@ object ArSceneBuilder {
                 continue
             }
 
-            if (isWithinClip(lScreen, viewport, clipMarginX, clipMarginY) &&
-                isWithinClip(rScreen, viewport, clipMarginX, clipMarginY)
+            if (!isWithinClip(lScreen, viewport, clipMarginX, clipMarginY) ||
+                !isWithinClip(rScreen, viewport, clipMarginX, clipMarginY)
             ) {
-                leftOut.add(lScreen)
-                rightOut.add(rScreen)
-                started = true
+                continue
             }
+
+            // Match Chronos hill-crest monotonicity guard on the planner-locked portion
+            if (spine.lockedToPlanner && !cur.diverged) {
+                val avgY = (lScreen.y + rScreen.y) * 0.5f
+                if (avgY > minLockedYSeen + 1.0f) continue
+                if (avgY < minLockedYSeen) minLockedYSeen = avgY
+            }
+
+            if (cur.diverged && divergeIdx < 0) {
+                divergeIdx = leftOut.size
+            }
+            leftOut.add(lScreen)
+            rightOut.add(rScreen)
+            started = true
         }
 
-        return leftOut to rightOut
+        return ProjectedNavCarpet(
+            left = leftOut,
+            right = rightOut,
+            divergeIndex = divergeIdx,
+        )
+    }
+
+    private fun sampleSpineAtArc(spine: FusedNavSpine, targetArc: Double): NavSpineSample? {
+        val samples = spine.samples
+        if (samples.isEmpty()) return null
+        if (targetArc <= samples.first().arcMeters) return samples.first()
+        if (targetArc >= samples.last().arcMeters) return samples.last()
+        for (i in 0 until samples.lastIndex) {
+            val a = samples[i]
+            val b = samples[i + 1]
+            if (targetArc <= b.arcMeters) {
+                val span = b.arcMeters - a.arcMeters
+                val f = if (span > 1e-6) ((targetArc - a.arcMeters) / span).coerceIn(0.0, 1.0) else 0.0
+                val tx = a.tx + (b.tx - a.tx) * f
+                val ty = a.ty + (b.ty - a.ty) * f
+                val tLen = hypot(tx, ty).coerceAtLeast(1e-5)
+                return NavSpineSample(
+                    xFwd = a.xFwd + (b.xFwd - a.xFwd) * f,
+                    yRight = a.yRight + (b.yRight - a.yRight) * f,
+                    zDown = a.zDown + (b.zDown - a.zDown) * f,
+                    arcMeters = targetArc,
+                    halfWidthM = a.halfWidthM + (b.halfWidthM - a.halfWidthM) * f,
+                    diverged = a.diverged || b.diverged,
+                    tx = tx / tLen,
+                    ty = ty / tLen,
+                )
+            }
+        }
+        return samples.last()
+    }
+
+    /**
+     * Projects 3D perspective road-painted directional chevrons & turn arrows directly onto the
+     * road surface strictly inside the C4 planner line (or along the diverging exit/turn branch).
+     */
+    private fun projectNavRoadArrows(
+        spine: FusedNavSpine,
+        navState: ActiveNavigationState,
+        rawPath: List<List<Double>>,
+        leads: List<CommaArLead>,
+        horizonY: Float,
+        camera: ArCameraModel,
+        viewport: ArViewport,
+    ): List<ArRoadArrow> {
+        val samples = spine.samples
+        if (samples.size < 2) return emptyList()
+        val minArc = samples.first().arcMeters
+        val maxArc = samples.last().arcMeters
+        val step = navState.currentStep
+        val maneuver = step?.maneuver ?: NavManeuverType.STRAIGHT
+        val distToManeuver = navState.distanceToManeuverMeters
+        val turnCueActive = isActionableManeuver(maneuver) && distToManeuver in 1.0..600.0
+
+        // Geometrically spaced depths appear evenly distributed in pinhole perspective
+        val baseSlots = if (turnCueActive) {
+            listOf(9.5, 16.0, 25.0, 38.0, 54.0)
+        } else {
+            listOf(10.0, 17.0, 27.0, 42.0)
+        }
+
+        val out = ArrayList<ArRoadArrow>(baseSlots.size)
+        var phaseIdx = 0
+        for (slotArc in baseSlots) {
+            if (slotArc < minArc + 1.5 || slotArc > maxArc - 2.0) continue
+            val anchor = sampleSpineAtArc(spine, slotArc) ?: continue
+            if (anchor.xFwd < 5.0) continue
+
+            // Skip an individual chevron if a tracked lead vehicle sits directly on top of it
+            val occludedByLead = leads.any { lead ->
+                lead.dRel.isFinite() && lead.yRel.isFinite() &&
+                    abs(lead.dRel - anchor.xFwd) < 4.5 &&
+                    abs(-lead.yRel - anchor.yRight) < 1.35
+            }
+            if (occludedByLead) continue
+
+            val lenM = (anchor.xFwd * 0.145).coerceIn(1.9, 5.4)
+            // Keep arrow width strictly inside the planner ribbon (±0.50 m inside ±0.90 m!)
+            val maxArrowHalfW = (anchor.halfWidthM * 0.86).coerceIn(0.36, 0.56)
+            val (localPoly, localOutline) = buildLocalRoadArrowGeometry(
+                maneuver = if (turnCueActive) maneuver else NavManeuverType.STRAIGHT,
+                lengthM = lenM,
+                halfWidthM = maxArrowHalfW,
+            )
+
+            val rightNx = -anchor.ty
+            val rightNy = anchor.tx
+            val projPoly = ArrayList<ArScreenPoint>(localPoly.size)
+            var valid = true
+            for ((sFwd, uRight) in localPoly) {
+                val wx = anchor.xFwd + anchor.tx * sFwd + rightNx * uRight
+                val wy = anchor.yRight + anchor.ty * sFwd + rightNy * uRight
+                val wz = if (rawPath.size >= 2) {
+                    samplePathZ(rawPath, wx.coerceIn(spine.plannerMinX, spine.plannerMaxX), anchor.zDown)
+                } else {
+                    anchor.zDown
+                }
+                val sp = camera.project(wx, wy, wz, viewport)
+                if (sp == null || sp.y < horizonY - 2f || sp.x < -viewport.widthPx * 0.2f || sp.x > viewport.widthPx * 1.2f || sp.y > viewport.heightPx * 1.15f) {
+                    valid = false
+                    break
+                }
+                projPoly.add(sp)
+            }
+            if (!valid || projPoly.size < 3) continue
+
+            val projOutline = ArrayList<ArScreenPoint>(localOutline.size)
+            for ((sFwd, uRight) in localOutline) {
+                val wx = anchor.xFwd + anchor.tx * sFwd + rightNx * uRight
+                val wy = anchor.yRight + anchor.ty * sFwd + rightNy * uRight
+                val wz = if (rawPath.size >= 2) {
+                    samplePathZ(rawPath, wx.coerceIn(spine.plannerMinX, spine.plannerMaxX), anchor.zDown)
+                } else {
+                    anchor.zDown
+                }
+                val sp = camera.project(wx, wy, wz, viewport) ?: continue
+                projOutline.add(sp)
+            }
+
+            out.add(
+                ArRoadArrow(
+                    polygon = projPoly,
+                    outline = projOutline,
+                    distanceMeters = slotArc,
+                    phaseIndex = phaseIdx++,
+                    isTurnArrow = turnCueActive,
+                    isDiverged = anchor.diverged,
+                ),
+            )
+        }
+        return out
+    }
+
+    /**
+     * Generates clean non-self-intersecting 3D road-plane arrow vertices in local `(sFwd, uRight)` meters.
+     * Guaranteed bounded within `|uRight| <= halfWidthM` so arrows stay strictly inside the planner line.
+     */
+    private fun buildLocalRoadArrowGeometry(
+        maneuver: NavManeuverType,
+        lengthM: Double,
+        halfWidthM: Double,
+    ): Pair<List<Pair<Double, Double>>, List<Pair<Double, Double>>> {
+        val w = halfWidthM
+        val l = lengthM
+
+        fun bentTurnArrow(dir: Double): Pair<List<Pair<Double, Double>>, List<Pair<Double, Double>>> {
+            // Road-painted L-bent left/right turn arrow (dir = -1 left, +1 right)
+            val poly = listOf(
+                (-0.55 * l) to (-dir * 0.46 * w), // stem bottom outer
+                (-0.55 * l) to (-dir * 0.08 * w), // stem bottom inner
+                (+0.02 * l) to (-dir * 0.08 * w), // inner elbow
+                (+0.02 * l) to (+dir * 0.24 * w), // head lower neck
+                (-0.18 * l) to (+dir * 0.24 * w), // lower barb
+                (+0.26 * l) to (+dir * 0.98 * w), // arrowhead tip
+                (+0.62 * l) to (+dir * 0.24 * w), // upper barb
+                (+0.42 * l) to (+dir * 0.24 * w), // head upper neck
+                (+0.42 * l) to (-dir * 0.46 * w), // stem top outer corner
+            )
+            val outline = listOf(
+                (+0.62 * l) to (+dir * 0.24 * w),
+                (+0.26 * l) to (+dir * 0.98 * w),
+                (-0.18 * l) to (+dir * 0.24 * w),
+            )
+            return poly to outline
+        }
+
+        fun diagonalExitArrow(dir: Double): Pair<List<Pair<Double, Double>>, List<Pair<Double, Double>>> {
+            // Road-painted 35° ramp / fork / slight-turn arrow (dir = -1 left, +1 right)
+            val poly = listOf(
+                (-0.54 * l) to (-dir * 0.44 * w), // stem bottom outer
+                (-0.54 * l) to (-dir * 0.06 * w), // stem bottom inner
+                (+0.06 * l) to (+dir * 0.30 * w), // inner neck
+                (-0.08 * l) to (+dir * 0.56 * w), // lower barb
+                (+0.60 * l) to (+dir * 0.96 * w), // diagonal tip
+                (+0.46 * l) to (-dir * 0.12 * w), // upper barb
+                (+0.28 * l) to (+dir * 0.06 * w), // outer neck
+                (-0.06 * l) to (-dir * 0.44 * w), // stem elbow
+            )
+            val outline = listOf(
+                (+0.46 * l) to (-dir * 0.12 * w),
+                (+0.60 * l) to (+dir * 0.96 * w),
+                (-0.08 * l) to (+dir * 0.56 * w),
+            )
+            return poly to outline
+        }
+
+        fun uTurnArrow(dir: Double): Pair<List<Pair<Double, Double>>, List<Pair<Double, Double>>> {
+            // Compact U-turn hook arrow inside the planner corridor
+            val poly = listOf(
+                (-0.55 * l) to (-dir * 0.58 * w),
+                (-0.55 * l) to (-dir * 0.24 * w),
+                (+0.22 * l) to (-dir * 0.24 * w),
+                (+0.22 * l) to (+dir * 0.22 * w),
+                (-0.08 * l) to (+dir * 0.22 * w),
+                (-0.08 * l) to (-dir * 0.06 * w),
+                (-0.54 * l) to (+dir * 0.44 * w), // downward U-turn tip
+                (-0.08 * l) to (+dir * 0.94 * w),
+                (-0.08 * l) to (+dir * 0.58 * w),
+                (+0.54 * l) to (+dir * 0.58 * w),
+                (+0.54 * l) to (-dir * 0.58 * w),
+            )
+            val outline = listOf(
+                (-0.08 * l) to (-dir * 0.06 * w),
+                (-0.54 * l) to (+dir * 0.44 * w),
+                (-0.08 * l) to (+dir * 0.94 * w),
+            )
+            return poly to outline
+        }
+
+        return when (maneuver) {
+            NavManeuverType.LEFT, NavManeuverType.SHARP_LEFT -> bentTurnArrow(-1.0)
+            NavManeuverType.RIGHT, NavManeuverType.SHARP_RIGHT -> bentTurnArrow(+1.0)
+            NavManeuverType.SLIGHT_LEFT, NavManeuverType.FORK_LEFT, NavManeuverType.RAMP_LEFT, NavManeuverType.MERGE_LEFT -> diagonalExitArrow(-1.0)
+            NavManeuverType.SLIGHT_RIGHT, NavManeuverType.FORK_RIGHT, NavManeuverType.RAMP_RIGHT, NavManeuverType.MERGE_RIGHT -> diagonalExitArrow(+1.0)
+            NavManeuverType.U_TURN_LEFT -> uTurnArrow(-1.0)
+            NavManeuverType.U_TURN_RIGHT -> uTurnArrow(+1.0)
+            else -> {
+                // Sleek forward-flowing 3D chevron (^)
+                val poly = listOf(
+                    (+0.52 * l) to 0.0,
+                    (-0.34 * l) to (+0.92 * w),
+                    (-0.54 * l) to (+0.72 * w),
+                    (+0.10 * l) to 0.0,
+                    (-0.54 * l) to (-0.72 * w),
+                    (-0.34 * l) to (-0.92 * w),
+                )
+                val outline = listOf(
+                    (-0.34 * l) to (-0.92 * w),
+                    (+0.52 * l) to 0.0,
+                    (-0.34 * l) to (+0.92 * w),
+                )
+                poly to outline
+            }
+        }
     }
 
     private fun projectNavTurnArrow(
         navState: ActiveNavigationState,
         trimmedRoute: List<GeoPoint>,
+        spine: FusedNavSpine?,
+        leads: List<CommaArLead>,
         egoPos: GeoPoint,
         egoBearingDeg: Double,
         egoAltM: Double,
@@ -801,6 +1491,57 @@ object ArSceneBuilder {
         }
         if (distM > NAV_TURN_MAX_DISTANCE_M) return null
 
+        val relBearing = normalizeSignedDeltaDeg(egoBearingDeg, egoPos.bearingDegreesTo(targetGeo))
+
+        // When C4 planner is active, anchor the turn guidance badge cleanly INSIDE the planner/nav corridor
+        // (unless the imminent corner is already far off to the side mid-turn).
+        val midTurnOffScreen = distM < 22.0 && abs(relBearing) > 52.0
+        if (spine != null && spine.lockedToPlanner && spine.samples.size >= 2 && !midTurnOffScreen) {
+            val spineMin = spine.samples.first().arcMeters
+            val spineMax = spine.samples.last().arcMeters
+            val maxVisibleAnchor = spineMax.coerceAtMost(85.0)
+            var anchorArc = if (distM <= maxVisibleAnchor) {
+                distM.coerceIn(spineMin.coerceAtLeast(12.0), maxVisibleAnchor)
+            } else {
+                // Sit comfortably inside the upper visible section of the C4 planner ribbon
+                (spine.plannerMaxX * 0.65).coerceIn(18.0, 48.0).coerceIn(spineMin, maxVisibleAnchor)
+            }
+
+            // Avoid overlapping an in-lane lead vehicle bracket — slide cleanly onto open asphalt in front of it
+            val inLaneLead = leads
+                .filter { it.dRel.isFinite() && it.yRel.isFinite() && abs(it.yRel) < 1.5 && it.dRel in 10.0..(anchorArc + 10.0) }
+                .minByOrNull { it.dRel }
+            if (inLaneLead != null && inLaneLead.dRel > 14.0) {
+                anchorArc = (inLaneLead.dRel * 0.56).coerceIn(spineMin.coerceAtLeast(9.0), anchorArc)
+            }
+
+            val anchorSample = sampleSpineAtArc(spine, anchorArc)
+            val projected = anchorSample?.let {
+                camera.project(it.xFwd, it.yRight, it.zDown, viewport)
+            }
+            if (projected != null && anchorSample != null) {
+                val lEdge = camera.project(anchorSample.xFwd, anchorSample.yRight - CHRONOS_PATH_HALF_WIDTH_M, anchorSample.zDown, viewport)
+                val rEdge = camera.project(anchorSample.xFwd, anchorSample.yRight + CHRONOS_PATH_HALF_WIDTH_M, anchorSample.zDown, viewport)
+                val ribbonW = if (lEdge != null && rEdge != null) abs(rEdge.x - lEdge.x) else 0f
+                val offDir = when {
+                    projected.x < 0f -> -1
+                    projected.x > viewport.widthPx -> 1
+                    else -> 0
+                }
+                return ArNavTurnMarker(
+                    maneuver = step.maneuver,
+                    distanceMeters = distM,
+                    roadName = step.roadName,
+                    instruction = step.instruction,
+                    screenPoint = projected,
+                    offScreenDir = offDir,
+                    lockedToPlanner = offDir == 0,
+                    plannerWidthPx = ribbonW,
+                )
+            }
+        }
+
+        // GPS-only fallback (or mid-turn side cue)
         val carPt = geoToCarFrame(
             egoLat = egoPos.lat,
             egoLon = egoPos.lon,
@@ -811,7 +1552,6 @@ object ArSceneBuilder {
             targetAltM = egoAltM,
             camHeightM = camHeightM,
         )
-        val relBearing = normalizeSignedDeltaDeg(egoBearingDeg, egoPos.bearingDegreesTo(targetGeo))
         val projected = camera.project(carPt.xFwd, carPt.yRight, carPt.zDown, viewport)
         val offScreenDir = when {
             projected == null -> if (relBearing < 0.0) -1 else 1
@@ -827,6 +1567,8 @@ object ArSceneBuilder {
             instruction = step.instruction,
             screenPoint = projected,
             offScreenDir = offScreenDir,
+            lockedToPlanner = false,
+            plannerWidthPx = 0f,
         )
     }
 

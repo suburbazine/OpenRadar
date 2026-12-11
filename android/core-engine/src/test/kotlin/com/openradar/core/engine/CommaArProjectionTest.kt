@@ -729,4 +729,202 @@ class CommaArProjectionTest {
         val parsed = SettingsCodec.parse("\uFEFF$encoded").getOrThrow()
         assertEquals(customAr, parsed.commaAr)
     }
+
+    @Test
+    fun navCarpetAndArrows_lockStrictlyInsideC4PlannerEvenWithGpsLaneBias() {
+        val ego = GeoPoint(39.9612, -82.9988)
+        val viewport = ArViewport(1920f, 1080f)
+        val camera = ArCameraModel(camWidth = 1928, camHeight = 1208, focalPx = 567.0)
+
+        // C4 planner runs 4..80 m straight ahead with subtle real road curvature
+        val telemetry = CommaArTelemetry(
+            cam = "wide",
+            camWidth = 1928,
+            camHeight = 1208,
+            focalPx = 567.0,
+            camHeightM = 1.22,
+            vEgoMps = 32.0,
+            engaged = true,
+            latActive = true,
+            gpsValid = true,
+            gpsLat = ego.lat,
+            gpsLon = ego.lon,
+            gpsBearingDeg = 0.0,
+            path = listOf(
+                listOf(4.0, 0.0, 1.22),
+                listOf(15.0, 0.1, 1.22),
+                listOf(35.0, 0.25, 1.22),
+                listOf(60.0, 0.4, 1.22),
+                listOf(80.0, 0.5, 1.22),
+            ),
+        )
+
+        // Route polyline sits 3.5 m to the right (multi-lane highway centerline / GPS bias) with no near turn
+        val biasedStart = ego.offsetBy(3.5, 90.0)
+        val biasedFar = biasedStart.offsetBy(1_200.0, 0.0)
+        val route = NavRoute(
+            id = "hwy-cruise",
+            destinationName = "Exit 42",
+            destination = biasedFar,
+            geometry = listOf(biasedStart.offsetBy(30.0, 180.0), biasedStart, biasedFar),
+            steps = listOf(
+                NavStep(0, NavManeuverType.RAMP_RIGHT, "Take exit 42", "Exit 42", 1_200.0, 40.0, biasedFar, 2),
+            ),
+            totalDistanceMeters = 1_200.0,
+            totalDurationSeconds = 40.0,
+        )
+        val navState = ActiveNavigationState(
+            route = route,
+            currentStepIndex = 0,
+            currentStep = route.steps[0],
+            distanceToManeuverMeters = 1_200.0,
+            remainingRouteMeters = 1_200.0,
+            remainingDurationSeconds = 40.0,
+        )
+
+        val scene = ArSceneBuilder.build(
+            camera = camera,
+            viewport = viewport,
+            telemetry = telemetry,
+            egoPos = ego,
+            egoBearingDeg = 0.0,
+            egoAltM = 250.0,
+            navState = navState,
+            settings = CommaArSettings(),
+        )
+
+        assertTrue("Nav carpet must lock to C4 planner", scene.navCarpetLockedToPlanner)
+        assertFalse("Steady-state GPS/lane bias must NOT trigger divergence", scene.navCarpetDiverged)
+        assertEquals(-1, scene.navDivergeIndex)
+        assertTrue(scene.navCarpetLeft.size >= 10)
+        assertEquals(scene.navCarpetLeft.size, scene.navCarpetRight.size)
+
+        // Verify near & far nav edges sit strictly INSIDE the C4 planner edges
+        assertTrue(
+            "Nav left edge (${scene.navCarpetLeft.first().x}) must sit inside C4 planner left (${scene.pathLeftEdge.first().x})",
+            scene.navCarpetLeft.first().x > scene.pathLeftEdge.first().x,
+        )
+        assertTrue(
+            "Nav right edge (${scene.navCarpetRight.first().x}) must sit inside C4 planner right (${scene.pathRightEdge.first().x})",
+            scene.navCarpetRight.first().x < scene.pathRightEdge.first().x,
+        )
+        assertTrue(
+            "Nav far tip left (${scene.navCarpetLeft.last().x}) must sit inside C4 planner far left (${scene.pathLeftEdge.last().x})",
+            scene.navCarpetLeft.last().x > scene.pathLeftEdge.last().x,
+        )
+        assertTrue(
+            "Nav far tip right (${scene.navCarpetRight.last().x}) must sit inside C4 planner far right (${scene.pathRightEdge.last().x})",
+            scene.navCarpetRight.last().x < scene.pathRightEdge.last().x,
+        )
+
+        // 3D road chevrons & turn guidance badge must also be seated cleanly inside the planner corridor
+        assertTrue("Should project 3D road chevrons inside planner", scene.navRoadArrows.size >= 3)
+        for (arrow in scene.navRoadArrows) {
+            assertFalse("Cruising chevrons must not be marked diverged", arrow.isDiverged)
+            assertFalse("Far turn (>600m) uses straight flow chevrons", arrow.isTurnArrow)
+            assertTrue(arrow.polygon.size >= 3)
+        }
+        val badge = scene.navTurnArrow
+        assertNotNull(badge)
+        assertTrue("Turn badge must lock cleanly inside planner corridor", badge!!.lockedToPlanner)
+        assertEquals(0, badge.offScreenDir)
+        assertTrue("Turn badge planner width must be computed", badge.plannerWidthPx > 10f)
+    }
+
+    @Test
+    fun navCarpet_smoothlyDivergesFromC4PlannerForExitRampAndRendersInLaneTurnArrows() {
+        val ego = GeoPoint(39.9612, -82.9988)
+        val viewport = ArViewport(1920f, 1080f)
+        val camera = ArCameraModel(camWidth = 1928, camHeight = 1208, focalPx = 567.0)
+
+        // C4 planner stays straight down the interstate (y=0 from 4..90 m)
+        val telemetry = CommaArTelemetry(
+            cam = "wide",
+            camWidth = 1928,
+            camHeight = 1208,
+            focalPx = 567.0,
+            camHeightM = 1.22,
+            vEgoMps = 26.0,
+            engaged = true,
+            latActive = true,
+            gpsValid = true,
+            gpsLat = ego.lat,
+            gpsLon = ego.lon,
+            gpsBearingDeg = 0.0,
+            path = (4..90 step 8).map { x -> listOf(x.toDouble(), 0.0, 1.22) },
+            leads = listOf(
+                CommaArLead(dRel = 25.0, yRel = 0.0, vRel = 0.0, prob = 0.99, radar = true),
+            ),
+        )
+
+        // Route goes straight 35 m, then peels sharply right onto an exit ramp (15 m east by 75 m north)
+        val p0 = ego
+        val pSplit = ego.offsetBy(35.0, 0.0)
+        val pRamp1 = ego.offsetBy(55.0, 0.0).offsetBy(6.5, 90.0)
+        val pRamp2 = ego.offsetBy(80.0, 0.0).offsetBy(16.0, 90.0)
+        val pRamp3 = ego.offsetBy(115.0, 0.0).offsetBy(32.0, 90.0)
+        val route = NavRoute(
+            id = "exit-ramp-diverge",
+            destinationName = "Exit 14B",
+            destination = pRamp3,
+            geometry = listOf(ego.offsetBy(20.0, 180.0), p0, pSplit, pRamp1, pRamp2, pRamp3),
+            steps = listOf(
+                NavStep(0, NavManeuverType.RAMP_RIGHT, "Take Exit 14B right", "Exit 14B", 45.0, 4.0, pRamp1, 2),
+            ),
+            totalDistanceMeters = 130.0,
+            totalDurationSeconds = 9.0,
+        )
+        val navState = ActiveNavigationState(
+            route = route,
+            currentStepIndex = 0,
+            currentStep = route.steps[0],
+            distanceToManeuverMeters = 45.0,
+            remainingRouteMeters = 130.0,
+            remainingDurationSeconds = 9.0,
+        )
+
+        val scene = ArSceneBuilder.build(
+            camera = camera,
+            viewport = viewport,
+            telemetry = telemetry,
+            egoPos = ego,
+            egoBearingDeg = 0.0,
+            egoAltM = 250.0,
+            navState = navState,
+            settings = CommaArSettings(),
+        )
+
+        assertTrue("Nav carpet must start locked to C4 planner", scene.navCarpetLockedToPlanner)
+        assertTrue("Exit ramp separating >3.2 m must trigger divergence", scene.navCarpetDiverged)
+        assertTrue("Diverge index must start cleanly after locked prefix (${scene.navDivergeIndex})", scene.navDivergeIndex > 0)
+
+        // Near prefix stays strictly inside C4 planner ribbon
+        assertTrue(scene.navCarpetLeft.first().x > scene.pathLeftEdge.first().x)
+        assertTrue(scene.navCarpetRight.first().x < scene.pathRightEdge.first().x)
+
+        // Diverging far end peels well to the right of the straight C4 planner ribbon
+        val farNavCenterX = (scene.navCarpetLeft.last().x + scene.navCarpetRight.last().x) * 0.5f
+        val farPlanRightX = scene.pathRightEdge.last().x
+        assertTrue(
+            "Diverged exit branch ($farNavCenterX) must peel outside right edge of straight C4 planner ($farPlanRightX)",
+            farNavCenterX > farPlanRightX + 30f,
+        )
+
+        // In-lane 3D arrows switch to directional RAMP_RIGHT turn arrows and skip the chevron occluded by the 25 m lead car
+        assertTrue("Should project directional turn arrows inside corridor", scene.navRoadArrows.isNotEmpty())
+        assertTrue("All upcoming exit arrows must be directional turn arrows", scene.navRoadArrows.all { it.isTurnArrow })
+        assertTrue(
+            "Chevron directly under 25 m lead car should be skipped for unobstructed visibility",
+            scene.navRoadArrows.none { abs(it.distanceMeters - 25.0) < 3.5 },
+        )
+
+        // Turn guidance badge stays locked inside corridor and avoids covering the 25 m lead vehicle
+        val badge = scene.navTurnArrow
+        assertNotNull(badge)
+        assertTrue(badge!!.lockedToPlanner)
+        assertTrue(
+            "Turn badge depth (${badge.screenPoint!!.depthMeters} m) should pull cleanly in front of 25 m lead car",
+            badge.screenPoint!!.depthMeters < 22f,
+        )
+    }
 }

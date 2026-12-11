@@ -10,6 +10,7 @@ import android.os.SystemClock
 import android.view.Surface
 import android.view.TextureView
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -85,6 +86,7 @@ import com.openradar.core.engine.ar.TboxVisionSnapshot
 import com.openradar.core.engine.ar.VisionDetectionBox
 import com.openradar.core.engine.ar.ArNavTurnMarker
 import com.openradar.core.engine.ar.ArRenderScene
+import com.openradar.core.engine.ar.ArRoadArrow
 import com.openradar.core.engine.ar.ArSceneBuilder
 import com.openradar.core.engine.ar.ArScreenPoint
 import com.openradar.core.engine.ar.ArThreatMarker
@@ -170,6 +172,16 @@ fun CommaArCameraSurface(
             repeatMode = RepeatMode.Reverse,
         ),
         label = "ar_pulse",
+    )
+    // Smooth near-to-far traveling glow wave along 3D road arrows inside the planner corridor
+    val arrowWavePhase by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1400, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "ar_arrow_wave",
     )
 
     DisposableEffect(Unit) {
@@ -332,8 +344,11 @@ fun CommaArCameraSurface(
                 ),
             )
 
-            // Layer 1: OpenRadar 3D Navigation Route Carpet
-            if (scene.navCarpetLeft.size >= 2 && scene.navCarpetLeft.size == scene.navCarpetRight.size) {
+            // Layer 1: GPS-only Navigation Carpet fallback (when C4 planner is unavailable)
+            if (!scene.navCarpetLockedToPlanner &&
+                scene.navCarpetLeft.size >= 2 &&
+                scene.navCarpetLeft.size == scene.navCarpetRight.size
+            ) {
                 drawRibbonPolygon(
                     left = scene.navCarpetLeft,
                     right = scene.navCarpetRight,
@@ -360,7 +375,7 @@ fun CommaArCameraSurface(
                 )
             }
 
-            // Layer 3: Chronos 3D Driving Path Ribbon
+            // Layer 3: Chronos C4 3D Driving Path Ribbon (outer planner corridor)
             if (scene.pathLeftEdge.size >= 2 && scene.pathLeftEdge.size == scene.pathRightEdge.size) {
                 val (topCol, botCol, edgeCol) = when {
                     engaged && latActive -> Triple(
@@ -401,6 +416,63 @@ fun CommaArCameraSurface(
                         points = scene.pathRightEdge,
                         color = Color(0xFFFACC15).copy(alpha = 0.45f + 0.50f * pulsePhase),
                         strokePx = 4.5f * scaleFactor,
+                    )
+                }
+            }
+
+            // Layer 3b: Planner-Locked Navigation AR Path (nested cleanly INSIDE C4 planner, peeling out on divergence!)
+            if (scene.navCarpetLockedToPlanner &&
+                scene.navCarpetLeft.size >= 2 &&
+                scene.navCarpetLeft.size == scene.navCarpetRight.size
+            ) {
+                val divIdx = scene.navDivergeIndex
+                if (!scene.navCarpetDiverged || divIdx < 0 || divIdx >= scene.navCarpetLeft.size) {
+                    // 100% locked inside C4 planner line: sleek inner guidance channel
+                    drawRibbonPolygon(
+                        left = scene.navCarpetLeft,
+                        right = scene.navCarpetRight,
+                        topColor = Color(0x2600D4FF),
+                        bottomColor = Color(0x520EA5E9),
+                        edgeColor = Color(0xB838BDF8),
+                        strokePx = 1.6f * scaleFactor,
+                    )
+                } else {
+                    // Near locked core nested inside C4 planner
+                    val lockedEnd = (divIdx + 1).coerceAtMost(scene.navCarpetLeft.size)
+                    if (lockedEnd >= 2) {
+                        drawRibbonPolygon(
+                            left = scene.navCarpetLeft.subList(0, lockedEnd),
+                            right = scene.navCarpetRight.subList(0, lockedEnd),
+                            topColor = Color(0x2600D4FF),
+                            bottomColor = Color(0x520EA5E9),
+                            edgeColor = Color(0xB838BDF8),
+                            strokePx = 1.6f * scaleFactor,
+                        )
+                    }
+                    // Diverging exit/turn branch peeling smoothly out of the C4 planner ribbon
+                    val branchStart = (divIdx - 1).coerceAtLeast(0)
+                    if (scene.navCarpetLeft.size - branchStart >= 2) {
+                        drawRibbonPolygon(
+                            left = scene.navCarpetLeft.subList(branchStart, scene.navCarpetLeft.size),
+                            right = scene.navCarpetRight.subList(branchStart, scene.navCarpetRight.size),
+                            topColor = Color(0x4C00F0FF),
+                            bottomColor = Color(0x880284C7),
+                            edgeColor = Color(0xF038BDF8),
+                            strokePx = 2.6f * scaleFactor,
+                        )
+                    }
+                }
+            }
+
+            // Layer 3c: 3D Road-Surface Perspective Chevrons & Turn Arrows Painted Inside the Planner Line
+            if (scene.navRoadArrows.isNotEmpty()) {
+                val totalArrows = scene.navRoadArrows.size.coerceAtLeast(1)
+                for (arrow in scene.navRoadArrows) {
+                    drawNavRoadArrow(
+                        arrow = arrow,
+                        totalArrows = totalArrows,
+                        wavePhase = arrowWavePhase,
+                        scaleFactor = scaleFactor,
                     )
                 }
             }
@@ -727,6 +799,58 @@ private fun DrawScope.drawLeadBracket(
     )
 }
 
+private fun DrawScope.drawNavRoadArrow(
+    arrow: ArRoadArrow,
+    totalArrows: Int,
+    wavePhase: Float,
+    scaleFactor: Float,
+) {
+    val poly = arrow.polygon
+    if (poly.size < 3) return
+
+    // Smooth traveling glow wave sweeping near -> far along the in-lane arrows
+    val slotPos = (arrow.phaseIndex.toFloat() + 0.5f) / totalArrows.toFloat()
+    val rawDiff = abs(wavePhase - slotPos)
+    val wrapDiff = minOf(rawDiff, 1f - rawDiff)
+    val waveBoost = (1f - (wrapDiff * 3.2f).coerceIn(0f, 1f))
+
+    // Gentle distance fade so distant arrows taper smoothly toward the vanishing point
+    val distFade = (1.0 - ((arrow.distanceMeters - 12.0) / 68.0).coerceIn(0.0, 0.45)).toFloat()
+
+    val fillPath = Path().apply {
+        moveTo(poly[0].x, poly[0].y)
+        for (i in 1 until poly.size) {
+            lineTo(poly[i].x, poly[i].y)
+        }
+        close()
+    }
+
+    val baseFillColor = when {
+        arrow.isDiverged -> Color(0xFF00F0FF)
+        arrow.isTurnArrow -> Color(0xFF34D399)
+        else -> Color(0xFF38BDF8)
+    }
+    val fillAlpha = when {
+        arrow.isTurnArrow || arrow.isDiverged -> ((0.44f + 0.42f * waveBoost) * distFade).coerceIn(0.22f, 0.90f)
+        else -> ((0.24f + 0.36f * waveBoost) * distFade).coerceIn(0.14f, 0.68f)
+    }
+    drawPath(path = fillPath, color = baseFillColor.copy(alpha = fillAlpha))
+
+    // Crisp leading-edge highlight so the road-painted arrow pops in bright daylight
+    if (arrow.outline.size >= 2) {
+        val edgeColor = if (arrow.isTurnArrow || arrow.isDiverged) {
+            Color(0xFFE0F2FE).copy(alpha = ((0.62f + 0.36f * waveBoost) * distFade).coerceIn(0.32f, 0.98f))
+        } else {
+            Color(0xFFBAE6FD).copy(alpha = ((0.42f + 0.42f * waveBoost) * distFade).coerceIn(0.22f, 0.88f))
+        }
+        drawArPolyline(
+            points = arrow.outline,
+            color = edgeColor,
+            strokePx = (if (arrow.isTurnArrow) 2.2f else 1.7f) * scaleFactor,
+        )
+    }
+}
+
 private fun DrawScope.drawNavTurnMarker(
     turn: ArNavTurnMarker,
     scaleFactor: Float,
@@ -738,8 +862,8 @@ private fun DrawScope.drawNavTurnMarker(
 ) {
     val distStr = NavigationGuidanceEngine.formatDisplayDistance(turn.distanceMeters, unitMetric)
     val arrowGlyph = maneuverGlyph(turn.maneuver)
-    val shortRoad = turn.roadName.trim().take(20)
-    val urgent = turn.distanceMeters <= 120.0
+    val shortRoad = turn.roadName.trim().take(18)
+    val urgent = turn.distanceMeters <= 150.0
     val accent = if (urgent) Color(0xFF34D399) else Color(0xFF00D4FF)
 
     if (turn.offScreenDir != 0 || turn.screenPoint == null) {
@@ -763,11 +887,41 @@ private fun DrawScope.drawNavTurnMarker(
 
     val sp = turn.screenPoint!!
     val cx = sp.x.safeCoerceIn(70f * scaleFactor, size.width - 70f * scaleFactor)
+    val anchorY = sp.y.safeCoerceIn(size.height * 0.24f, size.height * 0.86f)
+
+    if (turn.lockedToPlanner) {
+        // Seated directly INSIDE the C4 planner corridor (no drifting sky tether!)
+        val barHalfW = if (turn.plannerWidthPx > 24f) {
+            (turn.plannerWidthPx * 0.30f).safeCoerceIn(12f * scaleFactor, 38f * scaleFactor)
+        } else {
+            18f * scaleFactor
+        }
+        drawLine(
+            color = accent.copy(alpha = 0.55f + 0.35f * pulse),
+            start = Offset(cx - barHalfW, anchorY),
+            end = Offset(cx + barHalfW, anchorY),
+            strokeWidth = 2.8f * scaleFactor,
+            cap = StrokeCap.Round,
+        )
+        val title = if (shortRoad.isNotBlank()) "$arrowGlyph $distStr · $shortRoad" else "$arrowGlyph $distStr"
+        drawTagPill(
+            centerX = cx,
+            bottomY = (anchorY - 5f * scaleFactor).coerceAtLeast(36f * scaleFactor),
+            text = title,
+            accent = accent,
+            textSizePx = 12f * scaleFactor * (density / 1.5f).coerceIn(0.85f, 1.45f),
+            textPaint = textPaint,
+            bgPaint = bgPaint,
+            borderPaint = borderPaint,
+            bgAlpha = 216,
+        )
+        return
+    }
+
     val bobOffset = (pulse - 0.5f) * 8f * scaleFactor
-    val anchorY = sp.y.safeCoerceIn(size.height * 0.24f, size.height * 0.84f)
     val floatY = (anchorY - 38f * scaleFactor + bobOffset).coerceAtLeast(52f * scaleFactor)
 
-    // Glowing vertical ground tether + asphalt target ring
+    // GPS-only fallback: glowing ground target ring + vertical tether
     drawCircle(
         color = accent.copy(alpha = 0.25f + 0.25f * pulse),
         radius = (14f + 4f * pulse) * scaleFactor,
