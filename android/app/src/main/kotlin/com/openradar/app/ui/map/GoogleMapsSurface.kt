@@ -170,8 +170,6 @@ fun GoogleMapsSurface(
         engineState.buildings3dEnabled,
     ) {
         val map = googleMap ?: return@LaunchedEffect
-        map.isTrafficEnabled = engineState.trafficOverlayEnabled
-        map.isBuildingsEnabled = engineState.buildings3dEnabled
         map.setMapStyle(null)
         val targetScheme = if (engineState.darkTheme) MapColorScheme.DARK else MapColorScheme.LIGHT
         if (overlayState.appliedColorScheme != targetScheme) {
@@ -182,6 +180,9 @@ fun GoogleMapsSurface(
         } else if (map.mapType != GoogleMap.MAP_TYPE_NORMAL) {
             map.mapType = GoogleMap.MAP_TYPE_NORMAL
         }
+        // Assert traffic & 3D extruded buildings AFTER mapType so Dynamite never resets them on theme flush
+        map.isTrafficEnabled = engineState.trafficOverlayEnabled
+        map.isBuildingsEnabled = engineState.buildings3dEnabled
     }
 
     // 2. Weather Radar TileOverlay (supports automatic overzoom above IEM/RainViewer native max zoom!)
@@ -505,21 +506,45 @@ fun GoogleMapsSurface(
                             bottom = layout.bottomInsetDp * density,
                         )
                         val effectiveZoomDelta = latestZoomDelta + latestZoomBias
-                        val solved = ViewportCenteringSolver.solveCamera(
+                        val googleTiltCap = latestMapTilt.toDouble().coerceIn(0.0, 67.5)
+                        val baseSolved = ViewportCenteringSolver.solveCamera(
                             viewportWidthPx = mapView.width.toDouble(),
                             viewportHeightPx = mapView.height.toDouble(),
                             density = density,
                             safeInsetsPx = insetsPx,
                             pose = pose,
-                            config = ViewportCameraConfig(
-                                tiltDeg = latestMapTilt.toDouble().coerceIn(0.0, 67.5),
-                                manualZoomOverride = if (abs(effectiveZoomDelta) > 0.05f) {
-                                    (13.8 + effectiveZoomDelta).coerceIn(10.5, 17.8)
-                                } else null,
-                            ),
+                            config = ViewportCameraConfig(tiltDeg = googleTiltCap),
                         )
 
-                        // Google Maps uses 256dp world scale vs MapLibre's 512dp -> +1.0 zoom matches exact meters/dp!
+                        // Google Maps uses 256dp world scale vs MapLibre's 512dp -> +1.0 zoom matches exact meters/dp.
+                        // At low/city speeds (<= 20 mph, tapering smoothly to 0 by 50 mph), zoom closer into Google's
+                        // >= 16.0 3D-building extrusion range while keeping full 2-mile radar lookahead at highway speeds.
+                        val city3dBoost = if (state.buildings3dEnabled) {
+                            val cityFrac = 1.0 - ((pose.speedMph - 20.0) / 30.0).coerceIn(0.0, 1.0)
+                            1.9 * cityFrac
+                        } else {
+                            0.0
+                        }
+                        val totalExtraZoom = city3dBoost + effectiveZoomDelta
+                        // Re-solve camera target at the final zoom so forward look-ahead shift stays proportional
+                        // and the car puck remains locked at ~68% down the unobstructed viewport at every zoom!
+                        val solved = if (abs(totalExtraZoom) > 0.02) {
+                            val desiredMapLibreZoom = (baseSolved.zoom + totalExtraZoom).coerceIn(10.5, 18.5)
+                            ViewportCenteringSolver.solveCamera(
+                                viewportWidthPx = mapView.width.toDouble(),
+                                viewportHeightPx = mapView.height.toDouble(),
+                                density = density,
+                                safeInsetsPx = insetsPx,
+                                pose = pose,
+                                config = ViewportCameraConfig(
+                                    tiltDeg = googleTiltCap,
+                                    manualZoomOverride = desiredMapLibreZoom,
+                                    maxZoom = 18.5,
+                                ),
+                            )
+                        } else {
+                            baseSolved
+                        }
                         val googleZoom = (solved.zoom + 1.0).coerceIn(11.5, 19.5).toFloat()
                         val googleTilt = solved.tiltDeg.coerceIn(0.0, 67.5).toFloat()
                         val padL = solved.paddingLeftPx.toInt()
