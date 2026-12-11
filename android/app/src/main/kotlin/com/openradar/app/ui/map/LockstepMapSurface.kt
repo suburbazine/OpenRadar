@@ -307,14 +307,15 @@ fun LockstepMapSurface(
                         style.getSourceAs<GeoJsonSource>(SRC_RANGE_RINGS)?.setGeoJson(ringsGeoJson)
                     }
 
-                    // 3. Update GPU Threats layer only when threat list changes
-                    val sig = state.activeThreats.joinToString("|") {
+                    // 3. Update GPU Threats layer only when spatial threat list changes (exclude ego-pinned radar/laser bogeys)
+                    val spatialThreats = state.activeThreats.filter { it.isSpatialMapThreat }
+                    val sig = spatialThreats.joinToString("|") {
                         "${it.id}:${it.position.lat}:${it.position.lon}:${it.severity}:${it.muted}"
                     }
                     if (sig != lastThreatsSig) {
                         lastThreatsSig = sig
                         style.getSourceAs<GeoJsonSource>(SRC_THREATS)
-                            ?.setGeoJson(HudGeoJsonBuilder.buildThreatsGeoJson(state.activeThreats))
+                            ?.setGeoJson(HudGeoJsonBuilder.buildThreatsGeoJson(spatialThreats))
                     }
 
                     // 3b. Recolor Rally Co-Pilot turn arrows live as vehicle speed changes vs corner entry speed

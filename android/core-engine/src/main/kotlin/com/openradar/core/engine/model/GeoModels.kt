@@ -190,7 +190,15 @@ data class MapThreat(
     val canVote: Boolean = false,
     val confirmations: Int = 0,
     val inPathOfTravel: Boolean = true,
-)
+) {
+    /**
+     * True for world-localized threats (police, cameras, aircraft, hazards) that have an independent
+     * map coordinate. Hardware detector bogeys ([ThreatKind.RADAR], [ThreatKind.LASER]) only carry
+     * ego GPS position for alert/risk/audio fusion and must not be pinned onto the map.
+     */
+    val isSpatialMapThreat: Boolean
+        get() = kind != ThreatKind.RADAR && kind != ThreatKind.LASER
+}
 
 data class EngineState(
     val pose: KinematicPose? = null,

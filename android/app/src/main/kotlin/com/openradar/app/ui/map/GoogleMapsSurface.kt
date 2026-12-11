@@ -437,14 +437,15 @@ fun GoogleMapsSurface(
                         overlayState.rangeCircles.forEach { it.center = driverLatLng }
                     }
 
-                    // 6c. Threats / Police / Cameras / Aircraft Markers (diffed cleanly by ID)
-                    val threatsSig = state.activeThreats.joinToString("|") {
+                    // 6c. Spatial Threats / Police / Cameras / Aircraft Markers (exclude ego-pinned radar/laser bogeys)
+                    val spatialThreats = state.activeThreats.filter { it.isSpatialMapThreat }
+                    val threatsSig = spatialThreats.joinToString("|") {
                         "${it.id}:${(it.position.lat * 1e5).toLong()}:${(it.position.lon * 1e5).toLong()}:${it.severity}:${it.muted}"
                     }
                     if (threatsSig != overlayState.lastThreatsSig) {
                         overlayState.lastThreatsSig = threatsSig
-                        val activeIds = HashSet<String>(state.activeThreats.size)
-                        for (t in state.activeThreats) {
+                        val activeIds = HashSet<String>(spatialThreats.size)
+                        for (t in spatialThreats) {
                             if (!t.position.isValid()) continue
                             activeIds.add(t.id)
                             val pos = LatLng(t.position.lat, t.position.lon)

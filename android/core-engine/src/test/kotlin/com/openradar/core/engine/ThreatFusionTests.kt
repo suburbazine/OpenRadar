@@ -1,5 +1,6 @@
 package com.openradar.core.engine
 
+import com.openradar.core.engine.geojson.HudGeoJsonBuilder
 import com.openradar.core.engine.model.GeoPoint
 import com.openradar.core.engine.model.MILE_TO_METERS
 import com.openradar.core.engine.model.ThreatKind
@@ -161,5 +162,39 @@ class ThreatFusionTests {
         val routedNotifiable = routedFused.filter { it.inPathOfTravel && !it.muted }
         assertEquals(1, routedNotifiable.size)
         assertEquals("cs_on_route", routedNotifiable.first().id)
+    }
+
+    @Test
+    fun mapThreatPinFilter_excludesDetectorRadarAndLaserBogeys_keepsSpatialThreats() {
+        val driver = GeoPoint(30.48, -90.75)
+        val fused = ThreatFusionEngine.fuse(
+            driverPos = driver,
+            driverBearingDeg = 90.0,
+            detectorBogeys = listOf(
+                DetectorBogeyInput("k1", "K", isLaser = false, isKa = false, "24.150 GHz", 2, "FRONT", muted = false),
+                DetectorBogeyInput("ka1", "KA", isLaser = false, isKa = true, "34.700 GHz", 6, "FRONT", muted = false),
+                DetectorBogeyInput("l1", "LASER", isLaser = true, isKa = false, "904 nm", 8, "FRONT", muted = false),
+            ),
+            cameras = listOf(
+                FixedCameraRecord("c1", driver.offsetBy(500.0, 90.0), "speed_camera", speedLimitMph = 70),
+            ),
+            crowdsourced = listOf(
+                CrowdsourcedAlertRecord("p1", ThreatKind.POLICE, driver.offsetBy(900.0, 90.0), "Police Ahead"),
+            ),
+        )
+
+        // All 5 threats stay in fused list for audio/risk/rail alerts
+        assertEquals(5, fused.size)
+        val spatial = fused.filter { it.isSpatialMapThreat }
+        assertEquals(2, spatial.size)
+        assertTrue(spatial.none { it.kind == ThreatKind.RADAR || it.kind == ThreatKind.LASER })
+
+        // Map GeoJSON builder must never emit ego-pinned radar/laser dots
+        val geoJson = HudGeoJsonBuilder.buildThreatsGeoJson(fused)
+        assertFalse("RADAR bogey must not be emitted as a map marker", geoJson.contains("\"rd_k1\""))
+        assertFalse("Ka RADAR bogey must not be emitted as a map marker", geoJson.contains("\"rd_ka1\""))
+        assertFalse("LASER bogey must not be emitted as a map marker", geoJson.contains("\"rd_l1\""))
+        assertTrue("Police threat must remain on the map", geoJson.contains("\"cs_p1\""))
+        assertTrue("Camera threat must remain on the map", geoJson.contains("\"cam_c1\""))
     }
 }

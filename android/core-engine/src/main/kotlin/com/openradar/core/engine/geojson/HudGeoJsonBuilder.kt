@@ -63,9 +63,10 @@ object HudGeoJsonBuilder {
     }
 
     fun buildThreatsGeoJson(threats: List<MapThreat>): String {
-        val sb = StringBuilder(threats.size * 140 + 64)
+        val spatialThreats = threats.filter { it.isSpatialMapThreat }
+        val sb = StringBuilder(spatialThreats.size * 140 + 64)
         sb.append("""{"type":"FeatureCollection","features":[""")
-        threats.forEachIndexed { idx, threat ->
+        spatialThreats.forEachIndexed { idx, threat ->
             if (idx > 0) sb.append(',')
             sb.append("""{"type":"Feature","geometry":{"type":"Point","coordinates":[""")
             sb.append(String.format(Locale.US, "%.6f,%.6f", threat.position.lon, threat.position.lat))
