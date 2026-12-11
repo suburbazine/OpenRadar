@@ -126,6 +126,7 @@ import com.openradar.core.engine.settings.DetectorDriverMode
 import com.openradar.core.engine.settings.DrivingMode
 import com.openradar.core.engine.settings.FrequencyRule
 import com.openradar.core.engine.settings.FrequencyRuleAction
+import com.openradar.core.engine.settings.MapEngineMode
 import com.openradar.core.engine.settings.MesonetNexradLayer
 import com.openradar.core.engine.settings.RadarSmoothingMode
 import com.openradar.core.engine.settings.SpeedLimitPosition
@@ -479,13 +480,43 @@ private fun DisplayAndThemePane(
     settings: com.openradar.core.engine.settings.OpenRadarSettings,
 ) {
     val d = settings.display
+    val gMapsCap = controller.googleMapsCapability
+    val engineLabel = if (controller.isGoogleMapsEngineActive(settings)) "Google Maps + Traffic" else "MapLibre"
     ObsidianHeroStrip(
         title = "Display, Theme & Layout",
-        subtitle = "${d.themeMode.name.replace('_', ' ')} · ${d.unitSystem.name} · Tilt ${d.mapTiltDeg.roundToInt()}°",
+        subtitle = "$engineLabel · ${d.themeMode.name.replace('_', ' ')} · ${d.unitSystem.name} · Tilt ${d.mapTiltDeg.roundToInt()}°",
         accent = Obsidian.Cyan,
     )
 
     ObsidianSectionCard(accentBarColor = Obsidian.Cyan) {
+        ObsidianChipSelector(
+            label = "Map & Traffic Engine",
+            options = listOf(
+                MapEngineMode.MAPLIBRE to "MapLibre (Offline / OSRM)",
+                MapEngineMode.GOOGLE_MAPS to "Google Maps (Live Traffic)",
+            ),
+            selected = d.mapEngine,
+            accent = if (d.mapEngine == MapEngineMode.GOOGLE_MAPS) Obsidian.Emerald else Obsidian.Cyan,
+        ) { engine ->
+            controller.updateSettings { it.copy(display = it.display.copy(mapEngine = engine)) }
+        }
+        Text(
+            text = gMapsCap.statusSummary,
+            color = if (gMapsCap.isReady) Obsidian.Emerald else Obsidian.Amber,
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.Medium,
+        )
+        if (d.mapEngine == MapEngineMode.GOOGLE_MAPS) {
+            ObsidianToggleRow(
+                title = "Live Google Road Traffic Layer",
+                subtitle = "Colors highways and surface streets live by Google traffic flow speed",
+                checked = d.trafficOverlayEnabled,
+                accent = Obsidian.Emerald,
+            ) { on ->
+                controller.updateSettings { it.copy(display = it.display.copy(trafficOverlayEnabled = on)) }
+            }
+        }
+        HorizontalDivider(color = Obsidian.Border)
         ObsidianChipSelector(
             label = "Map Color Theme",
             options = listOf(
@@ -2127,10 +2158,36 @@ private fun NavigationAndRallyPane(
 
         ObsidianToggleRow(
             title = "Automatic Off-Route Recalculation",
-            subtitle = "Recalculates via OSRM if > 65 m off route for 4 seconds",
+            subtitle = if (controller.isGoogleMapsEngineActive(settings)) {
+                "Recalculates via Google Routes (Traffic-Aware) if > 65 m off route for 4 seconds"
+            } else {
+                "Recalculates via OSRM if > 65 m off route for 4 seconds"
+            },
             checked = nav.autoRerouteEnabled,
             accent = Obsidian.Cyan,
         ) { on -> controller.updateSettings { it.copy(navigation = it.navigation.copy(autoRerouteEnabled = on)) } }
+
+        HorizontalDivider(color = Obsidian.Border)
+        ObsidianChipSelector(
+            label = "Google Routes Live Traffic Refresh",
+            options = listOf(
+                60 to "1 min",
+                180 to "3 min",
+                300 to "5 min",
+                0 to "Off",
+            ),
+            selected = nav.googleRoutesTrafficRefreshSec,
+            accent = Obsidian.Emerald,
+        ) { sec ->
+            controller.updateSettings {
+                it.copy(navigation = it.navigation.copy(googleRoutesTrafficRefreshSec = sec))
+            }
+        }
+        Text(
+            text = "When Google Maps engine is active, destination search uses Google Places and routing uses Google Routes v2 (TRAFFIC_AWARE_OPTIMAL + traffic-colored polylines).",
+            color = Obsidian.TextSecondary,
+            fontSize = 10.5.sp,
+        )
 
         HorizontalDivider(color = Obsidian.Border)
         OutlinedTextField(

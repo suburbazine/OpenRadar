@@ -82,6 +82,7 @@ import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Terrain
 import androidx.compose.material.icons.filled.ThumbDown
 import androidx.compose.material.icons.filled.ThumbUp
+import androidx.compose.material.icons.filled.Traffic
 import androidx.compose.material.icons.filled.TurnLeft
 import androidx.compose.material.icons.filled.TurnRight
 import androidx.compose.material.icons.filled.TurnSharpLeft
@@ -129,6 +130,7 @@ import androidx.compose.ui.window.Dialog
 import com.openradar.app.engine.RadarEngineController
 import com.openradar.app.overlay.FloatingHudService
 import com.openradar.app.ui.ar.CommaArCameraSurface
+import com.openradar.app.ui.map.GoogleMapsSurface
 import com.openradar.app.ui.map.LockstepMapSurface
 import com.openradar.app.ui.map.RallyTurnArrowRenderer
 import com.openradar.app.ui.obsidian.Obsidian
@@ -156,6 +158,7 @@ import com.openradar.core.engine.rally.RallyCalloutCategory
 import com.openradar.core.engine.rally.RallyCopilotState
 import com.openradar.core.engine.rally.RallyPacenoteEngine
 import com.openradar.core.engine.settings.BackButtonAction
+import com.openradar.core.engine.settings.MapEngineMode
 import com.openradar.core.engine.settings.SavedDestination
 import com.openradar.core.engine.settings.SpeedLimitPosition
 import com.openradar.core.engine.settings.SpeedingEvaluator
@@ -301,31 +304,58 @@ fun TacticalHudScreen(
             }
         }
 
-        // 1. Full-bleed 60 FPS Lockstep MapLibre Surface (permanently mounted -> zero GL reload on AR toggle!)
-        LockstepMapSurface(
-            controller = controller,
-            engineState = engineState,
-            layoutSpec = mapLayoutSpec,
-            styleUri = activeStyleUri,
-            terrainUrl = manifestState.manifest.terrainHillshade?.urlTemplate,
-            weatherTileUrl = resolvedWeatherUrl,
-            weatherMaxZoom = weatherResolution.maxZoom,
-            weatherOpacity = settings.weather.overlayOpacity,
-            heatmapUrl = manifestState.manifest.heatmap?.urlTemplate,
-            heatmapOpacity = manifestState.manifest.heatmap?.opacity ?: 0.55f,
-            mapTiltDeg = settings.display.mapTiltDeg,
-            zoomBias = settings.display.zoomBias,
-            navRoutePoints = navigationState.route?.geometry.orEmpty(),
-            navDestination = navigationState.route?.destination,
-            navDestinationName = navigationState.route?.destinationName.orEmpty(),
-            rallyPathPoints = rallyState.forwardPath,
-            rallyCallouts = rallyState.upcomingCallouts,
-            manualZoomDelta = manualZoomDelta,
-            recenterNonce = recenterNonce,
-            onFreePanChanged = { freePanMode = it },
-            onMapLongPress = { pt -> droppedPin = pt },
-            modifier = Modifier.fillMaxSize(),
-        )
+        // 1. Full-bleed 60 FPS Lockstep Map Surface (Dual Engine: Google Maps + Live Traffic OR Offline MapLibre)
+        val useGoogleMaps = controller.isGoogleMapsEngineActive(settings)
+        if (useGoogleMaps) {
+            GoogleMapsSurface(
+                controller = controller,
+                engineState = engineState,
+                layoutSpec = mapLayoutSpec,
+                weatherTileUrl = resolvedWeatherUrl,
+                weatherMaxZoom = weatherResolution.maxZoom,
+                weatherOpacity = settings.weather.overlayOpacity,
+                heatmapUrl = manifestState.manifest.heatmap?.urlTemplate,
+                heatmapOpacity = manifestState.manifest.heatmap?.opacity ?: 0.55f,
+                mapTiltDeg = settings.display.mapTiltDeg,
+                zoomBias = settings.display.zoomBias,
+                navRoutePoints = navigationState.route?.geometry.orEmpty(),
+                navTrafficIntervals = navigationState.route?.trafficIntervals.orEmpty(),
+                navDestination = navigationState.route?.destination,
+                navDestinationName = navigationState.route?.destinationName.orEmpty(),
+                rallyPathPoints = rallyState.forwardPath,
+                rallyCallouts = rallyState.upcomingCallouts,
+                manualZoomDelta = manualZoomDelta,
+                recenterNonce = recenterNonce,
+                onFreePanChanged = { freePanMode = it },
+                onMapLongPress = { pt -> droppedPin = pt },
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            LockstepMapSurface(
+                controller = controller,
+                engineState = engineState,
+                layoutSpec = mapLayoutSpec,
+                styleUri = activeStyleUri,
+                terrainUrl = manifestState.manifest.terrainHillshade?.urlTemplate,
+                weatherTileUrl = resolvedWeatherUrl,
+                weatherMaxZoom = weatherResolution.maxZoom,
+                weatherOpacity = settings.weather.overlayOpacity,
+                heatmapUrl = manifestState.manifest.heatmap?.urlTemplate,
+                heatmapOpacity = manifestState.manifest.heatmap?.opacity ?: 0.55f,
+                mapTiltDeg = settings.display.mapTiltDeg,
+                zoomBias = settings.display.zoomBias,
+                navRoutePoints = navigationState.route?.geometry.orEmpty(),
+                navDestination = navigationState.route?.destination,
+                navDestinationName = navigationState.route?.destinationName.orEmpty(),
+                rallyPathPoints = rallyState.forwardPath,
+                rallyCallouts = rallyState.upcomingCallouts,
+                manualZoomDelta = manualZoomDelta,
+                recenterNonce = recenterNonce,
+                onFreePanChanged = { freePanMode = it },
+                onMapLongPress = { pt -> droppedPin = pt },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
 
         // 1b. Comma Four Live AR Cockpit Layer (SPLIT or FULLSCREEN, cleanly beneath tactical rails)
         if (effectiveArMode == ArDisplayMode.FULLSCREEN) {
@@ -446,6 +476,8 @@ fun TacticalHudScreen(
                 )
                 RightMapControlStrip(
                     freePanMode = freePanMode,
+                    googleMapsActive = useGoogleMaps,
+                    trafficEnabled = engineState.trafficOverlayEnabled,
                     terrainEnabled = engineState.terrainOverlayEnabled,
                     weatherEnabled = engineState.weatherOverlayEnabled,
                     floatingHudRunning = floatingHudRunning,
@@ -460,6 +492,7 @@ fun TacticalHudScreen(
                         manualZoomDelta = 0f
                         recenterNonce++
                     },
+                    onToggleTraffic = controller::toggleTrafficOverlay,
                     onToggleTerrain = controller::toggleTerrainOverlay,
                     onToggleWeather = controller::toggleWeatherOverlay,
                     onToggleFloatingHud = toggleFloatingHud,
@@ -494,6 +527,8 @@ fun TacticalHudScreen(
                 )
                 RightMapControlStrip(
                     freePanMode = freePanMode,
+                    googleMapsActive = useGoogleMaps,
+                    trafficEnabled = engineState.trafficOverlayEnabled,
                     terrainEnabled = engineState.terrainOverlayEnabled,
                     weatherEnabled = engineState.weatherOverlayEnabled,
                     floatingHudRunning = floatingHudRunning,
@@ -508,6 +543,7 @@ fun TacticalHudScreen(
                         manualZoomDelta = 0f
                         recenterNonce++
                     },
+                    onToggleTraffic = controller::toggleTrafficOverlay,
                     onToggleTerrain = controller::toggleTerrainOverlay,
                     onToggleWeather = controller::toggleWeatherOverlay,
                     onToggleFloatingHud = toggleFloatingHud,
@@ -2187,15 +2223,22 @@ private fun RailNavCard(
                 )
             }
 
-            // Compact trip footer: remaining time/distance + [Flag] ETA
+            // Compact trip footer: remaining time (+live traffic delay if >=2m) / distance + [Flag] ETA
+            val delayMin = (nav.trafficDelaySeconds / 60.0).roundToInt()
+            val tripColor = when {
+                delayMin >= 10 -> AccentRed
+                delayMin >= 3 -> AccentAmber
+                else -> AccentGreen
+            }
+            val delaySuffix = if (delayMin >= 2) " +${delayMin}m" else ""
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(
-                    text = "$remTimeText · $remDistText",
-                    color = AccentGreen,
+                    text = "$remTimeText$delaySuffix · $remDistText",
+                    color = tripColor,
                     fontSize = 9.5.sp,
                     fontWeight = FontWeight.Bold,
                     fontFamily = FontFamily.Monospace,
@@ -2978,6 +3021,8 @@ private fun maneuverIconFor(m: NavManeuverType) = when (m) {
 @Composable
 private fun RightMapControlStrip(
     freePanMode: Boolean,
+    googleMapsActive: Boolean,
+    trafficEnabled: Boolean,
     terrainEnabled: Boolean,
     weatherEnabled: Boolean,
     floatingHudRunning: Boolean,
@@ -2988,6 +3033,7 @@ private fun RightMapControlStrip(
     onZoomIn: () -> Unit,
     onZoomOut: () -> Unit,
     onRecenter: () -> Unit,
+    onToggleTraffic: () -> Unit,
     onToggleTerrain: () -> Unit,
     onToggleWeather: () -> Unit,
     onToggleFloatingHud: () -> Unit,
@@ -3037,13 +3083,24 @@ private fun RightMapControlStrip(
                 modifier = Modifier.size(iconSize),
             )
         }
-        SmallMapButton(onClick = onToggleTerrain, highlight = terrainEnabled, accent = AccentGreen, sizeDp = btnSize) {
-            Icon(
-                Icons.Default.Terrain,
-                "3D Terrain",
-                tint = if (terrainEnabled) AccentGreen else TextMuted,
-                modifier = Modifier.size(iconSize),
-            )
+        if (googleMapsActive) {
+            SmallMapButton(onClick = onToggleTraffic, highlight = trafficEnabled, accent = AccentGreen, sizeDp = btnSize) {
+                Icon(
+                    Icons.Default.Traffic,
+                    "Live Google Traffic",
+                    tint = if (trafficEnabled) AccentGreen else TextMuted,
+                    modifier = Modifier.size(iconSize),
+                )
+            }
+        } else {
+            SmallMapButton(onClick = onToggleTerrain, highlight = terrainEnabled, accent = AccentGreen, sizeDp = btnSize) {
+                Icon(
+                    Icons.Default.Terrain,
+                    "3D Terrain",
+                    tint = if (terrainEnabled) AccentGreen else TextMuted,
+                    modifier = Modifier.size(iconSize),
+                )
+            }
         }
         SmallMapButton(onClick = onToggleWeather, highlight = weatherEnabled, sizeDp = btnSize) {
             Icon(

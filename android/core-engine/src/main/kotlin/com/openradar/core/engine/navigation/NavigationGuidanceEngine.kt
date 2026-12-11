@@ -59,6 +59,20 @@ data class NavStep(
 )
 
 @Serializable
+enum class RouteTrafficSpeed {
+    NORMAL,
+    SLOW,
+    TRAFFIC_JAM,
+}
+
+@Serializable
+data class RouteTrafficInterval(
+    val startPointIndex: Int,
+    val endPointIndex: Int,
+    val speed: RouteTrafficSpeed,
+)
+
+@Serializable
 data class NavRoute(
     val id: String,
     val destinationName: String,
@@ -69,7 +83,15 @@ data class NavRoute(
     val totalDistanceMeters: Double,
     val totalDurationSeconds: Double,
     val createdAtMs: Long = System.currentTimeMillis(),
-)
+    val provider: String = PROVIDER_OSRM,
+    val staticDurationSeconds: Double = totalDurationSeconds,
+    val trafficIntervals: List<RouteTrafficInterval> = emptyList(),
+) {
+    companion object {
+        const val PROVIDER_OSRM = "OSRM"
+        const val PROVIDER_GOOGLE = "GOOGLE"
+    }
+}
 
 data class NavAnnouncement(
     val key: String,
@@ -87,6 +109,7 @@ data class ActiveNavigationState(
     val distanceToManeuverMeters: Double = 0.0,
     val remainingRouteMeters: Double = 0.0,
     val remainingDurationSeconds: Double = 0.0,
+    val trafficDelaySeconds: Double = 0.0,
     val etaEpochMs: Long = 0L,
     val crossTrackMeters: Double = 0.0,
     val offRoute: Boolean = false,
@@ -230,16 +253,21 @@ class NavigationGuidanceEngine {
         val distToManeuver = max(0.0, stepEndCumDist[currentStepIndex] - driverCumDist)
             .let { if (it <= 1.0) pos.distanceMetersTo(activeStep.maneuverLocation) else it }
 
-        // 4. Live remaining time & ETA (blend OSRM route proportion with current speed when cruising)
+        // 4. Live remaining time & ETA (Google traffic-aware routes weight traffic duration heavily)
         val baseFraction = (remainingMeters / totalLen).coerceIn(0.0, 1.0)
         val routeEstSec = route.totalDurationSeconds * baseFraction
         val liveSec = if (speedMps > 4.0) {
             val instantSec = remainingMeters / speedMps
-            routeEstSec * 0.75 + instantSec * 0.25
+            if (route.provider == NavRoute.PROVIDER_GOOGLE) {
+                routeEstSec * 0.90 + instantSec * 0.10
+            } else {
+                routeEstSec * 0.75 + instantSec * 0.25
+            }
         } else {
             routeEstSec
         }
         val remainingSec = liveSec.coerceAtLeast(1.0)
+        val remainingTrafficDelaySec = max(0.0, route.totalDurationSeconds - route.staticDurationSeconds) * baseFraction
         val etaMs = nowMs + (remainingSec * 1000.0).toLong()
 
         // 5. Off-route detection (sustained cross-track > 65 m for >= 4 s with 12 s reroute cooldown)
@@ -276,6 +304,7 @@ class NavigationGuidanceEngine {
                 distanceToManeuverMeters = distToManeuver,
                 remainingRouteMeters = remainingMeters,
                 remainingDurationSeconds = remainingSec,
+                trafficDelaySeconds = remainingTrafficDelaySec,
                 etaEpochMs = etaMs,
                 crossTrackMeters = proj.crossTrackMeters,
                 offRoute = isOffRoute,
@@ -438,6 +467,28 @@ class NavigationGuidanceEngine {
             val hrs = mins / 60
             val rem = mins % 60
             return if (hrs > 0) "${hrs}h ${rem}m" else "${mins} min"
+        }
+
+        fun mapGoogleManeuver(maneuver: String?): NavManeuverType {
+            return when (maneuver?.uppercase(Locale.US)?.trim().orEmpty()) {
+                "DEPART" -> NavManeuverType.DEPART
+                "TURN_SLIGHT_LEFT" -> NavManeuverType.SLIGHT_LEFT
+                "TURN_LEFT" -> NavManeuverType.LEFT
+                "TURN_SHARP_LEFT" -> NavManeuverType.SHARP_LEFT
+                "TURN_SLIGHT_RIGHT" -> NavManeuverType.SLIGHT_RIGHT
+                "TURN_RIGHT" -> NavManeuverType.RIGHT
+                "TURN_SHARP_RIGHT" -> NavManeuverType.SHARP_RIGHT
+                "UTURN_LEFT" -> NavManeuverType.U_TURN_LEFT
+                "UTURN_RIGHT" -> NavManeuverType.U_TURN_RIGHT
+                "MERGE" -> NavManeuverType.MERGE
+                "RAMP_LEFT" -> NavManeuverType.RAMP_LEFT
+                "RAMP_RIGHT" -> NavManeuverType.RAMP_RIGHT
+                "FORK_LEFT" -> NavManeuverType.FORK_LEFT
+                "FORK_RIGHT" -> NavManeuverType.FORK_RIGHT
+                "ROUNDABOUT_LEFT", "ROUNDABOUT_RIGHT" -> NavManeuverType.ROUNDABOUT
+                "STRAIGHT", "NAME_CHANGE", "FERRY", "FERRY_TRAIN", "MANEUVER_UNSPECIFIED", "" -> NavManeuverType.STRAIGHT
+                else -> NavManeuverType.STRAIGHT
+            }
         }
 
         fun mapOsrmManeuver(type: String?, modifier: String?): NavManeuverType {

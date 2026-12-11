@@ -9,6 +9,8 @@ import com.openradar.app.ar.CommaArClient
 import com.openradar.app.navigation.CarPlayHudBridge
 import com.openradar.app.offline.OfflineDownloadProgress
 import com.openradar.app.offline.OfflineMapRegionManager
+import com.openradar.app.ui.map.GoogleMapsAvailability
+import com.openradar.app.ui.map.GoogleMapsCapability
 import com.openradar.app.update.ApkUpdateManager
 import com.openradar.app.voice.HandsFreeVoiceListener
 import com.openradar.app.voice.VoiceListenMode
@@ -50,6 +52,7 @@ import com.openradar.core.engine.model.MILE_TO_METERS
 import com.openradar.core.engine.model.ThreatKind
 import com.openradar.core.engine.model.ThreatSeverity
 import com.openradar.core.engine.navigation.ActiveNavigationState
+import com.openradar.core.engine.navigation.NavRoute
 import com.openradar.core.engine.navigation.NavigationGuidanceEngine
 import com.openradar.core.engine.navigation.SearchPlaceResult
 import com.openradar.core.engine.rally.RallyCopilotState
@@ -63,6 +66,7 @@ import com.openradar.core.engine.settings.DetectorDriverMode
 import com.openradar.core.engine.settings.DrivingMode
 import com.openradar.core.engine.settings.FrequencyRule
 import com.openradar.core.engine.settings.LocalSightingRecord
+import com.openradar.core.engine.settings.MapEngineMode
 import com.openradar.core.engine.settings.OpenRadarSettings
 import com.openradar.core.engine.settings.SavedDestination
 import com.openradar.core.engine.settings.ThemeMode
@@ -262,7 +266,13 @@ class RadarEngineController(private val appContext: Context) {
     private var searchJob: Job? = null
 
     @Volatile private var liveRallyCorridor: RallyCorridorData = RallyCorridorData("Standby", emptyList(), emptyList())
+    val googleMapsCapability: GoogleMapsCapability = GoogleMapsAvailability.check(appContext)
+
+    fun isGoogleMapsEngineActive(cfg: OpenRadarSettings = settings.value): Boolean =
+        cfg.display.mapEngine == MapEngineMode.GOOGLE_MAPS && googleMapsCapability.isReady
+
     @Volatile private var lastNavRallyEvalMs: Long = 0L
+    @Volatile private var lastTrafficRefreshMs: Long = 0L
 
     // Cached live feed records for deterministic ThreatFusionEngine execution
     @Volatile private var livePmTilesCameras: List<FixedCameraRecord> = emptyList()
@@ -309,15 +319,20 @@ class RadarEngineController(private val appContext: Context) {
         applySettingsToSubsystems(settingsRepository.settings.value, initial = true)
 
         // Restore cached active route across quick ignition-off pit stops (< 4h old)
+        // Enforce Google Maps Platform ToS §15.2: never restore a Google route onto MapLibre!
         navigationRepository.loadCachedRoute()?.let { cached ->
-            if ((System.currentTimeMillis() - cached.createdAtMs) < 4 * 3_600_000L) {
+            val ageOk = (System.currentTimeMillis() - cached.createdAtMs) < 4 * 3_600_000L
+            val tosCompliant = cached.provider != NavRoute.PROVIDER_GOOGLE || isGoogleMapsEngineActive()
+            if (ageOk && tosCompliant) {
                 navigationGuidance.startRoute(cached)
+                lastTrafficRefreshMs = cached.createdAtMs
                 _navigationState.value = ActiveNavigationState(
                     route = cached,
                     currentStep = cached.steps.getOrNull(1) ?: cached.steps.firstOrNull(),
                     nextStep = cached.steps.getOrNull(2),
                     remainingRouteMeters = cached.totalDistanceMeters,
                     remainingDurationSeconds = cached.totalDurationSeconds,
+                    trafficDelaySeconds = (cached.totalDurationSeconds - cached.staticDurationSeconds).coerceAtLeast(0.0),
                     etaEpochMs = System.currentTimeMillis() + (cached.totalDurationSeconds * 1000.0).toLong(),
                 )
             }
@@ -676,7 +691,21 @@ class RadarEngineController(private val appContext: Context) {
         searchJob = scope.launch(Dispatchers.IO) {
             _searchBusy.value = true
             _searchError.value = null
-            val res = navigationRepository.searchPlaces(trimmed, _engineState.value.pose?.position)
+            val pos = _engineState.value.pose?.position
+            val res = if (isGoogleMapsEngineActive()) {
+                val googleRes = navigationRepository.searchPlacesGoogle(
+                    query = trimmed,
+                    near = pos,
+                    apiKey = BuildConfig.GOOGLE_MAPS_API_KEY,
+                )
+                if (googleRes.isSuccess && !googleRes.getOrNull().isNullOrEmpty()) {
+                    googleRes
+                } else {
+                    navigationRepository.searchPlaces(trimmed, pos)
+                }
+            } else {
+                navigationRepository.searchPlaces(trimmed, pos)
+            }
             res.onSuccess { list ->
                 _searchResults.value = list
                 if (list.isEmpty()) _searchError.value = "No matches found for \"$trimmed\""
@@ -694,7 +723,12 @@ class RadarEngineController(private val appContext: Context) {
         _searchBusy.value = false
     }
 
-    fun startNavigationTo(destination: GeoPoint, name: String, subtitle: String = "") {
+    fun startNavigationTo(
+        destination: GeoPoint,
+        name: String,
+        subtitle: String = "",
+        silentRefresh: Boolean = false,
+    ) {
         if (!destination.isValid()) return
         navRouteJob?.cancel()
 
@@ -707,28 +741,45 @@ class RadarEngineController(private val appContext: Context) {
             lon = destination.lon,
             lastUsedMs = System.currentTimeMillis(),
         )
-        updateSettings { cfg ->
-            val updated = (listOf(entry) + cfg.navigation.savedDestinations.filterNot { it.id == entry.id }).take(12)
-            val nextMode = if (cfg.rally.enabled) DrivingMode.NAV_AND_RALLY else DrivingMode.NAVIGATION
-            cfg.copy(navigation = cfg.navigation.copy(drivingMode = nextMode, savedDestinations = updated))
+        if (!silentRefresh) {
+            updateSettings { cfg ->
+                val updated = (listOf(entry) + cfg.navigation.savedDestinations.filterNot { it.id == entry.id }).take(12)
+                val nextMode = if (cfg.rally.enabled) DrivingMode.NAV_AND_RALLY else DrivingMode.NAVIGATION
+                cfg.copy(navigation = cfg.navigation.copy(drivingMode = nextMode, savedDestinations = updated))
+            }
         }
 
         val origin = _engineState.value.pose?.position?.takeIf { it.isValid() }
             ?: GeoPoint(39.9612, -82.9988) // Fallback if no GPS lock yet
+        val useGoogle = isGoogleMapsEngineActive()
         val osrmBase = settings.value.navigation.osrmBaseUrl
+        val metric = settings.value.display.unitSystem == UnitSystem.METRIC
 
         navRouteJob = scope.launch(Dispatchers.IO) {
-            _navigationState.update { it.copy(isRouting = true, errorMessage = null, arrived = false) }
-            val res = navigationRepository.fetchDrivingRoute(
-                origin = origin,
-                destination = destination,
-                destinationName = entry.name,
-                destinationSubtitle = subtitle,
-                osrmBaseUrl = osrmBase,
-            )
+            if (!silentRefresh) {
+                _navigationState.update { it.copy(isRouting = true, errorMessage = null, arrived = false) }
+            }
+            val res = if (useGoogle) {
+                navigationRepository.fetchGoogleDrivingRoute(
+                    origin = origin,
+                    destination = destination,
+                    destinationName = entry.name,
+                    destinationSubtitle = subtitle,
+                    apiKey = BuildConfig.GOOGLE_MAPS_API_KEY,
+                    unitMetric = metric,
+                )
+            } else {
+                navigationRepository.fetchDrivingRoute(
+                    origin = origin,
+                    destination = destination,
+                    destinationName = entry.name,
+                    destinationSubtitle = subtitle,
+                    osrmBaseUrl = osrmBase,
+                )
+            }
             res.onSuccess { route ->
+                lastTrafficRefreshMs = System.currentTimeMillis()
                 navigationGuidance.startRoute(route)
-                val metric = settings.value.display.unitSystem == UnitSystem.METRIC
                 val firstUpdate = navigationGuidance.onPositionUpdate(
                     pos = origin,
                     speedMps = _engineState.value.pose?.speedMps ?: 0.0,
@@ -742,14 +793,16 @@ class RadarEngineController(private val appContext: Context) {
                     bridgeEnabled = navCfg.carPlayHudBridgeEnabled,
                     autoNaviBroadcastEnabled = navCfg.autoNaviBroadcastEnabled,
                 )
-                if (navCfg.voiceGuidanceEnabled) {
+                if (!silentRefresh && navCfg.voiceGuidanceEnabled) {
                     val distStr = NavigationGuidanceEngine.formatSpokenDistance(route.totalDistanceMeters, metric)
                     val firstInstr = firstUpdate.state.currentStep?.instruction.orEmpty()
                     audioRouter.speakGuidance("Route to ${route.destinationName}, $distStr. $firstInstr", urgent = false)
                 }
             }.onFailure { err ->
-                _navigationState.update {
-                    it.copy(isRouting = false, errorMessage = err.message ?: "Unable to calculate route")
+                if (!silentRefresh) {
+                    _navigationState.update {
+                        it.copy(isRouting = false, errorMessage = err.message ?: "Unable to calculate route")
+                    }
                 }
             }
         }
@@ -1095,7 +1148,13 @@ class RadarEngineController(private val appContext: Context) {
         searchJob?.cancel()
         searchJob = scope.launch(Dispatchers.IO) {
             val bias = _engineState.value.pose?.position
-            val best = navigationRepository.searchPlaces(trimmed, bias).getOrNull()?.firstOrNull()
+            val best = if (isGoogleMapsEngineActive()) {
+                navigationRepository.searchPlacesGoogle(trimmed, bias, BuildConfig.GOOGLE_MAPS_API_KEY)
+                    .getOrNull()?.firstOrNull()
+                    ?: navigationRepository.searchPlaces(trimmed, bias).getOrNull()?.firstOrNull()
+            } else {
+                navigationRepository.searchPlaces(trimmed, bias).getOrNull()?.firstOrNull()
+            }
             if (best == null) {
                 emitSabreFeedback("No destination found for \"$trimmed\"")
                 voiceListener.pauseForTts(2_200L)
@@ -1237,6 +1296,12 @@ class RadarEngineController(private val appContext: Context) {
     fun toggleTerrainOverlay() {
         updateSettings {
             it.copy(display = it.display.copy(terrainOverlayEnabled = !it.display.terrainOverlayEnabled))
+        }
+    }
+
+    fun toggleTrafficOverlay() {
+        updateSettings {
+            it.copy(display = it.display.copy(trafficOverlayEnabled = !it.display.trafficOverlayEnabled))
         }
     }
 
@@ -1510,6 +1575,7 @@ class RadarEngineController(private val appContext: Context) {
                 buildings3dEnabled = cfg.display.buildings3dEnabled,
                 weatherOverlayEnabled = cfg.display.weatherOverlayEnabled,
                 heatmapOverlayEnabled = cfg.display.heatmapOverlayEnabled,
+                trafficOverlayEnabled = cfg.display.trafficOverlayEnabled,
                 showRangeRings = cfg.display.showRangeRings,
                 showRiskScoreGauge = cfg.display.showRiskScoreGauge,
                 unitMetric = cfg.display.unitSystem == UnitSystem.METRIC,
@@ -1520,6 +1586,34 @@ class RadarEngineController(private val appContext: Context) {
 
         if (pose != null) {
             recomputeThreatFusion(pose.position, pose.bearingDeg, force = true)
+        }
+
+        // Enforce Google Maps Platform ToS §15.2 on live map-engine toggle:
+        // Never draw a Google route on MapLibre; upgrade OSRM -> Google when switching to Google Maps!
+        if (!initial) {
+            val activeNav = _navigationState.value
+            val activeRoute = activeNav.route
+            if (activeNav.isActive && activeRoute != null && navRouteJob?.isActive != true) {
+                val googleNow = isGoogleMapsEngineActive(cfg)
+                if (!googleNow && activeRoute.provider == NavRoute.PROVIDER_GOOGLE) {
+                    // Immediately strip Google geometry/traffic from state and re-route via OSRM
+                    navigationGuidance.clearRoute()
+                    _navigationState.update { it.copy(route = null, isRouting = true) }
+                    startNavigationTo(
+                        destination = activeRoute.destination,
+                        name = activeRoute.destinationName,
+                        subtitle = activeRoute.destinationSubtitle,
+                        silentRefresh = true,
+                    )
+                } else if (googleNow && activeRoute.provider != NavRoute.PROVIDER_GOOGLE) {
+                    startNavigationTo(
+                        destination = activeRoute.destination,
+                        name = activeRoute.destinationName,
+                        subtitle = activeRoute.destinationSubtitle,
+                        silentRefresh = true,
+                    )
+                }
+            }
         }
     }
 
@@ -1956,6 +2050,21 @@ class RadarEngineController(private val appContext: Context) {
             )
             if (res.shouldReroute && cfg.navigation.autoRerouteEnabled) {
                 startNavigationTo(activeRoute.destination, activeRoute.destinationName, activeRoute.destinationSubtitle)
+            } else if (
+                isGoogleMapsEngineActive(cfg) &&
+                activeRoute.provider == NavRoute.PROVIDER_GOOGLE &&
+                cfg.navigation.googleRoutesTrafficRefreshSec > 0 &&
+                !res.state.offRoute &&
+                navRouteJob?.isActive != true &&
+                (nowMs - lastTrafficRefreshMs) >= cfg.navigation.googleRoutesTrafficRefreshSec * 1_000L
+            ) {
+                lastTrafficRefreshMs = nowMs
+                startNavigationTo(
+                    destination = activeRoute.destination,
+                    name = activeRoute.destinationName,
+                    subtitle = activeRoute.destinationSubtitle,
+                    silentRefresh = true,
+                )
             }
         }
         refreshArModeAndLens(nowMs)

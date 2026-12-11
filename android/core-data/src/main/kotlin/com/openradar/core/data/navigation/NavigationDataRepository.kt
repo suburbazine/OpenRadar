@@ -35,6 +35,34 @@ class NavigationDataRepository(
         .readTimeout(15, TimeUnit.SECONDS)
         .build(),
 ) {
+    private val googleClient = GoogleNavigationClient(client)
+
+    fun searchPlacesGoogle(
+        query: String,
+        near: GeoPoint? = null,
+        apiKey: String,
+    ): Result<List<SearchPlaceResult>> = googleClient.searchPlaces(query, near, apiKey)
+
+    fun fetchGoogleDrivingRoute(
+        origin: GeoPoint,
+        destination: GeoPoint,
+        destinationName: String,
+        destinationSubtitle: String = "",
+        apiKey: String,
+        unitMetric: Boolean = false,
+    ): Result<NavRoute> {
+        val result = googleClient.fetchDrivingRoute(
+            origin = origin,
+            destination = destination,
+            destinationName = destinationName,
+            destinationSubtitle = destinationSubtitle,
+            apiKey = apiKey,
+            unitMetric = unitMetric,
+        )
+        result.getOrNull()?.let { saveCachedRoute(it) }
+        return result
+    }
+
     fun searchPlaces(query: String, near: GeoPoint? = null): Result<List<SearchPlaceResult>> {
         val trimmed = query.trim()
         if (trimmed.length < 2) return Result.success(emptyList())

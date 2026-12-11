@@ -210,6 +210,7 @@ data class EngineState(
     val terrainOverlayEnabled: Boolean = true,
     val buildings3dEnabled: Boolean = true,
     val heatmapOverlayEnabled: Boolean = true,
+    val trafficOverlayEnabled: Boolean = true,
     val showRangeRings: Boolean = true,
     val showRiskScoreGauge: Boolean = true,
     val unitMetric: Boolean = false,

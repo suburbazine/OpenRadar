@@ -103,7 +103,14 @@ enum class ToneProfile {
 }
 
 @Serializable
+enum class MapEngineMode {
+    MAPLIBRE,
+    GOOGLE_MAPS,
+}
+
+@Serializable
 data class MapDisplaySettings(
+    val mapEngine: MapEngineMode = MapEngineMode.MAPLIBRE,
     val themeMode: ThemeMode = ThemeMode.NIGHT,
     val unitSystem: UnitSystem = UnitSystem.IMPERIAL,
     val keepScreenOn: Boolean = true,
@@ -122,6 +129,7 @@ data class MapDisplaySettings(
     val buildings3dEnabled: Boolean = true,
     val weatherOverlayEnabled: Boolean = false,
     val heatmapOverlayEnabled: Boolean = true,
+    val trafficOverlayEnabled: Boolean = true, // Live Google Maps traffic layer when Google Maps engine is active
 )
 
 @Serializable
@@ -277,6 +285,7 @@ data class NavigationSettings(
     val autoNaviBroadcastEnabled: Boolean = true,
     val autoRerouteEnabled: Boolean = true,
     val osrmBaseUrl: String = "https://router.project-osrm.org",
+    val googleRoutesTrafficRefreshSec: Int = 180, // Periodic live traffic ETA & polyline refresh while navigating in Google Maps mode (0 = off)
     val savedDestinations: List<SavedDestination> = emptyList(),
 )
 
