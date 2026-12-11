@@ -998,6 +998,7 @@ private fun DrawScope.drawRoadThreatPin(
         ThreatKind.ACCIDENT -> "CRASH"
         ThreatKind.STOPPED_VEHICLE -> "STOPPED"
         ThreatKind.ANIMAL -> "ANIMAL"
+        ThreatKind.POTHOLE -> "POTHOLE"
         else -> "HAZARD"
     }
     val distStr = NavigationGuidanceEngine.formatDisplayDistance(marker.distanceMeters, unitMetric)

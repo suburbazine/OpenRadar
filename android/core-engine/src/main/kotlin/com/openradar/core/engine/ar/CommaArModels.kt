@@ -193,6 +193,8 @@ data class CommaArTelemetry(
     val lanes: List<CommaArLane> = emptyList(),
     val edges: List<@Serializable(with = FlexibleCommaArLaneSerializer::class) CommaArLane> = emptyList(),
     val leads: List<CommaArLead> = emptyList(),
+    /** Optional 3-axis Comma Four windshield IMU acceleration `[ax, ay, az]` in m/s² (`accelerometer.acceleration.v`). */
+    val accelMps2: List<Double> = emptyList(),
 )
 
 /**

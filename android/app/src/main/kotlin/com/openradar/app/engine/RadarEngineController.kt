@@ -3,7 +3,12 @@ package com.openradar.app.engine
 import android.content.ComponentName
 import android.content.Context
 import android.graphics.Bitmap
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.os.SystemClock
+import android.util.Log
 import android.view.Surface
 import com.openradar.app.BuildConfig
 import com.openradar.app.ar.CommaArClient
@@ -35,6 +40,7 @@ import com.openradar.core.data.sabre.SabrePluginClient
 import com.openradar.core.data.sabre.SabrePluginState
 import com.openradar.core.data.sabre.SabreReportType
 import com.openradar.core.data.settings.SettingsRepository
+import com.openradar.core.data.storage.LearnedPotholeStore
 import com.openradar.core.data.update.GitHubReleaseUpdater
 import com.openradar.core.data.update.UpdateState
 import com.openradar.core.data.weather.ResolvedWeatherTiles
@@ -90,6 +96,9 @@ import com.openradar.core.engine.threat.AutoPoliceReporter
 import com.openradar.core.engine.threat.CrowdsourcedAlertRecord
 import com.openradar.core.engine.threat.DetectorBogeyInput
 import com.openradar.core.engine.threat.FixedCameraRecord
+import com.openradar.core.engine.threat.PotholeAutoMapEngine
+import com.openradar.core.engine.threat.PotholeAutoMapTelemetry
+import com.openradar.core.engine.threat.PotholeEventKind
 import com.openradar.core.engine.threat.ThreatFusionEngine
 import com.openradar.core.engine.time.AstronomicalThemeSolver
 import com.openradar.core.engine.voice.VoiceCommand
@@ -198,6 +207,39 @@ class RadarEngineController(private val appContext: Context) {
     private var lastBridgeSig: String = ""
     private var lastEmergencyAudioMs: Long = 0L
     private var lastHazardAudioMs: Long = 0L
+
+    // Permanent IMU Pothole Auto-Mapping Engine (RaceBox 25 Hz IMU primary + Android accelerometer fallback)
+    private val learnedPotholeStore = LearnedPotholeStore(appContext)
+    private val potholeAutoMapEngine = PotholeAutoMapEngine(learnedPotholeStore.load())
+    private val _potholeTelemetry = MutableStateFlow(potholeAutoMapEngine.telemetrySnapshot())
+    val potholeTelemetry: StateFlow<PotholeAutoMapTelemetry> = _potholeTelemetry.asStateFlow()
+    @Volatile private var lastRaceBoxImuMs: Long = 0L
+    @Volatile private var lastPotholeUiPushMs: Long = 0L
+    private val sensorManager: SensorManager? =
+        appContext.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+    private var deviceAccelRegistered = false
+    private val deviceAccelListener = object : SensorEventListener {
+        override fun onSensorChanged(event: SensorEvent) {
+            if (_simulationEnabled.value) return
+            val nowMs = System.currentTimeMillis()
+            // Defer cleanly to 25 Hz RaceBox IMU whenever RaceBox IMU is actively streaming
+            if ((nowMs - lastRaceBoxImuMs) <= 1_500L) return
+            if (event.values.size < 3) return
+            val axG = event.values[0].toDouble() / 9.80665
+            val ayG = event.values[1].toDouble() / 9.80665
+            val azG = event.values[2].toDouble() / 9.80665
+            processImuSample(
+                axG = axG,
+                ayG = ayG,
+                azG = azG,
+                sampleNanos = event.timestamp,
+                nowMs = nowMs,
+                pose = _engineState.value.pose,
+                imuSource = "DEVICE IMU",
+            )
+        }
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+    }
 
     private val standaloneDriver = StandaloneDetectorDriver()
     private val unidenDriver = UnidenBleDriver(
@@ -521,6 +563,7 @@ class RadarEngineController(private val appContext: Context) {
         if (started) return
         started = true
         systemLocationSource.start()
+        startDeviceAccelerometerFallback()
         if (settings.value.automation.directRaceBoxBleEnabled && !_externalBridgeDetected.value) {
             raceBoxBleClient.start()
         }
@@ -562,6 +605,7 @@ class RadarEngineController(private val appContext: Context) {
         simJob?.cancel()
         simJob = null
         systemLocationSource.stop()
+        stopDeviceAccelerometerFallback()
         raceBoxBleClient.stop()
         unidenDriver.stop()
         v1g2Driver.stop()
@@ -622,6 +666,22 @@ class RadarEngineController(private val appContext: Context) {
             if (alert.severity == LeadAssistSeverity.CRITICAL && cfg.audio.visualScreenFlashOnCritical) {
                 _engineState.update { it.copy(criticalFlashEpochMs = nowMs) }
             }
+        }
+
+        // Co-utilize Comma Four windshield IMU (m/s² -> g) for Dual-IMU or C4-standalone Pothole Auto-Mapping
+        if (telem.accelMps2.size >= 3 && !_simulationEnabled.value) {
+            val axG = telem.accelMps2[0] / 9.80665
+            val ayG = telem.accelMps2[1] / 9.80665
+            val azG = telem.accelMps2[2] / 9.80665
+            val sampleNs = if (telem.tsNs > 0L) telem.tsNs else SystemClock.elapsedRealtimeNanos()
+            processCommaImuSample(
+                axG = axG,
+                ayG = ayG,
+                azG = azG,
+                sampleNanos = sampleNs,
+                nowMs = nowMs,
+                pose = _engineState.value.pose,
+            )
         }
 
         // Pump bidirectional Tactical + Vision advisory bridge back to Comma (2 Hz steady / instant on change)
@@ -2062,13 +2122,29 @@ class RadarEngineController(private val appContext: Context) {
             else -> emptyList()
         }
 
-        val fused = ThreatFusionEngine.fuse(
+        val potholeCfg = cfg.potholeAutoMap
+        val learnedPotholeAlerts = if (potholeCfg.enabled) {
+            potholeAutoMapEngine.toActiveAlertRecords(
+                driverPos = pos,
+                nowMs = nowMs,
+                maxRangeMeters = potholeCfg.alertRangeMeters.coerceAtLeast(1_500.0),
+            )
+        } else {
+            emptyList()
+        }
+        val combinedCrowdsourced = if (learnedPotholeAlerts.isEmpty()) {
+            liveCrowdsourced
+        } else {
+            liveCrowdsourced + learnedPotholeAlerts
+        }
+
+        val fusedRaw = ThreatFusionEngine.fuse(
             driverPos = pos,
             driverBearingDeg = bearingDeg,
             detectorBogeys = bogeyInputs,
             cameras = allCameras,
             aircraft = liveAircraft,
-            crowdsourced = liveCrowdsourced,
+            crowdsourced = combinedCrowdsourced,
             filters = cfg.alerts,
             driverSpeedMph = speedMph,
             acknowledgedIds = acknowledgedThreatIds,
@@ -2076,6 +2152,17 @@ class RadarEngineController(private val appContext: Context) {
             nowMs = nowMs,
             forwardPath = forwardPath,
         )
+        val fused = if (!potholeCfg.audioAlertsEnabled) {
+            fusedRaw.map { t ->
+                if (t.kind == ThreatKind.POTHOLE && t.id.startsWith("cs_${PotholeAutoMapEngine.LEARNED_POTHOLE_ID_PREFIX}")) {
+                    t.copy(muted = true)
+                } else {
+                    t
+                }
+            }
+        } else {
+            fusedRaw
+        }
 
         // Record local sightings & alert session log for unmuted enforcement threats
         if (!_simulationEnabled.value) {
@@ -2163,6 +2250,121 @@ class RadarEngineController(private val appContext: Context) {
                     activeSource = result.activeSource,
                     gpsRateHz = result.activeRateHz,
                 )
+            }
+        }
+
+        // Feed 25 Hz RaceBox 3-axis IMU (from StingerLauncher bridge or direct RaceBox BLE) into Pothole Auto-Mapper
+        if (raw.hasImu && !_simulationEnabled.value) {
+            val nowMs = System.currentTimeMillis()
+            lastRaceBoxImuMs = nowMs
+            val poseForImu = _engineState.value.pose
+            processImuSample(
+                axG = raw.accelXG,
+                ayG = raw.accelYG,
+                azG = raw.accelZG,
+                sampleNanos = raw.elapsedRealtimeNanos,
+                nowMs = nowMs,
+                pose = poseForImu,
+                imuSource = if (raw.source == GpsSourceKind.RACEBOX_BLE) "RACEBOX BLE" else "RACEBOX 25Hz",
+            )
+        }
+    }
+
+    fun clearLearnedPotholes() {
+        potholeAutoMapEngine.clearAll()
+        _potholeTelemetry.value = potholeAutoMapEngine.telemetrySnapshot()
+        scope.launch(Dispatchers.IO) {
+            learnedPotholeStore.clear()
+        }
+        _engineState.value.pose?.let { p ->
+            recomputeThreatFusion(p.position, p.bearingDeg, force = true)
+        }
+    }
+
+    private fun startDeviceAccelerometerFallback() {
+        if (deviceAccelRegistered) return
+        val sm = sensorManager ?: return
+        val accel = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) ?: return
+        val ok = runCatching {
+            sm.registerListener(deviceAccelListener, accel, SensorManager.SENSOR_DELAY_GAME)
+        }.getOrDefault(false)
+        deviceAccelRegistered = ok
+    }
+
+    private fun stopDeviceAccelerometerFallback() {
+        if (!deviceAccelRegistered) return
+        deviceAccelRegistered = false
+        runCatching { sensorManager?.unregisterListener(deviceAccelListener) }
+    }
+
+    private fun processImuSample(
+        axG: Double,
+        ayG: Double,
+        azG: Double,
+        sampleNanos: Long,
+        nowMs: Long,
+        pose: KinematicPose?,
+        imuSource: String,
+    ) {
+        val cfg = settings.value.potholeAutoMap
+        val events = potholeAutoMapEngine.onImuSample(
+            accelXG = axG,
+            accelYG = ayG,
+            accelZG = azG,
+            sampleNanos = sampleNanos,
+            nowMs = nowMs,
+            pose = pose,
+            settings = cfg,
+            imuSourceLabel = imuSource,
+        )
+        handlePotholeEvents(events, nowMs, pose)
+    }
+
+    private fun processCommaImuSample(
+        axG: Double,
+        ayG: Double,
+        azG: Double,
+        sampleNanos: Long,
+        nowMs: Long,
+        pose: KinematicPose?,
+    ) {
+        val cfg = settings.value.potholeAutoMap
+        val events = potholeAutoMapEngine.onCommaImuSample(
+            accelXG = axG,
+            accelYG = ayG,
+            accelZG = azG,
+            sampleNanos = sampleNanos,
+            nowMs = nowMs,
+            pose = pose,
+            settings = cfg,
+        )
+        handlePotholeEvents(events, nowMs, pose)
+    }
+
+    private fun handlePotholeEvents(
+        events: List<com.openradar.core.engine.threat.PotholeEvent>,
+        nowMs: Long,
+        pose: KinematicPose?,
+    ) {
+        if (events.isNotEmpty() || (nowMs - lastPotholeUiPushMs) >= 200L) {
+            lastPotholeUiPushMs = nowMs
+            _potholeTelemetry.value = potholeAutoMapEngine.telemetrySnapshot(nowMs)
+        }
+        if (events.isNotEmpty()) {
+            val dbSnapshot = potholeAutoMapEngine.exportDatabase()
+            scope.launch(Dispatchers.IO) {
+                learnedPotholeStore.save(dbSnapshot)
+            }
+            for (ev in events) {
+                Log.i(
+                    "PotholeAutoMap",
+                    "${ev.kind}: id=${ev.pothole.id} @ ${ev.pothole.lat},${ev.pothole.lon} " +
+                        "vertG=${"%.2f".format(ev.measuredVertG)} hits=${ev.pothole.hitCount} " +
+                        "reopened=${ev.pothole.reopenedCount} clear=${ev.pothole.passClearCount}",
+                )
+            }
+            if (pose != null && events.any { it.kind != PotholeEventKind.CONFIRMED }) {
+                recomputeThreatFusion(pose.position, pose.bearingDeg, force = true)
             }
         }
     }

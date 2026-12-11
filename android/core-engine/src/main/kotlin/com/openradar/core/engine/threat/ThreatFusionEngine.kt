@@ -209,13 +209,15 @@ object ThreatFusionEngine {
             )
 
             val isOpposite = pathEval.isOpposite
+            val isLearnedPothole = cs.kind == ThreatKind.POTHOLE &&
+                cs.id.startsWith(PotholeAutoMapEngine.LEARNED_POTHOLE_ID_PREFIX)
             if (filters != null) {
-                if (cs.timestampMs > 0L && (nowMs - cs.timestampMs) > maxAgeMs) continue
+                if (!isLearnedPothole && cs.timestampMs > 0L && (nowMs - cs.timestampMs) > maxAgeMs) continue
                 val allowed = when (cs.kind) {
                     ThreatKind.POLICE -> filters.alertPolice && (!isOpposite || filters.alertPoliceOpposite)
                     ThreatKind.ACCIDENT -> filters.alertAccidents
                     ThreatKind.ANIMAL -> filters.alertAnimals
-                    ThreatKind.POTHOLE -> filters.alertPotholes
+                    ThreatKind.POTHOLE -> isLearnedPothole || filters.alertPotholes
                     ThreatKind.STOPPED_VEHICLE, ThreatKind.OBJECT_ON_ROAD, ThreatKind.HAZARD -> filters.alertHazards
                     ThreatKind.CAMERA -> filters.alertCameras
                     ThreatKind.ALPR -> filters.alertAlprCameras
@@ -227,12 +229,16 @@ object ThreatFusionEngine {
             val inPath = pathEval.inPathOfTravel
             // Keep off-path / parked alerts only as quiet nearby map markers; drop far behind-you clutter while moving
             if (!inPath && !parked && (abs(relBearing) > 105.0 || dist > 1.2 * MILE_TO_METERS)) continue
+            // Learned potholes on opposite side of divided roads should never alert
+            if (isLearnedPothole && isOpposite) continue
 
             val id = "cs_${cs.id}"
             val ack = id in acknowledgedIds
             val sev = when {
                 cs.kind == ThreatKind.POLICE && inPath && dist <= 1.2 * MILE_TO_METERS -> ThreatSeverity.HIGH
                 cs.kind == ThreatKind.POLICE && inPath -> ThreatSeverity.MEDIUM
+                isLearnedPothole && inPath && dist <= 350.0 && cs.confidence >= 3 -> ThreatSeverity.HIGH
+                isLearnedPothole && inPath && dist <= 650.0 -> ThreatSeverity.MEDIUM
                 cs.kind == ThreatKind.ACCIDENT && inPath && dist <= 1.0 * MILE_TO_METERS -> ThreatSeverity.MEDIUM
                 else -> ThreatSeverity.ADVISORY
             }
@@ -240,6 +246,8 @@ object ThreatFusionEngine {
                 cs.kind == ThreatKind.POLICE && inPath && dist <= 0.8 * MILE_TO_METERS -> 5
                 cs.kind == ThreatKind.POLICE && inPath && dist <= 2.0 * MILE_TO_METERS -> 4
                 cs.kind == ThreatKind.POLICE && inPath -> 3
+                isLearnedPothole && inPath && dist <= 350.0 -> 4
+                isLearnedPothole && inPath -> 3
                 cs.kind == ThreatKind.ACCIDENT && inPath -> 3
                 else -> (cs.confidence.coerceIn(1, 2))
             }
@@ -247,7 +255,11 @@ object ThreatFusionEngine {
             val sub = buildString {
                 append(baseSub)
                 if (isOpposite && cs.kind == ThreatKind.POLICE) append(" · Opp")
-                if (cs.confirmations > 0) append(" · ${cs.confirmations}👍")
+                if (isLearnedPothole) {
+                    append(" · ${cs.confirmations.coerceAtLeast(1)}×")
+                } else if (cs.confirmations > 0) {
+                    append(" · ${cs.confirmations}👍")
+                }
             }
             out.add(
                 MapThreat(

@@ -128,6 +128,7 @@ import com.openradar.core.engine.rally.RallyCopilotState
 import com.openradar.core.engine.settings.AudioStreamMode
 import com.openradar.core.engine.settings.BackButtonAction
 import com.openradar.core.engine.settings.DetectorDriverMode
+import com.openradar.core.engine.threat.PotholeSensitivity
 import com.openradar.core.engine.settings.DrivingMode
 import com.openradar.core.engine.settings.FrequencyRule
 import com.openradar.core.engine.settings.FrequencyRuleAction
@@ -955,8 +956,116 @@ private fun AlertsAndFiltersPane(
         ObsidianToggleRow("Animals / Roadkill", "Wildlife warnings on roadway", a.alertAnimals, Obsidian.Yellow) { on ->
             controller.updateSettings { it.copy(alerts = it.alerts.copy(alertAnimals = on)) }
         }
-        ObsidianToggleRow("Potholes", "Surface pothole reports", a.alertPotholes, Obsidian.Yellow) { on ->
+        ObsidianToggleRow("Potholes", "Crowdsourced Waze surface pothole reports", a.alertPotholes, Obsidian.Yellow) { on ->
             controller.updateSettings { it.copy(alerts = it.alerts.copy(alertPotholes = on)) }
+        }
+    }
+
+    val ph = settings.potholeAutoMap
+    val phTelemetry by controller.potholeTelemetry.collectAsState()
+    val imuLive = phTelemetry.imuSource != "STANDBY"
+    ObsidianCollapsibleCard(
+        title = "Pothole Auto-Mapping (IMU Memory)",
+        subtitle = "${phTelemetry.imuSource} · ${phTelemetry.activeCount} active · ${phTelemetry.repairedCount} fixed · ${phTelemetry.relearnedTotal} relearned",
+        accent = Obsidian.Amber,
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            ObsidianMetricTile(
+                label = "IMU Feed",
+                value = phTelemetry.imuSource,
+                modifier = Modifier.weight(1.3f),
+                valueColor = if (imuLive) Obsidian.Emerald else Obsidian.TextMuted,
+            )
+            ObsidianMetricTile(
+                label = "Live Vert G",
+                value = String.format(Locale.US, "%+.2fG", phTelemetry.liveVertG),
+                modifier = Modifier.weight(1f),
+                valueColor = if (kotlin.math.abs(phTelemetry.liveVertG) >= ph.sensitivity.triggerVertG) Obsidian.Crimson else Obsidian.Cyan,
+            )
+            ObsidianMetricTile(
+                label = "Active / Fixed",
+                value = "${phTelemetry.activeCount} / ${phTelemetry.repairedCount}",
+                modifier = Modifier.weight(1f),
+                valueColor = Obsidian.Amber,
+            )
+        }
+        if (phTelemetry.lastEventLabel.isNotBlank()) {
+            Text(
+                text = "Last event: ${phTelemetry.lastEventLabel}",
+                color = Obsidian.TextSecondary,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+            )
+        }
+        ObsidianToggleRow(
+            title = "Auto-Map Potholes (Permanent Memory)",
+            subtitle = "Detects sharp wheel impacts via 25 Hz RaceBox or device IMU and saves them permanently",
+            checked = ph.enabled,
+            accent = Obsidian.Amber,
+        ) { on ->
+            controller.updateSettings { it.copy(potholeAutoMap = it.potholeAutoMap.copy(enabled = on)) }
+        }
+        ObsidianChipSelector(
+            label = "Impact Sensitivity",
+            options = listOf(
+                PotholeSensitivity.HIGH to "High (0.42G)",
+                PotholeSensitivity.NORMAL to "Normal (0.56G)",
+                PotholeSensitivity.LOW to "Low (0.74G)",
+            ),
+            selected = ph.sensitivity,
+            accent = Obsidian.Amber,
+        ) { sens ->
+            controller.updateSettings { it.copy(potholeAutoMap = it.potholeAutoMap.copy(sensitivity = sens)) }
+        }
+        ObsidianToggleRow(
+            title = "Self-Healing & Relearning",
+            subtitle = "Archives pothole after smooth direct wheel-track passes; instantly relearns if hit again after repair",
+            checked = ph.autoRepairEnabled,
+            accent = Obsidian.Emerald,
+        ) { on ->
+            controller.updateSettings { it.copy(potholeAutoMap = it.potholeAutoMap.copy(autoRepairEnabled = on)) }
+        }
+        ObsidianSliderRow(
+            title = "Smooth Direct Passes to Mark Fixed",
+            subtitle = "Lane-change swerves around a pothole never clear it; relearned potholes require extra passes",
+            valueLabel = "${ph.clearPassesToRepair} passes",
+            value = ph.clearPassesToRepair.toFloat(),
+            range = 2f..6f,
+            accent = Obsidian.Emerald,
+        ) { v ->
+            controller.updateSettings { it.copy(potholeAutoMap = it.potholeAutoMap.copy(clearPassesToRepair = v.roundToInt())) }
+        }
+        ObsidianSliderRow(
+            title = "Minimum Speed Gate",
+            subtitle = "Ignores parked door slams and slow driveway bumps below this speed",
+            valueLabel = "${ph.minSpeedMph} mph",
+            value = ph.minSpeedMph.toFloat(),
+            range = 8f..25f,
+            accent = Obsidian.Amber,
+        ) { v ->
+            controller.updateSettings { it.copy(potholeAutoMap = it.potholeAutoMap.copy(minSpeedMph = v.roundToInt())) }
+        }
+        ObsidianToggleRow(
+            title = "Audio Warnings for Learned Potholes",
+            subtitle = "Speak/chime ahead of your mapped potholes (map & 3D AR pins remain visible when off)",
+            checked = ph.audioAlertsEnabled,
+            accent = Obsidian.Yellow,
+        ) { on ->
+            controller.updateSettings { it.copy(potholeAutoMap = it.potholeAutoMap.copy(audioAlertsEnabled = on)) }
+        }
+        if (phTelemetry.activeCount + phTelemetry.repairedCount > 0) {
+            OutlinedButton(
+                onClick = { controller.clearLearnedPotholes() },
+                border = BorderStroke(1.dp, Obsidian.Crimson.copy(alpha = 0.7f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = "Clear Saved Pothole Memory (${phTelemetry.activeCount + phTelemetry.repairedCount})",
+                    color = Obsidian.Crimson,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
         }
     }
 }

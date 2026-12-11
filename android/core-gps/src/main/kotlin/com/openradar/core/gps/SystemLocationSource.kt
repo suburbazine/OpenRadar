@@ -117,6 +117,11 @@ class SystemLocationSource(
         } else {
             SystemClock.elapsedRealtimeNanos()
         }
+        val extras = loc.extras
+        val hasImu = extras != null && extras.getBoolean("racebox_imu", false)
+        val gx = if (hasImu) extras!!.getFloat("racebox_gx", 0f).toDouble() else 0.0
+        val gy = if (hasImu) extras!!.getFloat("racebox_gy", 0f).toDouble() else 0.0
+        val gz = if (hasImu) extras!!.getFloat("racebox_gz", 0f).toDouble() else 0.0
         onFix(
             RawGpsFix(
                 source = GpsSourceKind.SYSTEM_GPS,
@@ -131,6 +136,10 @@ class SystemLocationSource(
                 altitudeM = if (loc.hasAltitude()) loc.altitude else 0.0,
                 elapsedRealtimeNanos = tsNanos,
                 fixValid = true,
+                hasImu = hasImu && gx.isFinite() && gy.isFinite() && gz.isFinite(),
+                accelXG = gx,
+                accelYG = gy,
+                accelZG = gz,
             ),
         )
     }

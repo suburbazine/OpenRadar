@@ -213,6 +213,10 @@ class RaceBoxBleClient(
                     altitudeM = rb.mslAltitudeM,
                     elapsedRealtimeNanos = nowNanos,
                     fixValid = rb.hasValidFix,
+                    hasImu = rb.gForceX.isFinite() && rb.gForceY.isFinite() && rb.gForceZ.isFinite(),
+                    accelXG = rb.gForceX,
+                    accelYG = rb.gForceY,
+                    accelZG = rb.gForceZ,
                 ),
             )
         }
