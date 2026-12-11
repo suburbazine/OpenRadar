@@ -118,17 +118,83 @@ class TboxAssistEngineTests {
 
         // Alternating RED <-> BLUE lightbar across frames -> MUST trigger emergencyVehicle!
         var triggered = false
-        for (i in 0 until 5) {
+        for (i in 0 until 6) {
             val col = if (i % 2 == 0) rgb(25, 80, 255) else rgb(250, 20, 25)
             val res = detector.analyzeArgb(frameWithLightbar(col), w, h, nowMs = 3_000L + i * 200L)
             if (res.emergencyVehicle) {
                 triggered = true
                 assertNotNull(res.emergencyBox)
-                assertTrue(res.emergencyConf >= 0.55f)
+                assertTrue(res.emergencyConf >= 0.58f)
                 break
             }
         }
         assertTrue("Alternating red/blue strobe must trigger emergencyVehicle", triggered)
+    }
+
+    @Test
+    fun emergencyStrobeDetector_rejectsStaticAndScrollingRedBlueGasSignsAndPwmRipple_catchesBlueOnlyStrobe() {
+        val w = 160
+        val h = 120
+
+        fun makeRedBlueSignFrame(x0: Int, redBoost: Int = 245, blueBoost: Int = 240): IntArray {
+            val px = IntArray(w * h) { rgb(22, 28, 38) }
+            // Top half blue logo + bottom half bright red LED price (e.g., Marathon gas sign / I-55 shield)
+            for (y in 44..52) {
+                for (x in x0..(x0 + 10).coerceAtMost(w - 1)) {
+                    px[y * w + x] = rgb(20, 75, blueBoost)
+                }
+            }
+            for (y in 53..60) {
+                for (x in x0..(x0 + 10).coerceAtMost(w - 1)) {
+                    px[y * w + x] = rgb(redBoost, 20, 25)
+                }
+            }
+            return px
+        }
+
+        // 1. Static Marathon-style red+blue sign across 10 frames -> MUST NEVER trigger
+        val det1 = EmergencyStrobeDetector()
+        for (i in 0 until 10) {
+            val res = det1.analyzeArgb(makeRedBlueSignFrame(x0 = 120), w, h, nowMs = 1_000L + i * 200L)
+            assertFalse("Static red+blue gas station sign must never trigger emergency", res.emergencyVehicle)
+        }
+
+        // 2. Static red+blue sign with 20% LED PWM brightness flicker -> MUST NEVER trigger
+        val det2 = EmergencyStrobeDetector()
+        for (i in 0 until 10) {
+            val rB = if (i % 2 == 0) 250 else 210
+            val bB = if (i % 2 == 0) 220 else 250
+            val res = det2.analyzeArgb(makeRedBlueSignFrame(x0 = 80, redBoost = rB, blueBoost = bB), w, h, nowMs = 1_000L + i * 200L)
+            assertFalse("Minor PWM ripple on steady red+blue sign must never trigger emergency", res.emergencyVehicle)
+        }
+
+        // 3. Passing red+blue sign scrolling horizontally across grid cells -> MUST NEVER trigger
+        val det3 = EmergencyStrobeDetector()
+        for (i in 0 until 10) {
+            val xPos = (40 + i * 10).coerceAtMost(w - 12)
+            val res = det3.analyzeArgb(makeRedBlueSignFrame(x0 = xPos), w, h, nowMs = 1_000L + i * 200L)
+            assertFalse("Scrolling roadside red+blue sign must never trigger emergency", res.emergencyVehicle)
+        }
+
+        // 4. Genuine flashing Blue-only state trooper strobe (ON -> OFF -> ON -> OFF -> ON) -> MUST trigger
+        val det4 = EmergencyStrobeDetector()
+        var blueTriggered = false
+        for (i in 0 until 8) {
+            val px = IntArray(w * h) { rgb(18, 22, 30) }
+            if (i % 2 == 0) {
+                for (y in 48..58) {
+                    for (x in 74..86) {
+                        px[y * w + x] = rgb(20, 75, 255)
+                    }
+                }
+            }
+            val res = det4.analyzeArgb(px, w, h, nowMs = 1_000L + i * 200L)
+            if (res.emergencyVehicle) {
+                blueTriggered = true
+                break
+            }
+        }
+        assertTrue("Flashing blue-only trooper strobe must trigger emergencyVehicle", blueTriggered)
     }
 
     @Test
