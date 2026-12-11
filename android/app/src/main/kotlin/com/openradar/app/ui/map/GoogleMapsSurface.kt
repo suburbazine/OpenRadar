@@ -26,6 +26,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.android.gms.maps.CameraUpdateFactory
 import com.google.android.gms.maps.GoogleMap
+import com.google.android.gms.maps.GoogleMapOptions
 import com.google.android.gms.maps.MapView
 import com.google.android.gms.maps.MapsInitializer
 import com.google.android.gms.maps.model.BitmapDescriptor
@@ -37,7 +38,7 @@ import com.google.android.gms.maps.model.Dash
 import com.google.android.gms.maps.model.Gap
 import com.google.android.gms.maps.model.JointType
 import com.google.android.gms.maps.model.LatLng
-import com.google.android.gms.maps.model.MapStyleOptions
+import com.google.android.gms.maps.model.MapColorScheme
 import com.google.android.gms.maps.model.Marker
 import com.google.android.gms.maps.model.MarkerOptions
 import com.google.android.gms.maps.model.Polyline
@@ -122,7 +123,9 @@ fun GoogleMapsSurface(
         runCatching {
             MapsInitializer.initialize(context.applicationContext, MapsInitializer.Renderer.LATEST) {}
         }
-        MapView(context).apply {
+        val initialScheme = if (engineState.darkTheme) MapColorScheme.DARK else MapColorScheme.LIGHT
+        val options = GoogleMapOptions().mapColorScheme(initialScheme)
+        MapView(context, options).apply {
             onCreate(Bundle())
             onStart()
             onResume()
@@ -157,27 +160,27 @@ fun GoogleMapsSurface(
         }
     }
 
-    // 1. Apply Tactical Night/Day JSON style, live Google Traffic layer, 3D Buildings, and Terrain
+    // 1. Apply native Google Maps SDK 20.1 MapColorScheme (DARK/LIGHT), live Traffic layer, and 3D Buildings.
+    // Always use MAP_TYPE_NORMAL (avoids Dynamite MAP_TYPE_TERRAIN dark-tile cache corruption on DARK->LIGHT switches)
+    // and cycle through MAP_TYPE_NONE when toggling theme to guarantee a clean tile pipeline flush.
     LaunchedEffect(
         googleMap,
         engineState.darkTheme,
         engineState.trafficOverlayEnabled,
-        engineState.terrainOverlayEnabled,
         engineState.buildings3dEnabled,
     ) {
         val map = googleMap ?: return@LaunchedEffect
         map.isTrafficEnabled = engineState.trafficOverlayEnabled
         map.isBuildingsEnabled = engineState.buildings3dEnabled
-        if (engineState.darkTheme) {
+        map.setMapStyle(null)
+        val targetScheme = if (engineState.darkTheme) MapColorScheme.DARK else MapColorScheme.LIGHT
+        if (overlayState.appliedColorScheme != targetScheme) {
+            overlayState.appliedColorScheme = targetScheme
+            map.mapType = GoogleMap.MAP_TYPE_NONE
+            map.mapColorScheme = targetScheme
             map.mapType = GoogleMap.MAP_TYPE_NORMAL
-            map.setMapStyle(MapStyleOptions(TACTICAL_NIGHT_MAP_STYLE_JSON))
-        } else {
-            map.mapType = if (engineState.terrainOverlayEnabled) {
-                GoogleMap.MAP_TYPE_TERRAIN
-            } else {
-                GoogleMap.MAP_TYPE_NORMAL
-            }
-            map.setMapStyle(MapStyleOptions(TACTICAL_DAY_MAP_STYLE_JSON))
+        } else if (map.mapType != GoogleMap.MAP_TYPE_NORMAL) {
+            map.mapType = GoogleMap.MAP_TYPE_NORMAL
         }
     }
 
@@ -607,6 +610,7 @@ private class GoogleHudOverlayState {
     val rangeCircles = mutableListOf<Circle>()
     val threatMarkers = HashMap<String, Marker>()
 
+    var appliedColorScheme: Int = -1
     var lastPuckSig = ""
     var lastRingsConfigSig = ""
     var lastRingsCenterSig = ""
@@ -817,28 +821,3 @@ private fun createCircularBadgeBitmap(fillColor: Int, sizePx: Int): Bitmap {
     c.drawCircle(r, r, (r - 4f).coerceAtLeast(3f), fill)
     return bmp
 }
-
-// High-contrast Motorsport Obsidian Night styling so live Google Traffic & Radar threats pop cleanly
-private const val TACTICAL_NIGHT_MAP_STYLE_JSON = """[
-  {"elementType":"geometry","stylers":[{"color":"#0b1322"}]},
-  {"elementType":"labels.text.stroke","stylers":[{"color":"#08101c"}]},
-  {"elementType":"labels.text.fill","stylers":[{"color":"#8ca2bf"}]},
-  {"featureType":"poi","stylers":[{"visibility":"off"}]},
-  {"featureType":"transit","stylers":[{"visibility":"off"}]},
-  {"featureType":"road","elementType":"geometry","stylers":[{"color":"#1b2a44"}]},
-  {"featureType":"road","elementType":"geometry.stroke","stylers":[{"color":"#0f192b"}]},
-  {"featureType":"road.arterial","elementType":"geometry","stylers":[{"color":"#243757"}]},
-  {"featureType":"road.highway","elementType":"geometry","stylers":[{"color":"#2f466e"}]},
-  {"featureType":"road.highway","elementType":"geometry.stroke","stylers":[{"color":"#14223a"}]},
-  {"featureType":"road.highway","elementType":"labels.text.fill","stylers":[{"color":"#d4e4f7"}]},
-  {"featureType":"water","elementType":"geometry","stylers":[{"color":"#050b16"}]},
-  {"featureType":"water","elementType":"labels.text.fill","stylers":[{"color":"#456082"}]}
-]"""
-
-// Clean high-visibility Day style with decluttered commercial POIs for clear highway & traffic readability
-private const val TACTICAL_DAY_MAP_STYLE_JSON = """[
-  {"featureType":"poi.business","stylers":[{"visibility":"off"}]},
-  {"featureType":"poi.attraction","stylers":[{"visibility":"off"}]},
-  {"featureType":"poi.place_of_worship","stylers":[{"visibility":"off"}]},
-  {"featureType":"transit.station.bus","stylers":[{"visibility":"off"}]}
-]"""
