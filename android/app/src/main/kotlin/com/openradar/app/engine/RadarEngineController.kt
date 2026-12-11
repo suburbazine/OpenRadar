@@ -697,6 +697,8 @@ class RadarEngineController(private val appContext: Context) {
                     query = trimmed,
                     near = pos,
                     apiKey = BuildConfig.GOOGLE_MAPS_API_KEY,
+                    androidPackage = appContext.packageName,
+                    androidCertSha1 = googleMapsCapability.signingCertSha1Hex,
                 )
                 if (googleRes.isSuccess && !googleRes.getOrNull().isNullOrEmpty()) {
                     googleRes
@@ -767,6 +769,8 @@ class RadarEngineController(private val appContext: Context) {
                     destinationSubtitle = subtitle,
                     apiKey = BuildConfig.GOOGLE_MAPS_API_KEY,
                     unitMetric = metric,
+                    androidPackage = appContext.packageName,
+                    androidCertSha1 = googleMapsCapability.signingCertSha1Hex,
                 )
             } else {
                 navigationRepository.fetchDrivingRoute(
@@ -1149,7 +1153,13 @@ class RadarEngineController(private val appContext: Context) {
         searchJob = scope.launch(Dispatchers.IO) {
             val bias = _engineState.value.pose?.position
             val best = if (isGoogleMapsEngineActive()) {
-                navigationRepository.searchPlacesGoogle(trimmed, bias, BuildConfig.GOOGLE_MAPS_API_KEY)
+                navigationRepository.searchPlacesGoogle(
+                    query = trimmed,
+                    near = bias,
+                    apiKey = BuildConfig.GOOGLE_MAPS_API_KEY,
+                    androidPackage = appContext.packageName,
+                    androidCertSha1 = googleMapsCapability.signingCertSha1Hex,
+                )
                     .getOrNull()?.firstOrNull()
                     ?: navigationRepository.searchPlaces(trimmed, bias).getOrNull()?.firstOrNull()
             } else {

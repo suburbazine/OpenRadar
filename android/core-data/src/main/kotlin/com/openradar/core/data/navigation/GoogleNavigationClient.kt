@@ -45,6 +45,8 @@ class GoogleNavigationClient(
         query: String,
         near: GeoPoint?,
         apiKey: String,
+        androidPackage: String? = null,
+        androidCertSha1: String? = null,
     ): Result<List<SearchPlaceResult>> = runCatching {
         val trimmed = query.trim()
         if (trimmed.length < 2) return@runCatching emptyList()
@@ -77,11 +79,16 @@ class GoogleNavigationClient(
             }
         }
 
-        val req = Request.Builder()
+        val reqBuilder = Request.Builder()
             .url(placesUrl)
             .header("Content-Type", "application/json")
             .header("X-Goog-Api-Key", key)
             .header("X-Goog-FieldMask", PLACES_FIELD_MASK)
+        androidPackage?.trim()?.takeIf { it.isNotEmpty() }?.let { reqBuilder.header("X-Android-Package", it) }
+        androidCertSha1?.replace(":", "")?.trim()?.uppercase(Locale.US)?.takeIf { it.isNotEmpty() }?.let {
+            reqBuilder.header("X-Android-Cert", it)
+        }
+        val req = reqBuilder
             .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
@@ -101,6 +108,8 @@ class GoogleNavigationClient(
         destinationSubtitle: String,
         apiKey: String,
         unitMetric: Boolean,
+        androidPackage: String? = null,
+        androidCertSha1: String? = null,
     ): Result<NavRoute> = runCatching {
         require(origin.isValid() && destination.isValid()) { "Origin or destination coordinates invalid" }
         val key = apiKey.trim()
@@ -153,11 +162,16 @@ class GoogleNavigationClient(
             )
         }
 
-        val req = Request.Builder()
+        val reqBuilder = Request.Builder()
             .url(routesUrl)
             .header("Content-Type", "application/json")
             .header("X-Goog-Api-Key", key)
             .header("X-Goog-FieldMask", ROUTES_FIELD_MASK)
+        androidPackage?.trim()?.takeIf { it.isNotEmpty() }?.let { reqBuilder.header("X-Android-Package", it) }
+        androidCertSha1?.replace(":", "")?.trim()?.uppercase(Locale.US)?.takeIf { it.isNotEmpty() }?.let {
+            reqBuilder.header("X-Android-Cert", it)
+        }
+        val req = reqBuilder
             .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
 

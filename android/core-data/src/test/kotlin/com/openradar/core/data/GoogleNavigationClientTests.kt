@@ -119,6 +119,8 @@ class GoogleNavigationClientTests {
     fun parsePlacesResponseJson_andHttpHeadersVerified() {
         var capturedApiKey: String? = null
         var capturedFieldMask: String? = null
+        var capturedAndroidPkg: String? = null
+        var capturedAndroidCert: String? = null
         var capturedBody: String? = null
 
         val mockResponseJson = """
@@ -139,6 +141,8 @@ class GoogleNavigationClientTests {
                 val req = chain.request()
                 capturedApiKey = req.header("X-Goog-Api-Key")
                 capturedFieldMask = req.header("X-Goog-FieldMask")
+                capturedAndroidPkg = req.header("X-Android-Package")
+                capturedAndroidCert = req.header("X-Android-Cert")
                 val buf = Buffer()
                 req.body?.writeTo(buf)
                 capturedBody = buf.readUtf8()
@@ -157,6 +161,8 @@ class GoogleNavigationClientTests {
             query = "Hocking Hills",
             near = GeoPoint(39.9612, -82.9988),
             apiKey = "TEST_KEY_123",
+            androidPackage = "com.openradar.app",
+            androidCertSha1 = "ce:db:e2:9d:09:49:d9:a4:94:1e:67:a8:2b:9c:05:c8:18:bf:c8:31",
         )
         assertTrue(res.isSuccess)
         val places = res.getOrThrow()
@@ -166,6 +172,8 @@ class GoogleNavigationClientTests {
         assertTrue((places[0].distanceMeters ?: 0.0) > 40_000.0)
 
         assertEquals("TEST_KEY_123", capturedApiKey)
+        assertEquals("com.openradar.app", capturedAndroidPkg)
+        assertEquals("CEDBE29D0949D9A4941E67A82B9C05C818BFC831", capturedAndroidCert)
         assertTrue(capturedFieldMask.orEmpty().contains("places.displayName"))
         assertTrue(capturedBody.orEmpty().contains("\"locationBias\""))
     }

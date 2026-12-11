@@ -41,7 +41,15 @@ class NavigationDataRepository(
         query: String,
         near: GeoPoint? = null,
         apiKey: String,
-    ): Result<List<SearchPlaceResult>> = googleClient.searchPlaces(query, near, apiKey)
+        androidPackage: String? = null,
+        androidCertSha1: String? = null,
+    ): Result<List<SearchPlaceResult>> = googleClient.searchPlaces(
+        query = query,
+        near = near,
+        apiKey = apiKey,
+        androidPackage = androidPackage,
+        androidCertSha1 = androidCertSha1,
+    )
 
     fun fetchGoogleDrivingRoute(
         origin: GeoPoint,
@@ -50,6 +58,8 @@ class NavigationDataRepository(
         destinationSubtitle: String = "",
         apiKey: String,
         unitMetric: Boolean = false,
+        androidPackage: String? = null,
+        androidCertSha1: String? = null,
     ): Result<NavRoute> {
         val result = googleClient.fetchDrivingRoute(
             origin = origin,
@@ -58,6 +68,8 @@ class NavigationDataRepository(
             destinationSubtitle = destinationSubtitle,
             apiKey = apiKey,
             unitMetric = unitMetric,
+            androidPackage = androidPackage,
+            androidCertSha1 = androidCertSha1,
         )
         result.getOrNull()?.let { saveCachedRoute(it) }
         return result

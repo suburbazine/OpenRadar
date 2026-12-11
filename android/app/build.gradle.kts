@@ -8,8 +8,19 @@ plugins {
 }
 
 fun resolveGoogleMapsApiKey(): String {
+    // Explicit override (for personal/local builds ONLY — never set in public release builds!)
     System.getenv("OPENRADAR_GOOGLE_MAPS_API_KEY")?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
-    System.getenv("MAPS_API_KEY")?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+
+    val includePrivate = (project.findProperty("includePrivateGoogleMapsKey") as String?)
+        ?.equals("true", ignoreCase = true) == true ||
+        System.getenv("OPENRADAR_INCLUDE_PRIVATE_MAPS_KEY")?.trim() == "1"
+
+    if (includePrivate) {
+        val homeKeyFile = File(System.getProperty("user.home"), ".openradar/google-maps-api-key.txt")
+        if (homeKeyFile.exists()) {
+            homeKeyFile.readText().trim().takeIf { it.isNotEmpty() }?.let { return it }
+        }
+    }
 
     val localPropsFile = rootProject.file("local.properties")
     if (localPropsFile.exists()) {
@@ -18,10 +29,7 @@ fun resolveGoogleMapsApiKey(): String {
         props.getProperty("MAPS_API_KEY")?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
     }
 
-    val homeKeyFile = File(System.getProperty("user.home"), ".openradar/google-maps-api-key.txt")
-    if (homeKeyFile.exists()) {
-        homeKeyFile.readText().trim().takeIf { it.isNotEmpty() }?.let { return it }
-    }
+    // Default keyless for public/distributed APKs so private keys can never leak
     return ""
 }
 
