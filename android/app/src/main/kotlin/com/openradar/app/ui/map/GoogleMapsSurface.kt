@@ -9,6 +9,12 @@ import android.graphics.Path
 import android.graphics.Rect
 import android.os.Bundle
 import android.view.Choreographer
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -18,8 +24,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color as ComposeColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -58,6 +66,7 @@ import com.openradar.core.engine.rally.RallyCallout
 import com.openradar.core.engine.rally.RallyCalloutCategory
 import com.openradar.core.engine.rally.RallyPacenoteEngine
 import com.openradar.core.engine.rally.RallySignKind
+import com.openradar.core.engine.viewport.HudLayoutMode
 import com.openradar.core.engine.viewport.HudLayoutSpec
 import com.openradar.core.engine.viewport.SafeInsetsPx
 import com.openradar.core.engine.viewport.ViewportCameraConfig
@@ -106,6 +115,17 @@ fun GoogleMapsSurface(
 
     val latestState by rememberUpdatedState(engineState)
     val latestLayout by rememberUpdatedState(layoutSpec)
+    // Shift the Google MapView start edge behind the left rail in SIDE_RAIL_LEFT mode so
+    // innerLeft == innerRight and the 3D camera frustum's vanishing point sits dead-center
+    // over the car puck (eliminating Google Maps' asymmetric setPadding counterclockwise skew!).
+    val mapViewStartOffsetDp = remember(layoutSpec) {
+        if (layoutSpec.mode == HudLayoutMode.SIDE_RAIL_LEFT) {
+            (layoutSpec.leftInsetDp - layoutSpec.rightInsetDp).coerceAtLeast(0f)
+        } else {
+            0f
+        }
+    }
+    val latestViewStartOffsetDp by rememberUpdatedState(mapViewStartOffsetDp)
     val latestZoomDelta by rememberUpdatedState(manualZoomDelta)
     val latestMapTilt by rememberUpdatedState(mapTiltDeg)
     val latestZoomBias by rememberUpdatedState(zoomBias)
@@ -499,8 +519,9 @@ fun GoogleMapsSurface(
 
                     // 6e. True Visible-Viewport Camera Lockstep
                     if (!freePanMode && mapView.width > 0 && mapView.height > 0) {
+                        val innerLeftDp = (layout.leftInsetDp - latestViewStartOffsetDp).coerceAtLeast(0f)
                         val insetsPx = SafeInsetsPx(
-                            left = layout.leftInsetDp * density,
+                            left = innerLeftDp * density,
                             top = layout.topInsetDp * density,
                             right = layout.rightInsetDp * density,
                             bottom = layout.bottomInsetDp * density,
@@ -516,20 +537,30 @@ fun GoogleMapsSurface(
                             config = ViewportCameraConfig(tiltDeg = googleTiltCap),
                         )
 
-                        // Google Maps uses 256dp world scale vs MapLibre's 512dp -> +1.0 zoom matches exact meters/dp.
-                        // At low/city speeds (<= 20 mph, tapering smoothly to 0 by 50 mph), zoom closer into Google's
-                        // >= 16.0 3D-building extrusion range while keeping full 2-mile radar lookahead at highway speeds.
-                        val city3dBoost = if (state.buildings3dEnabled) {
-                            val cityFrac = 1.0 - ((pose.speedMph - 20.0) / 30.0).coerceIn(0.0, 1.0)
-                            1.9 * cityFrac
-                        } else {
-                            0.0
+                        // Google Maps SDK for Android enforces two strict zoom thresholds:
+                        //  1) Full 67.5 deg deep 3D cockpit tilt requires googleZoom >= 15.5 (below 15.5, Google clamps tilt down to 45 deg).
+                        //  2) Extruded 3D buildings only render when googleZoom >= 16.0.
+                        // Compute a speed-adaptive Google auto-zoom that preserves deep 67.5 deg tilt and continuous
+                        // 3D buildings from city (17.0) through highway (16.05), while manual +/- zoom always overrides freely.
+                        val baseGoogleZoom = baseSolved.zoom + 1.0
+                        val targetAutoGoogleZoom = when {
+                            state.buildings3dEnabled -> {
+                                val speedFrac = ((pose.speedMph - 25.0) / 50.0).coerceIn(0.0, 1.0)
+                                val desired3dZoom = 17.0 - (0.95 * speedFrac) // 17.0 city -> 16.05 highway (>=16.0 for 3D + 67.5 deg tilt)
+                                maxOf(baseGoogleZoom, desired3dZoom)
+                            }
+                            googleTiltCap >= 52.0 -> {
+                                // Keep googleZoom >= 15.6 so Google Maps never flattens user's deep cockpit tilt
+                                maxOf(baseGoogleZoom, 15.6)
+                            }
+                            else -> baseGoogleZoom
                         }
-                        val totalExtraZoom = city3dBoost + effectiveZoomDelta
-                        // Re-solve camera target at the final zoom so forward look-ahead shift stays proportional
+                        val desiredGoogleZoom = (targetAutoGoogleZoom + effectiveZoomDelta).coerceIn(11.5, 19.5)
+                        val desiredMapLibreZoom = (desiredGoogleZoom - 1.0).coerceIn(10.5, 18.5)
+
+                        // Re-solve camera target at the exact final zoom so forward look-ahead shift stays proportional
                         // and the car puck remains locked at ~68% down the unobstructed viewport at every zoom!
-                        val solved = if (abs(totalExtraZoom) > 0.02) {
-                            val desiredMapLibreZoom = (baseSolved.zoom + totalExtraZoom).coerceIn(10.5, 18.5)
+                        val solved = if (abs(desiredMapLibreZoom - baseSolved.zoom) > 0.02) {
                             ViewportCenteringSolver.solveCamera(
                                 viewportWidthPx = mapView.width.toDouble(),
                                 viewportHeightPx = mapView.height.toDouble(),
@@ -579,42 +610,61 @@ fun GoogleMapsSurface(
         }
     }
 
-    AndroidView(
-        factory = {
-            mapView.getMapAsync { map ->
-                map.uiSettings.apply {
-                    isCompassEnabled = false
-                    isMyLocationButtonEnabled = false
-                    isMapToolbarEnabled = false
-                    isZoomControlsEnabled = false
-                    isRotateGesturesEnabled = true
-                    isTiltGesturesEnabled = true
-                    isIndoorLevelPickerEnabled = false
-                }
-                map.setOnCameraMoveStartedListener { reason ->
-                    if (reason == GoogleMap.OnCameraMoveStartedListener.REASON_GESTURE) {
-                        freePanMode = true
-                        lastUserGestureMs = System.currentTimeMillis()
-                        onFreePanChanged(true)
+    Box(modifier = modifier) {
+        AndroidView(
+            factory = {
+                mapView.getMapAsync { map ->
+                    map.uiSettings.apply {
+                        isCompassEnabled = false
+                        isMyLocationButtonEnabled = false
+                        isMapToolbarEnabled = false
+                        isZoomControlsEnabled = false
+                        isRotateGesturesEnabled = true
+                        isTiltGesturesEnabled = true
+                        isIndoorLevelPickerEnabled = false
                     }
+                    map.setOnCameraMoveStartedListener { reason ->
+                        if (reason == GoogleMap.OnCameraMoveStartedListener.REASON_GESTURE) {
+                            freePanMode = true
+                            lastUserGestureMs = System.currentTimeMillis()
+                            onFreePanChanged(true)
+                        }
+                    }
+                    map.setOnMapLongClickListener { latLng ->
+                        latestOnMapLongPress(GeoPoint(latLng.latitude, latLng.longitude))
+                    }
+                    map.moveCamera(
+                        CameraUpdateFactory.newCameraPosition(
+                            CameraPosition.Builder()
+                                .target(LatLng(39.8283, -98.5795))
+                                .zoom(5.2f)
+                                .build(),
+                        ),
+                    )
+                    googleMap = map
                 }
-                map.setOnMapLongClickListener { latLng ->
-                    latestOnMapLongPress(GeoPoint(latLng.latitude, latLng.longitude))
-                }
-                map.moveCamera(
-                    CameraUpdateFactory.newCameraPosition(
-                        CameraPosition.Builder()
-                            .target(LatLng(39.8283, -98.5795))
-                            .zoom(5.2f)
-                            .build(),
-                    ),
-                )
-                googleMap = map
+                mapView
+            },
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(start = mapViewStartOffsetDp.dp),
+        )
+        if (mapViewStartOffsetDp > 0f) {
+            // Mask the strip of MapView tucked behind the left tactical rail (or AR split pane)
+            // so the translucent rail sees a seamless uniform cockpit backdrop with zero vertical seam.
+            val railBackdropWidthDp = if (layoutSpec.leftInsetDp > layoutSpec.railWidthDp + 10f) {
+                (layoutSpec.leftInsetDp - 6f).coerceAtLeast(0f)
+            } else {
+                (layoutSpec.railWidthDp + 4f).coerceAtLeast(0f)
             }
-            mapView
-        },
-        modifier = modifier,
-    )
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .width(railBackdropWidthDp.dp)
+                    .background(ComposeColor.Black),
+            )
+        }
+    }
 }
 
 private class GoogleHudOverlayState {
