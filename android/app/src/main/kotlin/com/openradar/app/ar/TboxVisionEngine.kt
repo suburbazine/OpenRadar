@@ -250,17 +250,35 @@ class TboxVisionEngine(
 
         val w = bitmap.width
         val h = bitmap.height
-        val scanLeft = (totalOcrRuns % 3L) == 2L
+        val slot = totalOcrRuns.toInt()
+        val scanLeft = (slot and 3) == 3
         val rx0 = (w * (if (scanLeft) 0.02f else 0.38f)).toInt().coerceIn(0, w - 16)
         val ry0 = (h * 0.10f).toInt().coerceIn(0, h - 16)
         val rw = (w * (if (scanLeft) 0.50f else 0.60f)).toInt().coerceIn(16, w - rx0)
         val rh = (h * 0.56f).toInt().coerceIn(16, h - ry0)
-        val cropped = runCatching { Bitmap.createBitmap(bitmap, rx0, ry0, rw, rh) }.getOrNull()
-        if (cropped == null) {
+        val roiPixels = IntArray(rw * rh)
+        val ok = runCatching {
+            bitmap.getPixels(roiPixels, 0, rw, rx0, ry0, rw, rh)
+            true
+        }.getOrDefault(false)
+        if (!ok) {
             ocrBusy.set(false)
             return
         }
-        runSignRecognizer(recognizer, cropped, nowMs)
+        val (stats, mode) = com.openradar.core.engine.ar.SignOcrToneMapper.applyToArgbInPlace(roiPixels, rw, rh, slot)
+        if ((nowMs - lastDiagLogMs) >= 14_500L) {
+            Log.i(
+                "SignOcrTone",
+                "mode=$mode mean=${stats.meanLuma} p95=${stats.p95Luma} max=${stats.maxLuma} " +
+                    "roi=${rw}x${rh} side=${if (scanLeft) "L" else "R"} src=ar_bmp",
+            )
+        }
+        val enhanced = runCatching { Bitmap.createBitmap(roiPixels, rw, rh, Bitmap.Config.ARGB_8888) }.getOrNull()
+        if (enhanced == null) {
+            ocrBusy.set(false)
+            return
+        }
+        runSignRecognizer(recognizer, enhanced, nowMs)
     }
 
     private fun runSignRecognizer(recognizer: TextRecognizer, bmp: Bitmap, submittedAtMs: Long) {
@@ -734,6 +752,7 @@ class TboxVisionEngine(
         for (row in 0 until rh) {
             System.arraycopy(argb, (ry0 + row) * width + rx0, roiPixels, row * rw, rw)
         }
+        com.openradar.core.engine.ar.SignOcrToneMapper.applyToArgbInPlace(roiPixels, rw, rh, totalOcrRuns.toInt())
         val bmp = Bitmap.createBitmap(roiPixels, rw, rh, Bitmap.Config.ARGB_8888)
         totalOcrRuns++
         runSignRecognizer(recognizer, bmp, nowMs)

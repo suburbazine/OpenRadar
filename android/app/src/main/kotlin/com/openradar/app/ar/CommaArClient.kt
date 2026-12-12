@@ -17,6 +17,7 @@ import com.openradar.core.engine.ar.CommaArLinkState
 import com.openradar.core.engine.ar.CommaArSettings
 import com.openradar.core.engine.ar.CommaArTelemetry
 import com.openradar.core.engine.ar.CommaArVideoFrameHeader
+import com.openradar.core.engine.ar.SignOcrToneMapper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -126,6 +127,8 @@ class CommaArClient(
     private var lastVisionEmitMs: Long = 0L
     private var lastSignOcrEmitMs: Long = 0L
     private var signOcrSlotIndex: Int = 0
+    private val signLumaHistScratch: IntArray = IntArray(256)
+    private var lastSignToneLogMs: Long = 0L
     private var headlessFramesEmitted: Long = 0L
     private var loggedNullOutputImage: Boolean = false
     private var mediaCodec: MediaCodec? = null
@@ -714,9 +717,9 @@ class CommaArClient(
                                         }
                                         if (wantSignOcr) {
                                             lastSignOcrEmitMs = nowMs
-                                            val scanLeft = (signOcrSlotIndex % 3) == 2
-                                            signOcrSlotIndex++
-                                            val dims = extractNativeSignOcrLuma(outImg, signOcrScratch, scanLeft)
+                                            val slot = signOcrSlotIndex++
+                                            val scanLeft = (slot and 3) == 3
+                                            val dims = extractNativeSignOcrLuma(outImg, signOcrScratch, scanLeft, slot, nowMs)
                                             if (dims != null) {
                                                 val (rw, rh) = dims
                                                 onVisionSignOcrArgb?.invoke(signOcrScratch, rw, rh, wallNow)
@@ -767,13 +770,16 @@ class CommaArClient(
 
     /**
      * Extracts a 1:1 native-resolution monochrome (Y luma plane) sign ROI directly from the
-     * decoded 1344x760 HEVC frame with headlight-tuned contrast stretching (<0.6 ms, zero alloc).
-     * Alternates right-shoulder/overhead (primary) and left-median/overhead zones.
+     * decoded 1344x760 HEVC frame with auto night shadow-lift / headlight glare-recovery LUTs
+     * (<0.7 ms, zero per-frame allocations).
+     * Alternates right-shoulder/overhead (75%) and left-median/overhead (25%) zones.
      */
     private fun extractNativeSignOcrLuma(
         image: Image,
         outArgb: IntArray,
         scanLeftSide: Boolean,
+        slotIndex: Int,
+        nowMs: Long,
     ): Pair<Int, Int>? {
         val planes = image.planes
         if (planes.isEmpty()) return null
@@ -808,6 +814,43 @@ class CommaArClient(
         val yPixStride = yPlane.pixelStride
         val yLimit = yBuf.limit()
 
+        // Coarse stride-16 luma probe (~1,250 samples, <0.03 ms) to pick night shadow-lift vs glare-recovery LUT
+        signLumaHistScratch.fill(0)
+        var sum = 0L
+        var count = 0
+        var maxY = 0
+        var probeY = 0
+        while (probeY < dstH) {
+            val sy = ry0 + probeY * step
+            val rowBase = yOffset + sy * yRowStride
+            var probeX = 0
+            while (probeX < dstW) {
+                val sx = rx0 + probeX * step
+                val pos = rowBase + sx * yPixStride
+                if (pos < yLimit) {
+                    val luma = yBuf.get(pos).toInt() and 0xFF
+                    signLumaHistScratch[luma]++
+                    sum += luma
+                    if (luma > maxY) maxY = luma
+                    count++
+                }
+                probeX += 16
+            }
+            probeY += 16
+        }
+        val stats = SignOcrToneMapper.finalizeHistogram(signLumaHistScratch, sum, count, maxY)
+        val mode = SignOcrToneMapper.selectMode(stats, slotIndex)
+        val lut = SignOcrToneMapper.lutFor(mode)
+
+        if (lastSignToneLogMs == 0L || (nowMs - lastSignToneLogMs) >= 15_000L) {
+            lastSignToneLogMs = nowMs
+            Log.i(
+                "SignOcrTone",
+                "mode=$mode mean=${stats.meanLuma} p95=${stats.p95Luma} max=${stats.maxLuma} " +
+                    "roi=${dstW}x${dstH} side=${if (scanLeftSide) "L" else "R"} src=hevc_y",
+            )
+        }
+
         var outIdx = 0
         for (dy in 0 until dstH) {
             val sy = ry0 + dy * step
@@ -816,7 +859,7 @@ class CommaArClient(
                 val sx = rx0 + dx * step
                 val pos = rowBase + sx * yPixStride
                 val luma = if (pos < yLimit) (yBuf.get(pos).toInt() and 0xFF) else 0
-                outArgb[outIdx++] = SIGN_CONTRAST_LUT[luma]
+                outArgb[outIdx++] = lut[luma]
             }
         }
         return dstW to dstH
@@ -1038,11 +1081,5 @@ class CommaArClient(
         private const val SIGN_OCR_MIN_INTERVAL_MS = 320L // ~3.1 Hz native-res highway sign OCR
         private const val SIGN_OCR_MAX_W = 800
         private const val SIGN_OCR_MAX_H = 440
-
-        // Night-headlight & daylight contrast-stretch ARGB grayscale LUT for crisp retro-reflective sign OCR
-        private val SIGN_CONTRAST_LUT: IntArray = IntArray(256) { y ->
-            val v = (((y - 20) * 255) / 210).coerceIn(0, 255)
-            (0xFF shl 24) or (v shl 16) or (v shl 8) or v
-        }
     }
 }
