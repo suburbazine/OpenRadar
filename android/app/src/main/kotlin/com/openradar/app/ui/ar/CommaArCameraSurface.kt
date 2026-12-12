@@ -315,19 +315,24 @@ fun CommaArCameraSurface(
             arSettings,
             alertFilters,
         ) {
-            ArSceneBuilder.build(
-                camera = cameraModel,
-                viewport = viewport,
-                telemetry = activeTelemetry,
-                egoPos = egoPose?.position,
-                egoBearingDeg = egoPose?.bearingDeg,
-                egoAltM = egoPose?.altitudeM,
-                navState = navigationState,
-                threats = engineState.activeThreats,
-                aircraft = aircraftTracks,
-                settings = arSettings,
-                alertFilters = alertFilters,
-            )
+            runCatching {
+                ArSceneBuilder.build(
+                    camera = cameraModel,
+                    viewport = viewport,
+                    telemetry = activeTelemetry,
+                    egoPos = egoPose?.position,
+                    egoBearingDeg = egoPose?.bearingDeg,
+                    egoAltM = egoPose?.altitudeM,
+                    navState = navigationState,
+                    threats = engineState.activeThreats,
+                    aircraft = aircraftTracks,
+                    settings = arSettings,
+                    alertFilters = alertFilters,
+                )
+            }.getOrElse { err ->
+                android.util.Log.e("CommaArSurface", "AR scene projection fallback: ${err.message}", err)
+                ArRenderScene(viewport = viewport, horizonY = viewport.heightPx * 0.5f)
+            }
         }
 
         val textPaint = remember {

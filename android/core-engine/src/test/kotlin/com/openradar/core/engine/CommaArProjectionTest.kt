@@ -927,4 +927,93 @@ class CommaArProjectionTest {
             badge.screenPoint!!.depthMeters < 22f,
         )
     }
+
+    @Test
+    fun stoppedShortPlannerPathWithActiveNavigationNeverCrashesCoerceIn() {
+        val camera = ArCameraModel(camWidth = 1344, camHeight = 760, focalPx = 425.25)
+        val viewport = ArViewport(1280f, 720f)
+        val ego = GeoPoint(33.4450, -88.8180)
+
+        // Reproduce live Tbox crash: parked/stopped C4 modelV2 planner path only 1.055 m long
+        // while active navigation has an imminent right turn right outside the parking lot!
+        val telemetry = CommaArTelemetry(
+            cam = "wide",
+            camWidth = 1344,
+            camHeight = 760,
+            focalPx = 425.25,
+            camHeightM = 1.22,
+            vEgoMps = 0.0,
+            gpsValid = true,
+            gpsLat = ego.lat,
+            gpsLon = ego.lon,
+            gpsBearingDeg = 0.0,
+            path = listOf(
+                listOf(0.0, 0.0, 1.22),
+                listOf(0.35, 0.0, 1.22),
+                listOf(0.70, 0.0, 1.22),
+                listOf(1.055, 0.0, 1.22),
+            ),
+        )
+
+        val turnPt = ego.offsetBy(15.0, 0.0)
+        val afterTurn = turnPt.offsetBy(60.0, 90.0)
+        val route = NavRoute(
+            id = "stopped-short-planner",
+            destinationName = "619 Oakwood Dr",
+            destination = afterTurn,
+            geometry = listOf(ego, turnPt, afterTurn),
+            steps = listOf(
+                NavStep(0, NavManeuverType.RIGHT, "Turn right onto Old Hwy 25", "Old Hwy 25", 15.0, 4.0, turnPt, 1),
+                NavStep(1, NavManeuverType.ARRIVE, "Arrive", "619 Oakwood Dr", 0.0, 0.0, afterTurn, 2),
+            ),
+            totalDistanceMeters = 75.0,
+            totalDurationSeconds = 12.0,
+        )
+        val navState = ActiveNavigationState(
+            route = route,
+            currentStepIndex = 0,
+            currentStep = route.steps[0],
+            distanceToManeuverMeters = 15.0,
+            remainingRouteMeters = 75.0,
+            remainingDurationSeconds = 12.0,
+        )
+
+        val scene = ArSceneBuilder.build(
+            camera = camera,
+            viewport = viewport,
+            telemetry = telemetry,
+            egoPos = ego,
+            egoBearingDeg = 0.0,
+            egoAltM = 100.0,
+            navState = navState,
+            settings = CommaArSettings(),
+        )
+
+        // Falls back cleanly to GPS route spine without throwing IllegalArgumentException
+        assertFalse("Short 1.055 m stopped planner stub should not force planner lock", scene.navCarpetLockedToPlanner)
+        assertTrue("Fallback GPS nav carpet should still project cleanly", scene.navCarpetLeft.isNotEmpty())
+        assertNotNull("Upcoming turn marker should still render cleanly", scene.navTurnArrow)
+
+        // Also test short-but-valid 7 m creeping planner with an 8 m imminent turn & 16 m lead car
+        val creepingScene = ArSceneBuilder.build(
+            camera = camera,
+            viewport = viewport,
+            telemetry = telemetry.copy(
+                vEgoMps = 3.0,
+                path = listOf(
+                    listOf(0.0, 0.0, 1.22),
+                    listOf(2.5, 0.0, 1.22),
+                    listOf(5.0, 0.0, 1.22),
+                    listOf(7.0, 0.0, 1.22),
+                ),
+                leads = listOf(CommaArLead(dRel = 16.0, yRel = 0.1, vRel = 0.0, prob = 0.95, radar = true)),
+            ),
+            egoPos = ego,
+            egoBearingDeg = 0.0,
+            egoAltM = 100.0,
+            navState = navState.copy(distanceToManeuverMeters = 8.0),
+            settings = CommaArSettings(),
+        )
+        assertNotNull(creepingScene)
+    }
 }

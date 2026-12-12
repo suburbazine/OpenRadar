@@ -948,8 +948,11 @@ object ArSceneBuilder {
             )
         }
 
-        // GPS-only fallback when C4 planner path is unavailable
-        if (plannerPts.size < 2) {
+        // GPS-only fallback when C4 planner path is unavailable or too short (e.g. parked / stopped at 0 mph)
+        val hasUsablePlanner = plannerPts.size >= 2 &&
+            plannerPts.last().xFwd >= 5.0 &&
+            (plannerPts.last().xFwd - plannerPts.first().xFwd) >= 2.0
+        if (!hasUsablePlanner) {
             val fallback = ArrayList<NavSpineSample>(gpsCarPts.size)
             var arc = 0.0
             for (i in gpsCarPts.indices) {
@@ -1093,7 +1096,10 @@ object ArSceneBuilder {
         }
 
         // 3B. Locked inside C4 planner up to blendStartX, then smoothly peeling out along the diverging route
-        val blendStartX = (divergeX - 12.0).coerceIn(planMinX.coerceAtLeast(4.0), planMaxX)
+        val safePlanMin = min(planMinX, planMaxX)
+        val safePlanMax = max(planMinX, planMaxX)
+        val blendMin = min(safePlanMin.coerceAtLeast(4.0), safePlanMax)
+        val blendStartX = safeCoerceIn(divergeX - 12.0, blendMin, safePlanMax)
         val blendSpanM = 16.0
         val out = ArrayList<NavSpineSample>(gpsCarPts.size + plannerPts.size)
         val lockedPrefix = densifyPlannerSegment(plannerPts, planMinX, blendStartX, maxStepM = 3.5)
@@ -1129,7 +1135,7 @@ object ArSceneBuilder {
                 (yPlan + (yTarget - yPlan) * smooth) to zPlan
             } else {
                 val yTarget = (pt.yRight - nearBiasY) - spliceDeltaY * (1.0 - smooth)
-                val zRoad = samplePathZ(rawPath, pt.xFwd.coerceIn(planMinX, planMaxX), defaultZ = camHeightM)
+                val zRoad = samplePathZ(rawPath, safeCoerceIn(pt.xFwd, safePlanMin, safePlanMax), defaultZ = camHeightM)
                 yTarget to zRoad
             }
 
@@ -1321,7 +1327,7 @@ object ArSceneBuilder {
                 val wx = anchor.xFwd + anchor.tx * sFwd + rightNx * uRight
                 val wy = anchor.yRight + anchor.ty * sFwd + rightNy * uRight
                 val wz = if (rawPath.size >= 2) {
-                    samplePathZ(rawPath, wx.coerceIn(spine.plannerMinX, spine.plannerMaxX), anchor.zDown)
+                    samplePathZ(rawPath, safeCoerceIn(wx, spine.plannerMinX, spine.plannerMaxX), anchor.zDown)
                 } else {
                     anchor.zDown
                 }
@@ -1339,7 +1345,7 @@ object ArSceneBuilder {
                 val wx = anchor.xFwd + anchor.tx * sFwd + rightNx * uRight
                 val wy = anchor.yRight + anchor.ty * sFwd + rightNy * uRight
                 val wz = if (rawPath.size >= 2) {
-                    samplePathZ(rawPath, wx.coerceIn(spine.plannerMinX, spine.plannerMaxX), anchor.zDown)
+                    samplePathZ(rawPath, safeCoerceIn(wx, spine.plannerMinX, spine.plannerMaxX), anchor.zDown)
                 } else {
                     anchor.zDown
                 }
@@ -1499,12 +1505,13 @@ object ArSceneBuilder {
         if (spine != null && spine.lockedToPlanner && spine.samples.size >= 2 && !midTurnOffScreen) {
             val spineMin = spine.samples.first().arcMeters
             val spineMax = spine.samples.last().arcMeters
-            val maxVisibleAnchor = spineMax.coerceAtMost(85.0)
+            val maxVisibleAnchor = max(spineMin, spineMax.coerceAtMost(85.0))
+            val minNearAnchor = min(spineMin.coerceAtLeast(12.0), maxVisibleAnchor)
             var anchorArc = if (distM <= maxVisibleAnchor) {
-                distM.coerceIn(spineMin.coerceAtLeast(12.0), maxVisibleAnchor)
+                safeCoerceIn(distM, minNearAnchor, maxVisibleAnchor)
             } else {
                 // Sit comfortably inside the upper visible section of the C4 planner ribbon
-                (spine.plannerMaxX * 0.65).coerceIn(18.0, 48.0).coerceIn(spineMin, maxVisibleAnchor)
+                safeCoerceIn(safeCoerceIn(spine.plannerMaxX * 0.65, 18.0, 48.0), spineMin, maxVisibleAnchor)
             }
 
             // Avoid overlapping an in-lane lead vehicle bracket — slide cleanly onto open asphalt in front of it
@@ -1512,7 +1519,8 @@ object ArSceneBuilder {
                 .filter { it.dRel.isFinite() && it.yRel.isFinite() && abs(it.yRel) < 1.5 && it.dRel in 10.0..(anchorArc + 10.0) }
                 .minByOrNull { it.dRel }
             if (inLaneLead != null && inLaneLead.dRel > 14.0) {
-                anchorArc = (inLaneLead.dRel * 0.56).coerceIn(spineMin.coerceAtLeast(9.0), anchorArc)
+                val minLeadAnchor = min(spineMin.coerceAtLeast(9.0), anchorArc)
+                anchorArc = safeCoerceIn(inLaneLead.dRel * 0.56, minLeadAnchor, anchorArc)
             }
 
             val anchorSample = sampleSpineAtArc(spine, anchorArc)
@@ -1826,6 +1834,13 @@ object ArSceneBuilder {
             acc += segLen
         }
         return points.last()
+    }
+
+    private fun safeCoerceIn(value: Double, a: Double, b: Double): Double {
+        val lo = min(a, b)
+        val hi = max(a, b)
+        if (!value.isFinite()) return lo
+        return value.coerceIn(lo, hi)
     }
 
     private fun isWithinClip(
