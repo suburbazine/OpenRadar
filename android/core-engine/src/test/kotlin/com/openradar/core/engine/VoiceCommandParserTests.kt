@@ -64,6 +64,9 @@ class VoiceCommandParserTests {
 
         assertEquals(VoiceCommand.NavigateTo("Tail of the Dragon"), VoiceCommandParser.parse("navigate to Tail of the Dragon"))
         assertEquals(VoiceCommand.NavigateTo("Columbus Airport"), VoiceCommandParser.parse("take me to Columbus Airport"))
+        assertEquals(VoiceCommand.NavigateTo("619 Oakwood Dr Starkville"), VoiceCommandParser.parse("navigate 2 619 Oakwood Dr Starkville"))
+        assertEquals(VoiceCommand.NavigateTo("619 Oakwood Dr"), VoiceCommandParser.parse("navigate 619 Oakwood Dr."))
+        assertEquals(VoiceCommand.NavigateTo("Moreland Storage"), VoiceCommandParser.parse("search for Moreland Storage"))
         assertEquals(VoiceCommand.CancelNavigation, VoiceCommandParser.parse("cancel navigation"))
 
         assertEquals(VoiceCommand.SetRallyMode(true), VoiceCommandParser.parse("rally mode on"))

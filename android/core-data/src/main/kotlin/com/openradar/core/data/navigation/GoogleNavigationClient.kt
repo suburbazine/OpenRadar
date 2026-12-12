@@ -40,6 +40,8 @@ class GoogleNavigationClient(
     private val client: OkHttpClient,
     private val routesUrl: String = ROUTES_V2_ENDPOINT,
     private val placesUrl: String = PLACES_V1_SEARCH_ENDPOINT,
+    private val autocompleteUrl: String = PLACES_V1_AUTOCOMPLETE_ENDPOINT,
+    private val placeDetailsBaseUrl: String = PLACES_V1_DETAILS_BASE,
 ) {
     fun searchPlaces(
         query: String,
@@ -48,16 +50,135 @@ class GoogleNavigationClient(
         androidPackage: String? = null,
         androidCertSha1: String? = null,
     ): Result<List<SearchPlaceResult>> = runCatching {
-        val trimmed = query.trim()
-        if (trimmed.length < 2) return@runCatching emptyList()
+        val (cleanQuery, preferNearest) = normalizeSearchQuery(query)
+        if (cleanQuery.length < 2) return@runCatching emptyList()
         val key = apiKey.trim()
         require(key.isNotEmpty()) { "Google Maps API key not configured" }
 
+        val isAddress = looksLikeStreetAddress(cleanQuery)
+        val useDistanceRank = !isAddress && near != null && near.isValid() &&
+            (preferNearest || looksLikeGenericCategory(cleanQuery))
+
+        if (isAddress) {
+            // Hybrid rooftop address resolution:
+            // Google `places:autocomplete` + Place Details resolves exact `premise` rooftops for
+            // full addresses ("619 Oakwood Dr Starkville MS") where `places:searchText` can return
+            // inaccurate interpolated `street_address` pins miles away, while `places:searchText`
+            // provides strong local proximity matching when no city/state is spoken ("619 Oakwood Dr").
+            val acRes = runCatching {
+                searchPlacesAutocomplete(cleanQuery, near, key, androidPackage, androidCertSha1, maxPredictions = 3)
+            }
+            val textRes = runCatching {
+                searchPlacesText(cleanQuery, near, key, androidPackage, androidCertSha1, rankByDistance = false)
+            }
+            val combined = buildList {
+                acRes.getOrNull()?.let { addAll(it) }
+                textRes.getOrNull()?.let { addAll(it) }
+            }
+            if (combined.isEmpty()) {
+                textRes.exceptionOrNull()?.let { throw it }
+                acRes.exceptionOrNull()?.let { throw it }
+                return@runCatching emptyList()
+            }
+            return@runCatching mergeAndRankPlaceResults(cleanQuery, near, combined).take(6)
+        }
+
+        val textRes = runCatching {
+            searchPlacesText(cleanQuery, near, key, androidPackage, androidCertSha1, rankByDistance = useDistanceRank)
+        }
+        val textList = textRes.getOrNull().orEmpty()
+        if (textList.isNotEmpty()) {
+            return@runCatching if (useDistanceRank) {
+                deduplicatePlaces(textList).sortedBy { it.distanceMeters ?: Double.MAX_VALUE }.take(6)
+            } else {
+                mergeAndRankPlaceResults(cleanQuery, near, textList).take(6)
+            }
+        }
+        val acList = runCatching {
+            searchPlacesAutocomplete(cleanQuery, near, key, androidPackage, androidCertSha1, maxPredictions = 4)
+        }.getOrNull().orEmpty()
+        if (acList.isNotEmpty()) {
+            return@runCatching mergeAndRankPlaceResults(cleanQuery, near, acList).take(6)
+        }
+        textRes.exceptionOrNull()?.let { throw it }
+        emptyList()
+    }
+
+    private fun searchPlacesText(
+        query: String,
+        near: GeoPoint?,
+        apiKey: String,
+        androidPackage: String?,
+        androidCertSha1: String?,
+        rankByDistance: Boolean,
+    ): List<SearchPlaceResult> {
         val payload = buildJsonObject {
-            put("textQuery", trimmed)
+            put("textQuery", query)
             put("maxResultCount", 6)
             put("languageCode", "en")
+            if (rankByDistance && near != null && near.isValid()) {
+                put("rankPreference", "DISTANCE")
+            }
             if (near != null && near.isValid()) {
+                put(
+                    "locationBias",
+                    buildJsonObject {
+                        put(
+                            "circle",
+                            buildJsonObject {
+                                put(
+                                    "center",
+                                    buildJsonObject {
+                                        put("latitude", near.lat)
+                                        put("longitude", near.lon)
+                                    },
+                                )
+                                put("radius", if (rankByDistance) 25_000.0 else 50_000.0)
+                            },
+                        )
+                    },
+                )
+            }
+        }
+
+        val req = buildGoogleRequest(
+            url = placesUrl,
+            apiKey = apiKey,
+            fieldMask = PLACES_FIELD_MASK,
+            androidPackage = androidPackage,
+            androidCertSha1 = androidCertSha1,
+        )
+            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+
+        client.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                error("Google Places HTTP ${resp.code}${extractApiErrorMessage(body)}")
+            }
+            return parsePlacesResponseJson(body, near)
+        }
+    }
+
+    private fun searchPlacesAutocomplete(
+        query: String,
+        near: GeoPoint?,
+        apiKey: String,
+        androidPackage: String?,
+        androidCertSha1: String?,
+        maxPredictions: Int = 3,
+    ): List<SearchPlaceResult> {
+        val payload = buildJsonObject {
+            put("input", query)
+            put("languageCode", "en")
+            if (near != null && near.isValid()) {
+                put(
+                    "origin",
+                    buildJsonObject {
+                        put("latitude", near.lat)
+                        put("longitude", near.lon)
+                    },
+                )
                 put(
                     "locationBias",
                     buildJsonObject {
@@ -79,26 +200,66 @@ class GoogleNavigationClient(
             }
         }
 
+        val acReq = buildGoogleRequest(
+            url = autocompleteUrl,
+            apiKey = apiKey,
+            fieldMask = null,
+            androidPackage = androidPackage,
+            androidCertSha1 = androidCertSha1,
+        )
+            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+
+        val placeIds = client.newCall(acReq).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                error("Google Autocomplete HTTP ${resp.code}${extractApiErrorMessage(body)}")
+            }
+            parseAutocompletePlaceIds(body).take(maxPredictions)
+        }
+        if (placeIds.isEmpty()) return emptyList()
+
+        val out = ArrayList<SearchPlaceResult>(placeIds.size)
+        for (pid in placeIds) {
+            val detailUrl = "${placeDetailsBaseUrl.trimEnd('/')}/$pid"
+            val detReq = buildGoogleRequest(
+                url = detailUrl,
+                apiKey = apiKey,
+                fieldMask = PLACE_DETAILS_FIELD_MASK,
+                androidPackage = androidPackage,
+                androidCertSha1 = androidCertSha1,
+            )
+                .get()
+                .build()
+            runCatching {
+                client.newCall(detReq).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use null
+                    parseSinglePlaceDetailsJson(resp.body?.string().orEmpty(), near)
+                }
+            }.getOrNull()?.let { out.add(it) }
+        }
+        return out
+    }
+
+    private fun buildGoogleRequest(
+        url: String,
+        apiKey: String,
+        fieldMask: String?,
+        androidPackage: String?,
+        androidCertSha1: String?,
+    ): Request.Builder {
         val reqBuilder = Request.Builder()
-            .url(placesUrl)
+            .url(url)
             .header("Content-Type", "application/json")
-            .header("X-Goog-Api-Key", key)
-            .header("X-Goog-FieldMask", PLACES_FIELD_MASK)
+            .header("X-Goog-Api-Key", apiKey)
+        if (!fieldMask.isNullOrBlank()) {
+            reqBuilder.header("X-Goog-FieldMask", fieldMask)
+        }
         androidPackage?.trim()?.takeIf { it.isNotEmpty() }?.let { reqBuilder.header("X-Android-Package", it) }
         androidCertSha1?.replace(":", "")?.trim()?.uppercase(Locale.US)?.takeIf { it.isNotEmpty() }?.let {
             reqBuilder.header("X-Android-Cert", it)
         }
-        val req = reqBuilder
-            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
-            .build()
-
-        client.newCall(req).execute().use { resp ->
-            val body = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
-                error("Google Places HTTP ${resp.code}${extractApiErrorMessage(body)}")
-            }
-            parsePlacesResponseJson(body, near)
-        }
+        return reqBuilder
     }
 
     fun fetchDrivingRoute(
@@ -110,11 +271,67 @@ class GoogleNavigationClient(
         unitMetric: Boolean,
         androidPackage: String? = null,
         androidCertSha1: String? = null,
+        destinationPlaceId: String? = null,
     ): Result<NavRoute> = runCatching {
         require(origin.isValid() && destination.isValid()) { "Origin or destination coordinates invalid" }
         val key = apiKey.trim()
         require(key.isNotEmpty()) { "Google Maps API key not configured" }
 
+        val cleanPlaceId = destinationPlaceId?.trim()?.takeIf { it.isNotEmpty() }
+        val route = if (cleanPlaceId != null) {
+            runCatching {
+                executeRouteRequest(
+                    origin = origin,
+                    destination = destination,
+                    destinationName = destinationName,
+                    destinationSubtitle = destinationSubtitle,
+                    destinationPlaceId = cleanPlaceId,
+                    apiKey = key,
+                    unitMetric = unitMetric,
+                    androidPackage = androidPackage,
+                    androidCertSha1 = androidCertSha1,
+                )
+            }.getOrElse {
+                // Gracefully fall back to latLng if an older/cached placeId is rejected
+                executeRouteRequest(
+                    origin = origin,
+                    destination = destination,
+                    destinationName = destinationName,
+                    destinationSubtitle = destinationSubtitle,
+                    destinationPlaceId = null,
+                    apiKey = key,
+                    unitMetric = unitMetric,
+                    androidPackage = androidPackage,
+                    androidCertSha1 = androidCertSha1,
+                )
+            }
+        } else {
+            executeRouteRequest(
+                origin = origin,
+                destination = destination,
+                destinationName = destinationName,
+                destinationSubtitle = destinationSubtitle,
+                destinationPlaceId = null,
+                apiKey = key,
+                unitMetric = unitMetric,
+                androidPackage = androidPackage,
+                androidCertSha1 = androidCertSha1,
+            )
+        }
+        route
+    }
+
+    private fun executeRouteRequest(
+        origin: GeoPoint,
+        destination: GeoPoint,
+        destinationName: String,
+        destinationSubtitle: String,
+        destinationPlaceId: String?,
+        apiKey: String,
+        unitMetric: Boolean,
+        androidPackage: String?,
+        androidCertSha1: String?,
+    ): NavRoute {
         val payload = buildJsonObject {
             put(
                 "origin",
@@ -133,23 +350,32 @@ class GoogleNavigationClient(
                     )
                 },
             )
-            put(
-                "destination",
-                buildJsonObject {
-                    put(
-                        "location",
-                        buildJsonObject {
-                            put(
-                                "latLng",
-                                buildJsonObject {
-                                    put("latitude", destination.lat)
-                                    put("longitude", destination.lon)
-                                },
-                            )
-                        },
-                    )
-                },
-            )
+            if (!destinationPlaceId.isNullOrBlank()) {
+                put(
+                    "destination",
+                    buildJsonObject {
+                        put("placeId", destinationPlaceId)
+                    },
+                )
+            } else {
+                put(
+                    "destination",
+                    buildJsonObject {
+                        put(
+                            "location",
+                            buildJsonObject {
+                                put(
+                                    "latLng",
+                                    buildJsonObject {
+                                        put("latitude", destination.lat)
+                                        put("longitude", destination.lon)
+                                    },
+                                )
+                            },
+                        )
+                    },
+                )
+            }
             put("travelMode", "DRIVE")
             put("routingPreference", "TRAFFIC_AWARE_OPTIMAL")
             put("polylineQuality", "HIGH_QUALITY")
@@ -162,16 +388,13 @@ class GoogleNavigationClient(
             )
         }
 
-        val reqBuilder = Request.Builder()
-            .url(routesUrl)
-            .header("Content-Type", "application/json")
-            .header("X-Goog-Api-Key", key)
-            .header("X-Goog-FieldMask", ROUTES_FIELD_MASK)
-        androidPackage?.trim()?.takeIf { it.isNotEmpty() }?.let { reqBuilder.header("X-Android-Package", it) }
-        androidCertSha1?.replace(":", "")?.trim()?.uppercase(Locale.US)?.takeIf { it.isNotEmpty() }?.let {
-            reqBuilder.header("X-Android-Cert", it)
-        }
-        val req = reqBuilder
+        val req = buildGoogleRequest(
+            url = routesUrl,
+            apiKey = apiKey,
+            fieldMask = ROUTES_FIELD_MASK,
+            androidPackage = androidPackage,
+            androidCertSha1 = androidCertSha1,
+        )
             .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
@@ -180,11 +403,12 @@ class GoogleNavigationClient(
             if (!resp.isSuccessful) {
                 error("Google Routes HTTP ${resp.code}${extractApiErrorMessage(body)}")
             }
-            parseGoogleRoutesJson(
+            return parseGoogleRoutesJson(
                 rawJson = body,
                 fallbackDestination = destination,
                 destinationName = destinationName,
                 destinationSubtitle = destinationSubtitle,
+                destinationPlaceId = destinationPlaceId,
             ) ?: error("No Google driving route found")
         }
     }
@@ -192,10 +416,14 @@ class GoogleNavigationClient(
     companion object {
         const val ROUTES_V2_ENDPOINT = "https://routes.googleapis.com/directions/v2:computeRoutes"
         const val PLACES_V1_SEARCH_ENDPOINT = "https://places.googleapis.com/v1/places:searchText"
+        const val PLACES_V1_AUTOCOMPLETE_ENDPOINT = "https://places.googleapis.com/v1/places:autocomplete"
+        const val PLACES_V1_DETAILS_BASE = "https://places.googleapis.com/v1/places"
 
-        // Minimal field masks to avoid unnecessary Enterprise/Atmosphere SKU billing
+        // Minimal Essentials SKU field masks (avoiding Enterprise/Atmosphere SKU billing)
         private const val PLACES_FIELD_MASK =
-            "places.id,places.displayName,places.formattedAddress,places.location"
+            "places.id,places.displayName,places.formattedAddress,places.location,places.types"
+        private const val PLACE_DETAILS_FIELD_MASK =
+            "id,displayName,formattedAddress,location,types"
         private const val ROUTES_FIELD_MASK =
             "routes.distanceMeters,routes.duration,routes.staticDuration," +
                 "routes.polyline.encodedPolyline," +
@@ -210,37 +438,273 @@ class GoogleNavigationClient(
             isLenient = true
         }
 
+        private val EXACT_PREMISE_TYPES = setOf(
+            "premise",
+            "subpremise",
+            "establishment",
+            "point_of_interest",
+        )
+
+        private val GENERIC_CATEGORY_HINTS = setOf(
+            "gas", "gas station", "fuel", "coffee", "coffee shop", "rest area", "rest stop",
+            "restaurant", "food", "fast food", "hotel", "motel", "pharmacy", "drugstore",
+            "grocery", "supermarket", "hospital", "urgent care", "atm", "bank", "parking",
+            "ev charger", "charger", "supercharger", "charging station", "car wash", "tire",
+            "auto parts", "hardware", "convenience store", "truck stop", "travel center",
+            "waffle house", "starbucks", "mcdonalds", "mcdonald's", "walmart", "target",
+            "buc-ee's", "bucees", "love's", "loves", "pilot", "flying j", "chick-fil-a",
+            "wendy's", "wendys", "taco bell", "subway", "shell", "chevron", "exxon", "bp",
+        )
+
+        private val STREET_ABBREV_MAP = mapOf(
+            "drive" to "dr", "dr" to "dr",
+            "street" to "st", "st" to "st",
+            "road" to "rd", "rd" to "rd",
+            "avenue" to "ave", "ave" to "ave",
+            "boulevard" to "blvd", "blvd" to "blvd",
+            "lane" to "ln", "ln" to "ln",
+            "court" to "ct", "ct" to "ct",
+            "circle" to "cir", "cir" to "cir",
+            "parkway" to "pkwy", "pkwy" to "pkwy",
+            "highway" to "hwy", "hwy" to "hwy",
+            "trail" to "trl", "trl" to "trl",
+            "place" to "pl", "pl" to "pl",
+            "terrace" to "ter", "ter" to "ter",
+            "north" to "n", "south" to "s", "east" to "e", "west" to "w",
+            "northeast" to "ne", "northwest" to "nw", "southeast" to "se", "southwest" to "sw",
+        )
+
+        internal fun normalizeSearchQuery(raw: String): Pair<String, Boolean> {
+            var q = raw.trim().replace(Regex("\\s+"), " ")
+            var preferNearest = false
+            val nearestPrefixes = listOf(
+                "the nearest ",
+                "the closest ",
+                "nearest ",
+                "closest ",
+                "nearby ",
+                "a nearby ",
+                "find the nearest ",
+                "find the closest ",
+                "find nearest ",
+                "find closest ",
+                "find a ",
+                "find ",
+            )
+            var changed = true
+            while (changed) {
+                changed = false
+                val lower = q.lowercase(Locale.US)
+                for (prefix in nearestPrefixes) {
+                    if (lower.startsWith(prefix)) {
+                        if (prefix.contains("near") || prefix.contains("clos")) {
+                            preferNearest = true
+                        }
+                        q = q.substring(prefix.length).trim()
+                        changed = true
+                        break
+                    }
+                }
+            }
+            val lowerTail = q.lowercase(Locale.US)
+            if (lowerTail.endsWith(" near me") || lowerTail.endsWith(" nearby")) {
+                preferNearest = true
+                q = q.replace(Regex("\\s+(near me|nearby)$", RegexOption.IGNORE_CASE), "").trim()
+            }
+            return q to preferNearest
+        }
+
+        internal fun looksLikeStreetAddress(query: String): Boolean =
+            Regex("^\\d+[A-Za-z]?\\s+[A-Za-z0-9].*").matches(query.trim())
+
+        internal fun looksLikeGenericCategory(query: String): Boolean {
+            val lower = query.trim().lowercase(Locale.US)
+            return lower in GENERIC_CATEGORY_HINTS
+        }
+
+        internal fun parseAutocompletePlaceIds(rawJson: String): List<String> {
+            val root = runCatching { json.parseToJsonElement(rawJson).jsonObject }.getOrNull() ?: return emptyList()
+            val suggestions = root["suggestions"] as? JsonArray ?: return emptyList()
+            val ids = ArrayList<String>(suggestions.size)
+            for (el in suggestions) {
+                val obj = el as? JsonObject ?: continue
+                val pred = obj["placePrediction"] as? JsonObject ?: continue
+                val pid = pred["placeId"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+                if (pid !in ids) ids.add(pid)
+            }
+            return ids
+        }
+
+        internal fun parseSinglePlaceDetailsJson(rawJson: String, near: GeoPoint?): SearchPlaceResult? {
+            val obj = runCatching { json.parseToJsonElement(rawJson).jsonObject }.getOrNull() ?: return null
+            return parsePlaceObject(obj, near)
+        }
+
+        private fun parsePlaceObject(obj: JsonObject, near: GeoPoint?): SearchPlaceResult? {
+            val loc = obj["location"] as? JsonObject ?: return null
+            val lat = loc["latitude"]?.jsonPrimitive?.doubleOrNull ?: return null
+            val lon = loc["longitude"]?.jsonPrimitive?.doubleOrNull ?: return null
+            val displayObj = obj["displayName"] as? JsonObject
+            val name = displayObj?.get("text")?.jsonPrimitive?.contentOrNull?.trim()
+                ?.takeIf { it.isNotBlank() } ?: "Destination"
+            val addr = obj["formattedAddress"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val placeId = obj["id"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            val types = (obj["types"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull?.lowercase(Locale.US) }.orEmpty()
+            val isPremise = types.any { it in EXACT_PREMISE_TYPES }
+            val pt = GeoPoint(lat, lon)
+            return SearchPlaceResult(
+                id = placeId ?: UUID.randomUUID().toString().take(8),
+                name = name,
+                subtitle = addr,
+                lat = lat,
+                lon = lon,
+                distanceMeters = near?.takeIf { it.isValid() }?.distanceMetersTo(pt),
+                googlePlaceId = placeId,
+                isExactPremise = isPremise,
+            )
+        }
+
         fun parsePlacesResponseJson(rawJson: String, near: GeoPoint?): List<SearchPlaceResult> {
             val root = runCatching { json.parseToJsonElement(rawJson).jsonObject }.getOrNull() ?: return emptyList()
             val arr = root["places"] as? JsonArray ?: return emptyList()
             val out = mutableListOf<SearchPlaceResult>()
             for (el in arr) {
                 val obj = el as? JsonObject ?: continue
-                val loc = obj["location"] as? JsonObject ?: continue
-                val lat = loc["latitude"]?.jsonPrimitive?.doubleOrNull ?: continue
-                val lon = loc["longitude"]?.jsonPrimitive?.doubleOrNull ?: continue
-                val displayObj = obj["displayName"] as? JsonObject
-                val name = displayObj?.get("text")?.jsonPrimitive?.contentOrNull?.trim()
-                    ?.takeIf { it.isNotBlank() } ?: "Destination"
-                val addr = obj["formattedAddress"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                val pt = GeoPoint(lat, lon)
-                out += SearchPlaceResult(
-                    id = obj["id"]?.jsonPrimitive?.contentOrNull ?: UUID.randomUUID().toString().take(8),
-                    name = name,
-                    subtitle = addr,
-                    lat = lat,
-                    lon = lon,
-                    distanceMeters = near?.takeIf { it.isValid() }?.distanceMetersTo(pt),
-                )
+                parsePlaceObject(obj, near)?.let { out += it }
             }
             return out
         }
+
+        /**
+         * Merges and ranks Google Places results, deduplicating identical formatted addresses so an
+         * exact rooftop `premise` pin ALWAYS replaces an interpolated `street_address` duplicate
+         * (which Google `places:searchText` can misplace miles away on rural/suburban streets).
+         */
+        internal fun mergeAndRankPlaceResults(
+            query: String,
+            near: GeoPoint?,
+            candidates: List<SearchPlaceResult>,
+        ): List<SearchPlaceResult> {
+            if (candidates.isEmpty()) return emptyList()
+            val deduped = deduplicatePlaces(candidates)
+            val isAddress = looksLikeStreetAddress(query)
+            val queryTokens = tokenizeNormalized(query)
+            val queryHouseNum = if (isAddress) queryTokens.firstOrNull { it.all(Char::isDigit) } else null
+            // Tokens beyond house number & street suffix hint whether the user explicitly named a city/state
+            val nonStreetTokens = queryTokens.filter { it != queryHouseNum && it !in STREET_ABBREV_MAP.values }
+
+            return deduped.sortedWith(
+                compareByDescending<SearchPlaceResult> { c ->
+                    scorePlaceCandidate(c, isAddress, queryHouseNum, queryTokens, nonStreetTokens, near)
+                }.thenBy { it.distanceMeters ?: Double.MAX_VALUE },
+            )
+        }
+
+        private fun deduplicatePlaces(candidates: List<SearchPlaceResult>): List<SearchPlaceResult> {
+            val kept = ArrayList<SearchPlaceResult>(candidates.size)
+            for (cand in candidates) {
+                val candAddrKey = normalizeAddressKey(cand.subtitle.ifBlank { cand.name })
+                val existingIdx = kept.indexOfFirst { prev ->
+                    val sameId = !cand.googlePlaceId.isNullOrBlank() && cand.googlePlaceId == prev.googlePlaceId
+                    val sameAddr = candAddrKey.length >= 8 && candAddrKey == normalizeAddressKey(prev.subtitle.ifBlank { prev.name })
+                    val nearSameName = prev.name.equals(cand.name, ignoreCase = true) &&
+                        GeoPoint(prev.lat, prev.lon).distanceMetersTo(GeoPoint(cand.lat, cand.lon)) < 80.0
+                    sameId || sameAddr || nearSameName
+                }
+                if (existingIdx < 0) {
+                    kept.add(cand)
+                } else {
+                    val prev = kept[existingIdx]
+                    val candBetter = when {
+                        cand.isExactPremise && !prev.isExactPremise -> true
+                        !cand.isExactPremise && prev.isExactPremise -> false
+                        cand.googlePlaceId != null && prev.googlePlaceId == null -> true
+                        else -> (cand.distanceMeters ?: Double.MAX_VALUE) < (prev.distanceMeters ?: Double.MAX_VALUE)
+                    }
+                    if (candBetter) {
+                        kept[existingIdx] = cand
+                    }
+                }
+            }
+            return kept
+        }
+
+        private fun scorePlaceCandidate(
+            cand: SearchPlaceResult,
+            isAddress: Boolean,
+            queryHouseNum: String?,
+            queryTokens: List<String>,
+            nonStreetTokens: List<String>,
+            near: GeoPoint?,
+        ): Int {
+            var score = 0
+            val candText = "${cand.name} ${cand.subtitle}"
+            val candTokens = tokenizeNormalized(candText)
+            val candTokenSet = candTokens.toSet()
+
+            if (cand.isExactPremise) {
+                score += 280
+            }
+
+            if (isAddress && queryHouseNum != null) {
+                val candFirstNum = candTokens.firstOrNull { it.all(Char::isDigit) }
+                score += when {
+                    candFirstNum == queryHouseNum -> 500
+                    queryHouseNum in candTokenSet -> 260
+                    else -> -360
+                }
+            }
+
+            var matchedTokens = 0
+            for (tok in queryTokens) {
+                if (tok.length >= 2 && tok in candTokenSet) {
+                    score += 95
+                    matchedTokens++
+                }
+            }
+
+            val distKm = cand.distanceMeters?.div(1000.0)
+            if (near != null && distKm != null && distKm.isFinite()) {
+                // If user matched >= 3 distinct non-street words (e.g. "oakwood" + "starkville" + "ms"),
+                // keep locality moderate so long road-trip cities still rank #1; otherwise strongly prefer local.
+                val hasExplicitCityMatch = nonStreetTokens.size >= 3 && matchedTokens >= 3
+                score += if (hasExplicitCityMatch) {
+                    when {
+                        distKm <= 80.0 -> 80
+                        distKm <= 300.0 -> 35
+                        else -> 0
+                    }
+                } else {
+                    when {
+                        distKm <= 25.0 -> 360
+                        distKm <= 80.0 -> 240
+                        distKm <= 200.0 -> 120
+                        distKm <= 500.0 -> 20
+                        else -> -260
+                    }
+                }
+            }
+            return score
+        }
+
+        private fun normalizeAddressKey(raw: String): String =
+            raw.lowercase(Locale.US)
+                .replace(Regex("[^a-z0-9\\s]"), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+
+        private fun tokenizeNormalized(raw: String): List<String> =
+            normalizeAddressKey(raw)
+                .split(" ")
+                .filter { it.isNotEmpty() }
+                .map { STREET_ABBREV_MAP[it] ?: it }
 
         fun parseGoogleRoutesJson(
             rawJson: String,
             fallbackDestination: GeoPoint,
             destinationName: String,
             destinationSubtitle: String = "",
+            destinationPlaceId: String? = null,
         ): NavRoute? {
             val root = runCatching { json.parseToJsonElement(rawJson).jsonObject }.getOrNull() ?: return null
             val routes = root["routes"] as? JsonArray ?: return null
@@ -329,7 +793,7 @@ class GoogleNavigationClient(
                 id = UUID.randomUUID().toString().take(8),
                 destinationName = destinationName.ifBlank { "Destination" },
                 destinationSubtitle = destinationSubtitle,
-                destination = geometry.lastOrNull() ?: fallbackDestination,
+                destination = if (fallbackDestination.isValid()) fallbackDestination else geometry.last(),
                 geometry = geometry,
                 steps = steps,
                 totalDistanceMeters = totalDist.coerceAtLeast(1.0),
@@ -337,6 +801,7 @@ class GoogleNavigationClient(
                 provider = NavRoute.PROVIDER_GOOGLE,
                 staticDurationSeconds = staticDur.coerceAtLeast(1.0),
                 trafficIntervals = trafficIntervals,
+                destinationPlaceId = destinationPlaceId,
             )
         }
 

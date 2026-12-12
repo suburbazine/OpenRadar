@@ -43,6 +43,8 @@ data class SearchPlaceResult(
     val lat: Double,
     val lon: Double,
     val distanceMeters: Double? = null,
+    val googlePlaceId: String? = null,
+    val isExactPremise: Boolean = false,
 )
 
 @Serializable
@@ -86,6 +88,7 @@ data class NavRoute(
     val provider: String = PROVIDER_OSRM,
     val staticDurationSeconds: Double = totalDurationSeconds,
     val trafficIntervals: List<RouteTrafficInterval> = emptyList(),
+    val destinationPlaceId: String? = null,
 ) {
     companion object {
         const val PROVIDER_OSRM = "OSRM"

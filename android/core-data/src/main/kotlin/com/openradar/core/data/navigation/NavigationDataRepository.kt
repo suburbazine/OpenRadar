@@ -60,6 +60,7 @@ class NavigationDataRepository(
         unitMetric: Boolean = false,
         androidPackage: String? = null,
         androidCertSha1: String? = null,
+        destinationPlaceId: String? = null,
     ): Result<NavRoute> {
         val result = googleClient.fetchDrivingRoute(
             origin = origin,
@@ -70,6 +71,7 @@ class NavigationDataRepository(
             unitMetric = unitMetric,
             androidPackage = androidPackage,
             androidCertSha1 = androidCertSha1,
+            destinationPlaceId = destinationPlaceId,
         )
         result.getOrNull()?.let { saveCachedRoute(it) }
         return result
@@ -107,7 +109,8 @@ class NavigationDataRepository(
             }
         }
         if (nomResult.isSuccess && nomResult.getOrNull()?.isNotEmpty() == true) {
-            return nomResult
+            val filtered = rankAndFilterOsmResults(trimmed, near, nomResult.getOrNull().orEmpty())
+            if (filtered.isNotEmpty()) return Result.success(filtered)
         }
 
         // 2. Fallback: Komoot Photon geocoder
@@ -125,7 +128,7 @@ class NavigationDataRepository(
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) error("Search failed (HTTP ${resp.code})")
                 val body = resp.body?.string().orEmpty()
-                parsePhotonJson(body, near)
+                rankAndFilterOsmResults(trimmed, near, parsePhotonJson(body, near))
             }
         }
     }
@@ -205,6 +208,42 @@ class NavigationDataRepository(
             ignoreUnknownKeys = true
             isLenient = true
             encodeDefaults = true
+        }
+
+        /**
+         * Guards OSM Nominatim/Photon fallback results against unrelated cross-country matches
+         * (e.g. returning a hiking trail numbered "16" in New Hampshire for a local query).
+         */
+        internal fun rankAndFilterOsmResults(
+            query: String,
+            near: GeoPoint?,
+            results: List<SearchPlaceResult>,
+        ): List<SearchPlaceResult> {
+            if (results.isEmpty()) return emptyList()
+            val qTokens = query.lowercase(Locale.US)
+                .replace(Regex("[^a-z0-9\\s]"), " ")
+                .split(Regex("\\s+"))
+                .filter { it.length >= 2 }
+            val hasMultiWord = qTokens.size >= 2
+            val scored = results.mapNotNull { r ->
+                val text = "${r.name} ${r.subtitle}".lowercase(Locale.US)
+                val hits = qTokens.count { text.contains(it) }
+                if (qTokens.isNotEmpty() && hits == 0) return@mapNotNull null
+                // Reject bare numeric trail/milepost hits ("16") when user spoke a multi-word place
+                if (hasMultiWord && r.name.all(Char::isDigit) && hits < 2) return@mapNotNull null
+                val distKm = r.distanceMeters?.div(1000.0)
+                val distBonus = when {
+                    near == null || distKm == null || !distKm.isFinite() -> 0
+                    distKm <= 50.0 -> 220
+                    distKm <= 200.0 -> 120
+                    distKm <= 500.0 -> 20
+                    else -> -180
+                }
+                r to (hits * 120 + distBonus)
+            }
+            return scored
+                .sortedWith(compareByDescending<Pair<SearchPlaceResult, Int>> { it.second }.thenBy { it.first.distanceMeters ?: Double.MAX_VALUE })
+                .map { it.first }
         }
 
         fun parseNominatimJson(rawJson: String, near: GeoPoint?): List<SearchPlaceResult> {

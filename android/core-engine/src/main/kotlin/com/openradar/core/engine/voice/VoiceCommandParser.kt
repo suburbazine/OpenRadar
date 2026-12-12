@@ -114,10 +114,24 @@ object VoiceCommandParser {
             "go to ",
             "head to ",
             "find route to ",
+            "navigate 2 ",
+            "take me 2 ",
+            "directions 2 ",
+            "drive 2 ",
+            "route 2 ",
+            "go 2 ",
+            "head 2 ",
+            "search for ",
+            "navigate ",
+            "directions ",
         )
         for (prefix in navPrefixes) {
             if (lower.startsWith(prefix)) {
-                val dest = cleaned.substring(prefix.length).trim()
+                val dest = cleaned.substring(prefix.length)
+                    .trim()
+                    .trimEnd('.', ',', '?', '!')
+                    .replace(Regex("^(to|2)\\s+", RegexOption.IGNORE_CASE), "")
+                    .trim()
                 if (dest.isNotBlank()) return VoiceCommand.NavigateTo(dest)
             }
         }

@@ -235,11 +235,19 @@ class HandsFreeVoiceListener(
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, appContext.packageName)
-            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, preferOffline)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1_300L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 900L)
+            // Keep passive background wake-word standby offline, but allow cloud ASR during
+            // active command / manual destination dictation so street names & numbers transcribe accurately.
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, if (awaitingCmd) false else preferOffline)
+            putExtra(
+                RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
+                if (awaitingCmd) 1_900L else 1_300L,
+            )
+            putExtra(
+                RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
+                if (awaitingCmd) 1_400L else 900L,
+            )
         }
 
         runCatching {
@@ -303,8 +311,18 @@ class HandsFreeVoiceListener(
 
                 if (awaitingCmd) {
                     activeCommandWindowUntilMs = 0L
-                    // Pick the first candidate that parses cleanly, else fall back to top transcription
-                    val best = matches.firstOrNull { VoiceCommandParser.parse(it) != null } ?: top
+                    // Prefer an explicit clean command parse (e.g. "navigate to 619..." over "navigate 2619..."),
+                    // then any valid command parse, else fall back to top transcription.
+                    val explicitNav = matches.firstOrNull { candidate ->
+                        val lc = candidate.trim().lowercase()
+                        lc.startsWith("navigate to ") ||
+                            lc.startsWith("take me to ") ||
+                            lc.startsWith("directions to ") ||
+                            lc.startsWith("drive to ") ||
+                            lc.startsWith("route to ") ||
+                            lc.startsWith("go to ")
+                    }
+                    val best = explicitNav ?: matches.firstOrNull { VoiceCommandParser.parse(it) != null } ?: top
                     onCommandText(best, wasManual)
                 } else {
                     val matchedWake = matches.firstNotNullOfOrNull { VoiceCommandParser.matchWakePhrase(it, wakePhrase) }

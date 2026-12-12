@@ -872,10 +872,10 @@ fun TacticalHudScreen(
                 unitMetric = engineState.unitMetric,
                 navActive = navigationState.isActive,
                 onSearch = controller::searchDestinations,
-                onSelectDestination = { pt, name, sub ->
+                onSelectDestination = { pt, name, sub, placeId ->
                     showNavSearchDialog = false
                     controller.clearDestinationSearch()
-                    controller.startNavigationTo(pt, name, sub)
+                    controller.startNavigationTo(pt, name, sub, placeId = placeId)
                 },
                 onCancelRoute = {
                     controller.cancelNavigation()
@@ -3051,7 +3051,7 @@ private fun NavigationSearchDialog(
     unitMetric: Boolean,
     navActive: Boolean,
     onSearch: (String) -> Unit,
-    onSelectDestination: (GeoPoint, String, String) -> Unit,
+    onSelectDestination: (GeoPoint, String, String, String?) -> Unit,
     onCancelRoute: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -3121,7 +3121,7 @@ private fun NavigationSearchDialog(
                     Text("SEARCH RESULTS", color = Obsidian.Cyan, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.8.sp)
                     results.forEach { place ->
                         Surface(
-                            onClick = { onSelectDestination(GeoPoint(place.lat, place.lon), place.name, place.subtitle) },
+                            onClick = { onSelectDestination(GeoPoint(place.lat, place.lon), place.name, place.subtitle, place.googlePlaceId) },
                             shape = RoundedCornerShape(10.dp),
                             color = Obsidian.Tile,
                             border = BorderStroke(1.dp, Obsidian.Border),
@@ -3157,7 +3157,7 @@ private fun NavigationSearchDialog(
                     Text("RECENT & SAVED", color = Obsidian.TextSecondary, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.8.sp)
                     savedDestinations.take(6).forEach { saved ->
                         Surface(
-                            onClick = { onSelectDestination(GeoPoint(saved.lat, saved.lon), saved.name, saved.subtitle) },
+                            onClick = { onSelectDestination(GeoPoint(saved.lat, saved.lon), saved.name, saved.subtitle, saved.googlePlaceId) },
                             shape = RoundedCornerShape(10.dp),
                             color = Obsidian.Tile,
                             border = BorderStroke(1.dp, Obsidian.Border),

@@ -1124,10 +1124,12 @@ class RadarEngineController(private val appContext: Context) {
         name: String,
         subtitle: String = "",
         silentRefresh: Boolean = false,
+        placeId: String? = null,
     ) {
         if (!destination.isValid()) return
         navRouteJob?.cancel()
 
+        val cleanPlaceId = placeId?.trim()?.takeIf { it.isNotEmpty() }
         // Persist in recent saved destinations list
         val entry = SavedDestination(
             id = "${(destination.lat * 1e4).roundToInt()}_${(destination.lon * 1e4).roundToInt()}",
@@ -1136,10 +1138,17 @@ class RadarEngineController(private val appContext: Context) {
             lat = destination.lat,
             lon = destination.lon,
             lastUsedMs = System.currentTimeMillis(),
+            googlePlaceId = cleanPlaceId,
         )
         if (!silentRefresh) {
             updateSettings { cfg ->
-                val updated = (listOf(entry) + cfg.navigation.savedDestinations.filterNot { it.id == entry.id }).take(12)
+                val updated = (
+                    listOf(entry) + cfg.navigation.savedDestinations.filterNot {
+                        it.id == entry.id ||
+                            (cleanPlaceId != null && it.googlePlaceId == cleanPlaceId) ||
+                            (it.name.equals(entry.name, ignoreCase = true) && it.subtitle.equals(entry.subtitle, ignoreCase = true))
+                    }
+                    ).take(12)
                 val nextMode = if (cfg.rally.enabled) DrivingMode.NAV_AND_RALLY else DrivingMode.NAVIGATION
                 cfg.copy(navigation = cfg.navigation.copy(drivingMode = nextMode, savedDestinations = updated))
             }
@@ -1165,6 +1174,7 @@ class RadarEngineController(private val appContext: Context) {
                     unitMetric = metric,
                     androidPackage = appContext.packageName,
                     androidCertSha1 = googleMapsCapability.signingCertSha1Hex,
+                    destinationPlaceId = cleanPlaceId,
                 )
             } else {
                 navigationRepository.fetchDrivingRoute(
@@ -1546,30 +1556,53 @@ class RadarEngineController(private val appContext: Context) {
         searchJob?.cancel()
         searchJob = scope.launch(Dispatchers.IO) {
             val bias = _engineState.value.pose?.position
-            val best = if (isGoogleMapsEngineActive()) {
-                navigationRepository.searchPlacesGoogle(
+            val candidates: List<SearchPlaceResult> = if (isGoogleMapsEngineActive()) {
+                val googleRes = navigationRepository.searchPlacesGoogle(
                     query = trimmed,
                     near = bias,
                     apiKey = BuildConfig.GOOGLE_MAPS_API_KEY,
                     androidPackage = appContext.packageName,
                     androidCertSha1 = googleMapsCapability.signingCertSha1Hex,
                 )
-                    .getOrNull()?.firstOrNull()
-                    ?: navigationRepository.searchPlaces(trimmed, bias).getOrNull()?.firstOrNull()
+                if (googleRes.isSuccess) {
+                    val list = googleRes.getOrNull().orEmpty()
+                    Log.i("NavSearch", "Voice Google query=\"$trimmed\" count=${list.size} top=${list.firstOrNull()?.let { "${it.name}|${it.subtitle}|${it.lat},${it.lon}|premise=${it.isExactPremise}|pid=${it.googlePlaceId}" } ?: "none"}")
+                    list
+                } else {
+                    Log.w("NavSearch", "Voice Google search failed for \"$trimmed\": ${googleRes.exceptionOrNull()?.message}; falling back to OSM")
+                    navigationRepository.searchPlaces(trimmed, bias).getOrNull().orEmpty()
+                }
             } else {
-                navigationRepository.searchPlaces(trimmed, bias).getOrNull()?.firstOrNull()
+                navigationRepository.searchPlaces(trimmed, bias).getOrNull().orEmpty()
             }
+            _searchResults.value = candidates
+            val best = candidates.firstOrNull()
             if (best == null) {
                 emitSabreFeedback("No destination found for \"$trimmed\"")
                 voiceListener.pauseForTts(2_200L)
                 audioRouter.speakGuidance("No destination found for $trimmed", urgent = false, nowMs = System.currentTimeMillis())
             } else {
-                startNavigationTo(GeoPoint(best.lat, best.lon), best.name, best.subtitle)
-                emitSabreFeedback("Navigating to ${best.name}")
-                voiceListener.pauseForTts(2_200L)
-                audioRouter.speakGuidance("Navigating to ${best.name}", urgent = false, nowMs = System.currentTimeMillis())
+                val spokenDest = formatSpokenDestination(best.name, best.subtitle)
+                startNavigationTo(
+                    destination = GeoPoint(best.lat, best.lon),
+                    name = best.name,
+                    subtitle = best.subtitle,
+                    placeId = best.googlePlaceId,
+                )
+                emitSabreFeedback("Navigating to $spokenDest")
+                voiceListener.pauseForTts(2_600L)
+                audioRouter.speakGuidance("Navigating to $spokenDest", urgent = false, nowMs = System.currentTimeMillis())
             }
         }
+    }
+
+    private fun formatSpokenDestination(name: String, subtitle: String): String {
+        val cleanName = name.trim()
+        val parts = subtitle.split(",").map { it.trim() }.filter { it.isNotEmpty() && !it.equals("USA", ignoreCase = true) && !it.equals("United States", ignoreCase = true) }
+        val cityPart = parts.firstOrNull { p ->
+            !p.equals(cleanName, ignoreCase = true) && !cleanName.contains(p, ignoreCase = true) && !p.all { it.isDigit() || it == '-' }
+        }
+        return if (cityPart != null) "$cleanName, $cityPart" else cleanName
     }
 
     private fun refreshRallyCorridorAsync(forceRefresh: Boolean = true) {
@@ -2660,7 +2693,12 @@ class RadarEngineController(private val appContext: Context) {
                 nowMs = nowMs,
             )
             if (res.shouldReroute && cfg.navigation.autoRerouteEnabled) {
-                startNavigationTo(activeRoute.destination, activeRoute.destinationName, activeRoute.destinationSubtitle)
+                startNavigationTo(
+                    destination = activeRoute.destination,
+                    name = activeRoute.destinationName,
+                    subtitle = activeRoute.destinationSubtitle,
+                    placeId = activeRoute.destinationPlaceId,
+                )
             } else if (
                 isGoogleMapsEngineActive(cfg) &&
                 activeRoute.provider == NavRoute.PROVIDER_GOOGLE &&
@@ -2675,6 +2713,7 @@ class RadarEngineController(private val appContext: Context) {
                     name = activeRoute.destinationName,
                     subtitle = activeRoute.destinationSubtitle,
                     silentRefresh = true,
+                    placeId = activeRoute.destinationPlaceId,
                 )
             }
         }

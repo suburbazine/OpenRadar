@@ -276,6 +276,7 @@ data class SavedDestination(
     val lat: Double,
     val lon: Double,
     val lastUsedMs: Long = 0L,
+    val googlePlaceId: String? = null,
 )
 
 @Serializable
