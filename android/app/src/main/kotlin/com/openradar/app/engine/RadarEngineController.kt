@@ -209,6 +209,9 @@ class RadarEngineController(private val appContext: Context) {
     private var lastEmergencyAudioMs: Long = 0L
     private var lastHazardAudioMs: Long = 0L
     @Volatile private var lastOsmSpeedLimitMps: Double? = null
+    @Volatile private var lastOsmSpeedLimitExplicit: Boolean = false
+    @Volatile private var lastOsmStreetName: String? = null
+    @Volatile private var lastLoggedRoadPslKey: String? = null
     @Volatile private var activeOcrSpeedMph: Int = 0
     @Volatile private var activeOcrSpeedAtMs: Long = 0L
     @Volatile private var activeOcrStreetName: String? = null
@@ -2477,9 +2480,25 @@ class RadarEngineController(private val appContext: Context) {
                                 val road = roadsAndCamerasProvider.queryRoadContext(pose.position)
                                 livePmTilesCameras = roadsAndCamerasProvider.queryNearbyCameras(pose.position)
                                 if (road != null) {
-                                    lastOsmSpeedLimitMps = road.postedSpeedLimitMps ?: lastOsmSpeedLimitMps
                                     val nowMs = System.currentTimeMillis()
                                     val newStreet = road.streetName
+                                    val sameStreetAsLastOsm = !newStreet.isNullOrBlank() &&
+                                        !lastOsmStreetName.isNullOrBlank() &&
+                                        newStreet.equals(lastOsmStreetName, ignoreCase = true)
+                                    val incomingPsl = road.postedSpeedLimitMps
+                                    if (incomingPsl != null) {
+                                        val keepExplicitOnSameStreet = road.isEstimatedDefault &&
+                                            sameStreetAsLastOsm &&
+                                            lastOsmSpeedLimitExplicit &&
+                                            lastOsmSpeedLimitMps != null
+                                        if (!keepExplicitOnSameStreet) {
+                                            lastOsmSpeedLimitMps = incomingPsl
+                                            lastOsmSpeedLimitExplicit = !road.isEstimatedDefault
+                                        }
+                                    }
+                                    if (!newStreet.isNullOrBlank()) {
+                                        lastOsmStreetName = newStreet
+                                    }
                                     val roadChangedAfterOcr = !newStreet.isNullOrBlank() &&
                                         !activeOcrStreetName.isNullOrBlank() &&
                                         !newStreet.equals(activeOcrStreetName, ignoreCase = true)
@@ -2490,13 +2509,24 @@ class RadarEngineController(private val appContext: Context) {
                                     if (roadChangedAfterOcr) {
                                         activeOcrSpeedMph = 0
                                     }
+                                    val effectiveDbPsl = lastOsmSpeedLimitMps ?: incomingPsl
+                                    val dbMphLog = effectiveDbPsl?.times(com.openradar.core.engine.model.MPS_TO_MPH)?.toInt() ?: -1
+                                    val logKey = "${newStreet ?: "?"}|$dbMphLog|${road.isEstimatedDefault}|$ocrFresh"
+                                    if (logKey != lastLoggedRoadPslKey) {
+                                        lastLoggedRoadPslKey = logKey
+                                        Log.i(
+                                            "RoadPsl",
+                                            "street=${newStreet ?: "?"} dbMph=$dbMphLog " +
+                                                "est=${road.isEstimatedDefault} ocrFresh=$ocrFresh dist=${"%.1f".format(road.distanceMeters)}m",
+                                        )
+                                    }
                                     _engineState.update {
                                         it.copy(
                                             currentStreetName = newStreet ?: it.currentStreetName,
                                             postedSpeedLimitMps = if (ocrFresh) {
                                                 activeOcrSpeedMph * TboxTacticalSynthesizer.MPH_TO_MPS
                                             } else {
-                                                road.postedSpeedLimitMps ?: it.postedSpeedLimitMps
+                                                effectiveDbPsl ?: it.postedSpeedLimitMps
                                             },
                                             speedLimitFromOcr = ocrFresh,
                                         )

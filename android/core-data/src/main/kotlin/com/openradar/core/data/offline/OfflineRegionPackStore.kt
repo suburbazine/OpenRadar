@@ -197,18 +197,53 @@ class OfflineRegionPackStore(
         if (!pos.isValid()) return null
         val pack = findLoadedPackCovering(pos) ?: return null
         var best: RoadMatchResult? = null
+        var bestOnRoad = false
+        var bestRank = -1
+        var bestHasExplicit = false
         var bestDist = 45.0
 
         for (road in pack.roads) {
+            if (MvtTileDecoder.isNonDrivableHighway(road.highway)) continue
             val name = road.name ?: road.ref
-            if (name == null && road.maxSpeedMps == null) continue
-            val d = minDistanceToPolyline(pos, road.points)
-            if (d < bestDist) {
+            val explicit = road.maxSpeedMps
+            val inferred = if (explicit == null) {
+                MvtTileDecoder.inferStatutorySpeedLimitMps(
+                    buildMap {
+                        put("highway", road.highway)
+                        road.ref?.let { put("ref", it) }
+                    },
+                )
+            } else null
+            val resolved = explicit ?: inferred
+            if (name == null && resolved == null) continue
+
+            val d = MvtTileDecoder.distanceToPolylineMeters(pos, road.points)
+            if (d > 45.0) continue
+
+            val onRoad = d <= 20.0
+            val rank = MvtTileDecoder.highwayClassRank(road.highway)
+            val hasExplicit = explicit != null
+            val isBetter = best == null ||
+                (onRoad && !bestOnRoad) ||
+                (onRoad == bestOnRoad && (
+                    (rank >= 5 && bestRank < 5) ||
+                        ((rank >= 5) == (bestRank >= 5) && (
+                            (hasExplicit && !bestHasExplicit) ||
+                                (hasExplicit == bestHasExplicit && (
+                                    rank > bestRank || (rank == bestRank && d < bestDist)
+                                ))
+                        ))
+                ))
+            if (isBetter) {
                 bestDist = d
+                bestOnRoad = onRoad
+                bestRank = rank
+                bestHasExplicit = hasExplicit
                 best = RoadMatchResult(
                     streetName = name,
-                    postedSpeedLimitMps = road.maxSpeedMps,
+                    postedSpeedLimitMps = resolved,
                     distanceMeters = d,
+                    isEstimatedDefault = (explicit == null && inferred != null),
                 )
             }
         }
@@ -455,15 +490,6 @@ class OfflineRegionPackStore(
                 }
             }
             return roads to signs
-        }
-
-        private fun minDistanceToPolyline(pos: GeoPoint, pts: List<GeoPoint>): Double {
-            if (pts.isEmpty()) return Double.MAX_VALUE
-            var best = Double.MAX_VALUE
-            for (pt in pts) {
-                best = min(best, pos.distanceMetersTo(pt))
-            }
-            return best
         }
     }
 }
