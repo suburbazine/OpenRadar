@@ -201,27 +201,28 @@ class TboxThermalGovernor(
     }
 
     companion object {
-        // Calibrated for Qualcomm SM7250 / lito Tbox (idle/cruise ~50–59 °C SoC, ~48–50 °C skin)
+        // Calibrated for enclosed automotive Qualcomm SM6350/SM7250 (lito) CarPlay Tbox
+        // (no human skin contact; internal board/xo-therm naturally cruises 58–64 °C in a console)
         const val WARM_ENTER_SOC_C = 68f
         const val WARM_EXIT_SOC_C = 62f
         const val WARM_ENTER_NPU_C = 69f
         const val WARM_EXIT_NPU_C = 63f
-        const val WARM_ENTER_SKIN_C = 54f
-        const val WARM_EXIT_SKIN_C = 49f
+        const val WARM_ENTER_SKIN_C = 64f
+        const val WARM_EXIT_SKIN_C = 59f
 
         const val THROT_ENTER_SOC_C = 76f
         const val THROT_EXIT_SOC_C = 70f
         const val THROT_ENTER_NPU_C = 77f
         const val THROT_EXIT_NPU_C = 71f
-        const val THROT_ENTER_SKIN_C = 60f
-        const val THROT_EXIT_SKIN_C = 55f
+        const val THROT_ENTER_SKIN_C = 70f
+        const val THROT_EXIT_SKIN_C = 65f
 
         const val CRIT_ENTER_SOC_C = 83f
         const val CRIT_EXIT_SOC_C = 76f
         const val CRIT_ENTER_NPU_C = 84f
         const val CRIT_EXIT_NPU_C = 77f
-        const val CRIT_ENTER_SKIN_C = 65f
-        const val CRIT_EXIT_SKIN_C = 59f
+        const val CRIT_ENTER_SKIN_C = 76f
+        const val CRIT_EXIT_SKIN_C = 70f
 
         fun parseRawSysfsTempC(rawText: String?): Float {
             val v = rawText?.trim()?.toFloatOrNull() ?: return Float.NaN

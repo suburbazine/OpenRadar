@@ -64,4 +64,14 @@ class TboxThermalGovernorTest {
         assertEquals(ThermalThrottleTier.THROTTLED, s.tier)
         assertTrue(s.throttlingActive)
     }
+
+    @Test
+    fun enclosedAutomotiveTboxSkinCruiseTempDoesNotTrapCritical() {
+        val gov = TboxThermalGovernor()
+        // Typical enclosed console Tbox: 66C SoC, 65C NPU, 63C internal PCB/skin, ThermalHAL=0
+        val s = gov.update(66f, 65f, 63f, androidThermalStatus = 0, governorEnabled = true, nowMs = 1_000L)
+        assertEquals(ThermalThrottleTier.NOMINAL, s.tier)
+        assertTrue(s.pathPlotAllowed)
+        assertTrue(s.signOcrAllowed)
+    }
 }

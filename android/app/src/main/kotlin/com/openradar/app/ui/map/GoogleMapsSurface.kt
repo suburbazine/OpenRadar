@@ -9,6 +9,7 @@ import android.graphics.Path
 import android.graphics.Rect
 import android.os.Bundle
 import android.view.Choreographer
+import android.view.View
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -105,6 +106,7 @@ fun GoogleMapsSurface(
     rallyCallouts: List<RallyCallout> = emptyList(),
     manualZoomDelta: Float,
     recenterNonce: Int,
+    renderPaused: Boolean = false,
     onFreePanChanged: (Boolean) -> Unit,
     onMapLongPress: (GeoPoint) -> Unit = {},
     modifier: Modifier = Modifier,
@@ -131,6 +133,7 @@ fun GoogleMapsSurface(
     val latestZoomBias by rememberUpdatedState(zoomBias)
     val latestRallyCallouts by rememberUpdatedState(rallyCallouts)
     val latestOnMapLongPress by rememberUpdatedState(onMapLongPress)
+    val latestRenderPaused by rememberUpdatedState(renderPaused)
 
     var googleMap by remember { mutableStateOf<GoogleMap?>(null) }
     var freePanMode by remember { mutableStateOf(false) }
@@ -147,8 +150,59 @@ fun GoogleMapsSurface(
         val options = GoogleMapOptions().mapColorScheme(initialScheme)
         MapView(context, options).apply {
             onCreate(Bundle())
-            onStart()
-            onResume()
+        }
+    }
+
+    var hostStarted by remember {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+    }
+    var hostResumed by remember {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+    val lifecycleGate = remember {
+        object {
+            var started = false
+            var resumed = false
+            var destroyed = false
+
+            fun sync(targetStart: Boolean, targetResume: Boolean, hideView: Boolean, map: GoogleMap?) {
+                if (destroyed) return
+                val wantStart = targetStart
+                val wantResume = targetStart && targetResume
+                if (!wantResume && resumed) {
+                    // Halt Google Maps Dynamite background traffic polling while hidden behind fullscreen AR
+                    if (hideView) {
+                        runCatching { map?.isTrafficEnabled = false }
+                    }
+                    runCatching { mapView.onPause() }
+                    resumed = false
+                }
+                if (!wantStart && started) {
+                    runCatching { mapView.onStop() }
+                    started = false
+                }
+                val desiredVisibility = if (hideView) View.INVISIBLE else View.VISIBLE
+                if (mapView.visibility != desiredVisibility) {
+                    mapView.visibility = desiredVisibility
+                }
+                if (wantStart && !started) {
+                    runCatching { mapView.onStart() }
+                    started = true
+                }
+                if (wantResume && !resumed) {
+                    runCatching { mapView.onResume() }
+                    resumed = true
+                    // Force immediate snap to current GPS pose & overlays on the first resumed frame
+                    overlayState.invalidateFrameSignatures()
+                }
+            }
+
+            fun destroy() {
+                if (destroyed) return
+                sync(targetStart = false, targetResume = false, hideView = true, map = null)
+                destroyed = true
+                runCatching { mapView.onDestroy() }
+            }
         }
     }
 
@@ -159,14 +213,44 @@ fun GoogleMapsSurface(
         }
     }
 
+    LaunchedEffect(renderPaused, hostStarted, hostResumed, googleMap) {
+        val active = !renderPaused
+        lifecycleGate.sync(
+            targetStart = hostStarted && active,
+            targetResume = hostResumed && active,
+            hideView = renderPaused,
+            map = googleMap,
+        )
+    }
+
     DisposableEffect(lifecycleOwner, mapView) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_START -> runCatching { mapView.onStart() }
-                Lifecycle.Event.ON_RESUME -> runCatching { mapView.onResume() }
-                Lifecycle.Event.ON_PAUSE -> runCatching { mapView.onPause() }
-                Lifecycle.Event.ON_STOP -> runCatching { mapView.onStop() }
-                Lifecycle.Event.ON_DESTROY -> runCatching { mapView.onDestroy() }
+                Lifecycle.Event.ON_START -> {
+                    hostStarted = true
+                    val active = !latestRenderPaused
+                    lifecycleGate.sync(active, hostResumed && active, latestRenderPaused, googleMap)
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    hostStarted = true
+                    hostResumed = true
+                    val active = !latestRenderPaused
+                    lifecycleGate.sync(active, active, latestRenderPaused, googleMap)
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    hostResumed = false
+                    lifecycleGate.sync(hostStarted && !latestRenderPaused, false, latestRenderPaused, googleMap)
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    hostResumed = false
+                    hostStarted = false
+                    lifecycleGate.sync(false, false, latestRenderPaused, googleMap)
+                }
+                Lifecycle.Event.ON_DESTROY -> {
+                    hostResumed = false
+                    hostStarted = false
+                    lifecycleGate.destroy()
+                }
                 else -> Unit
             }
         }
@@ -174,9 +258,7 @@ fun GoogleMapsSurface(
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
             overlayState.clearAll()
-            runCatching { mapView.onPause() }
-            runCatching { mapView.onStop() }
-            runCatching { mapView.onDestroy() }
+            lifecycleGate.destroy()
         }
     }
 
@@ -185,10 +267,12 @@ fun GoogleMapsSurface(
     // and cycle through MAP_TYPE_NONE when toggling theme to guarantee a clean tile pipeline flush.
     LaunchedEffect(
         googleMap,
+        renderPaused,
         engineState.darkTheme,
         engineState.trafficOverlayEnabled,
         engineState.buildings3dEnabled,
     ) {
+        if (renderPaused) return@LaunchedEffect
         val map = googleMap ?: return@LaunchedEffect
         map.setMapStyle(null)
         val targetScheme = if (engineState.darkTheme) MapColorScheme.DARK else MapColorScheme.LIGHT
@@ -208,11 +292,13 @@ fun GoogleMapsSurface(
     // 2. Weather Radar TileOverlay (supports automatic overzoom above IEM/RainViewer native max zoom!)
     LaunchedEffect(
         googleMap,
+        renderPaused,
         engineState.weatherOverlayEnabled,
         weatherTileUrl,
         weatherMaxZoom,
         weatherOpacity,
     ) {
+        if (renderPaused) return@LaunchedEffect
         val map = googleMap ?: return@LaunchedEffect
         val targetKey = if (engineState.weatherOverlayEnabled && !weatherTileUrl.isNullOrBlank()) {
             "$weatherTileUrl|z$weatherMaxZoom"
@@ -250,7 +336,8 @@ fun GoogleMapsSurface(
     }
 
     // 3. Enforcement Heatmap TileOverlay
-    LaunchedEffect(googleMap, engineState.heatmapOverlayEnabled, heatmapUrl, heatmapOpacity) {
+    LaunchedEffect(googleMap, renderPaused, engineState.heatmapOverlayEnabled, heatmapUrl, heatmapOpacity) {
+        if (renderPaused) return@LaunchedEffect
         val map = googleMap ?: return@LaunchedEffect
         val targetKey = if (engineState.heatmapOverlayEnabled && !heatmapUrl.isNullOrBlank()) heatmapUrl else ""
         if (overlayState.heatmapKey != targetKey) {
@@ -275,7 +362,8 @@ fun GoogleMapsSurface(
     }
 
     // 4. Active Turn-by-Turn Route Polyline with Google Live Traffic Color Segments + Destination Pin
-    LaunchedEffect(googleMap, navRoutePoints, navTrafficIntervals, navDestination, navDestinationName) {
+    LaunchedEffect(googleMap, renderPaused, navRoutePoints, navTrafficIntervals, navDestination, navDestinationName) {
+        if (renderPaused) return@LaunchedEffect
         val map = googleMap ?: return@LaunchedEffect
         overlayState.routePolylines.forEach { it.remove() }
         overlayState.routePolylines.clear()
@@ -344,7 +432,8 @@ fun GoogleMapsSurface(
     }
 
     // 5. Rally Co-Pilot Forward Road Preview Polyline
-    LaunchedEffect(googleMap, rallyPathPoints, navRoutePoints.isEmpty()) {
+    LaunchedEffect(googleMap, renderPaused, rallyPathPoints, navRoutePoints.isEmpty()) {
+        if (renderPaused) return@LaunchedEffect
         val map = googleMap ?: return@LaunchedEffect
         overlayState.rallyPolyline?.remove()
         overlayState.rallyPolyline = null
@@ -362,10 +451,10 @@ fun GoogleMapsSurface(
         }
     }
 
-    // 6. Single-clock 60 FPS Choreographer lockstep loop
-    DisposableEffect(googleMap, mapView) {
+    // 6. Single-clock 60 FPS Choreographer lockstep loop (completely suspended while map is occluded)
+    DisposableEffect(googleMap, mapView, renderPaused) {
         val map = googleMap
-        if (map == null) {
+        if (map == null || renderPaused) {
             onDispose { }
         } else {
             val choreographer = Choreographer.getInstance()
@@ -694,6 +783,15 @@ private class GoogleHudOverlayState {
     var lastRallySig = ""
     var lastPaddingSig = ""
     var lastCamSig = ""
+
+    fun invalidateFrameSignatures() {
+        lastPuckSig = ""
+        lastRingsCenterSig = ""
+        lastThreatsSig = ""
+        lastRallySig = ""
+        lastPaddingSig = ""
+        lastCamSig = ""
+    }
 
     private var cachedDriverIcon: BitmapDescriptor? = null
     private var cachedDestIcon: BitmapDescriptor? = null

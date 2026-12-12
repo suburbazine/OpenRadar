@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.view.Choreographer
+import android.view.View
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -76,6 +77,7 @@ fun LockstepMapSurface(
     rallyCallouts: List<RallyCallout> = emptyList(),
     manualZoomDelta: Float,
     recenterNonce: Int,
+    renderPaused: Boolean = false,
     onFreePanChanged: (Boolean) -> Unit,
     onMapLongPress: (GeoPoint) -> Unit = {},
     modifier: Modifier = Modifier,
@@ -101,6 +103,7 @@ fun LockstepMapSurface(
     val latestRallyPath by rememberUpdatedState(rallyPathPoints)
     val latestRallyCallouts by rememberUpdatedState(rallyCallouts)
     val latestOnMapLongPress by rememberUpdatedState(onMapLongPress)
+    val latestRenderPaused by rememberUpdatedState(renderPaused)
 
     var mapLibreMap by remember { mutableStateOf<MapLibreMap?>(null) }
     var freePanMode by remember { mutableStateOf(false) }
@@ -120,6 +123,58 @@ fun LockstepMapSurface(
         }
     }
 
+    var hostStarted by remember {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+    }
+    var hostResumed by remember {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+    val lifecycleGate = remember {
+        object {
+            var started = false
+            var resumed = false
+            var destroyed = false
+
+            fun sync(targetStart: Boolean, targetResume: Boolean, hideView: Boolean) {
+                if (destroyed) return
+                val wantStart = targetStart
+                val wantResume = targetStart && targetResume
+                if (!wantResume && resumed) {
+                    runCatching { mapView.onPause() }
+                    resumed = false
+                }
+                if (!wantStart && started) {
+                    runCatching { mapView.onStop() }
+                    started = false
+                }
+                val desiredVisibility = if (hideView) View.INVISIBLE else View.VISIBLE
+                if (mapView.visibility != desiredVisibility) {
+                    mapView.visibility = desiredVisibility
+                }
+                if (wantStart && !started) {
+                    runCatching { mapView.onStart() }
+                    started = true
+                }
+                if (wantResume && !resumed) {
+                    runCatching { mapView.onResume() }
+                    resumed = true
+                    lastPuckSig = ""
+                    lastRingsSig = ""
+                    lastThreatsSig = ""
+                    lastRallySig = ""
+                    lastCamSig = ""
+                }
+            }
+
+            fun destroy() {
+                if (destroyed) return
+                sync(targetStart = false, targetResume = false, hideView = true)
+                destroyed = true
+                runCatching { mapView.onDestroy() }
+            }
+        }
+    }
+
     LaunchedEffect(recenterNonce) {
         if (recenterNonce > 0) {
             freePanMode = false
@@ -127,20 +182,50 @@ fun LockstepMapSurface(
         }
     }
 
+    LaunchedEffect(renderPaused, hostStarted, hostResumed) {
+        val active = !renderPaused
+        lifecycleGate.sync(
+            targetStart = hostStarted && active,
+            targetResume = hostResumed && active,
+            hideView = renderPaused,
+        )
+    }
+
     DisposableEffect(lifecycleOwner, mapView) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_START -> mapView.onStart()
-                Lifecycle.Event.ON_RESUME -> mapView.onResume()
-                Lifecycle.Event.ON_PAUSE -> mapView.onPause()
-                Lifecycle.Event.ON_STOP -> mapView.onStop()
-                Lifecycle.Event.ON_DESTROY -> mapView.onDestroy()
+                Lifecycle.Event.ON_START -> {
+                    hostStarted = true
+                    val active = !latestRenderPaused
+                    lifecycleGate.sync(active, hostResumed && active, latestRenderPaused)
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    hostStarted = true
+                    hostResumed = true
+                    val active = !latestRenderPaused
+                    lifecycleGate.sync(active, active, latestRenderPaused)
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    hostResumed = false
+                    lifecycleGate.sync(hostStarted && !latestRenderPaused, false, latestRenderPaused)
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    hostResumed = false
+                    hostStarted = false
+                    lifecycleGate.sync(false, false, latestRenderPaused)
+                }
+                Lifecycle.Event.ON_DESTROY -> {
+                    hostResumed = false
+                    hostStarted = false
+                    lifecycleGate.destroy()
+                }
                 else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
+            lifecycleGate.destroy()
         }
     }
 
@@ -148,12 +233,14 @@ fun LockstepMapSurface(
     // (Weather radar hot-swaps in-place without tearing down the GL style!)
     LaunchedEffect(
         mapLibreMap,
+        renderPaused,
         styleUri,
         engineState.terrainOverlayEnabled,
         terrainUrl,
         engineState.heatmapOverlayEnabled,
         heatmapUrl,
     ) {
+        if (renderPaused) return@LaunchedEffect
         val map = mapLibreMap ?: return@LaunchedEffect
         val targetKey = listOf(
             styleUri,
@@ -201,11 +288,13 @@ fun LockstepMapSurface(
     // always fetches & repaints updated radar frames even while completely parked!
     LaunchedEffect(
         mapLibreMap,
+        renderPaused,
         styleReadyNonce,
         engineState.weatherOverlayEnabled,
         weatherTileUrl,
         weatherMaxZoom,
     ) {
+        if (renderPaused) return@LaunchedEffect
         val map = mapLibreMap ?: return@LaunchedEffect
         val st = map.style ?: return@LaunchedEffect
         if (!st.isFullyLoaded) return@LaunchedEffect
@@ -221,7 +310,8 @@ fun LockstepMapSurface(
     }
 
     // Update Navigation route polyline & destination pin live on GPU
-    LaunchedEffect(mapLibreMap, navRoutePoints, navDestination, navDestinationName) {
+    LaunchedEffect(mapLibreMap, renderPaused, navRoutePoints, navDestination, navDestinationName) {
+        if (renderPaused) return@LaunchedEffect
         val st = mapLibreMap?.style ?: return@LaunchedEffect
         if (!st.isFullyLoaded) return@LaunchedEffect
         st.getSourceAs<GeoJsonSource>(SRC_NAV_ROUTE)
@@ -231,7 +321,8 @@ fun LockstepMapSurface(
     }
 
     // Update Rally Co-Pilot forward corridor & pure speed-colored turn-angle arrows live on GPU
-    LaunchedEffect(mapLibreMap, styleReadyNonce, rallyPathPoints, rallyCallouts, navRoutePoints.isEmpty()) {
+    LaunchedEffect(mapLibreMap, renderPaused, styleReadyNonce, rallyPathPoints, rallyCallouts, navRoutePoints.isEmpty()) {
+        if (renderPaused) return@LaunchedEffect
         val st = mapLibreMap?.style ?: return@LaunchedEffect
         if (!st.isFullyLoaded) return@LaunchedEffect
         st.getSourceAs<GeoJsonSource>(SRC_RALLY_PATH)
@@ -243,23 +334,25 @@ fun LockstepMapSurface(
     }
 
     // Toggle 3D buildings visibility live without reloading the entire GL style
-    LaunchedEffect(mapLibreMap, engineState.buildings3dEnabled) {
+    LaunchedEffect(mapLibreMap, renderPaused, engineState.buildings3dEnabled) {
+        if (renderPaused) return@LaunchedEffect
         mapLibreMap?.style?.getLayer(LAYER_BUILDINGS_3D)?.setProperties(
             PropertyFactory.visibility(if (engineState.buildings3dEnabled) Property.VISIBLE else Property.NONE),
         )
     }
 
     // Adjust live weather radar opacity without reloading the entire GL style
-    LaunchedEffect(mapLibreMap, weatherOpacity) {
+    LaunchedEffect(mapLibreMap, renderPaused, weatherOpacity) {
+        if (renderPaused) return@LaunchedEffect
         mapLibreMap?.style?.getLayer(LAYER_WEATHER)?.setProperties(
             PropertyFactory.rasterOpacity(weatherOpacity.coerceIn(0.15f, 0.95f)),
         )
     }
 
-    // Single-clock 60 FPS Choreographer lockstep loop
-    DisposableEffect(mapLibreMap, mapView) {
+    // Single-clock 60 FPS Choreographer lockstep loop (completely suspended while map is occluded)
+    DisposableEffect(mapLibreMap, mapView, renderPaused) {
         val map = mapLibreMap
-        if (map == null) {
+        if (map == null || renderPaused) {
             onDispose { }
         } else {
             val choreographer = Choreographer.getInstance()

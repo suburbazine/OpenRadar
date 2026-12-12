@@ -78,6 +78,11 @@ class TboxVisionEngine(
     // Interpreter & delegates (ONLY touched on executor!)
     private var initialized = false
     private var nnApiFailed = false
+    private var nnApiParityVerified = false
+    private var nnApiParityChecksDone = 0
+    private var nnApiZeroOutputStreak = 0
+    private var nnApiLowCeilingStreak = 0
+    private var cachedModelBuf: MappedByteBuffer? = null
     private var interpreter: Interpreter? = null
     private var nnApiDelegate: NnApiDelegate? = null
     private var textRecognizer: TextRecognizer? = null
@@ -276,20 +281,22 @@ class TboxVisionEngine(
             ocrBusy.set(false)
             return
         }
-        val (stats, mode) = com.openradar.core.engine.ar.SignOcrToneMapper.applyToArgbInPlace(roiPixels, rw, rh, slot)
-        if ((nowMs - lastDiagLogMs) >= 14_500L) {
-            Log.i(
-                "SignOcrTone",
-                "mode=$mode mean=${stats.meanLuma} p95=${stats.p95Luma} max=${stats.maxLuma} " +
-                    "roi=${rw}x${rh} side=${if (scanLeft) "L" else "R"} src=ar_bmp",
-            )
+        executor.execute {
+            val (stats, mode) = com.openradar.core.engine.ar.SignOcrToneMapper.applyToArgbInPlace(roiPixels, rw, rh, slot)
+            if ((nowMs - lastDiagLogMs) >= 14_500L) {
+                Log.i(
+                    "SignOcrTone",
+                    "mode=$mode mean=${stats.meanLuma} p95=${stats.p95Luma} max=${stats.maxLuma} " +
+                        "roi=${rw}x${rh} side=${if (scanLeft) "L" else "R"} src=ar_bmp",
+                )
+            }
+            val enhanced = runCatching { Bitmap.createBitmap(roiPixels, rw, rh, Bitmap.Config.ARGB_8888) }.getOrNull()
+            if (enhanced == null) {
+                ocrBusy.set(false)
+                return@execute
+            }
+            runSignRecognizer(recognizer, enhanced, nowMs)
         }
-        val enhanced = runCatching { Bitmap.createBitmap(roiPixels, rw, rh, Bitmap.Config.ARGB_8888) }.getOrNull()
-        if (enhanced == null) {
-            ocrBusy.set(false)
-            return
-        }
-        runSignRecognizer(recognizer, enhanced, nowMs)
     }
 
     private fun runSignRecognizer(recognizer: TextRecognizer, bmp: Bitmap, submittedAtMs: Long) {
@@ -352,7 +359,7 @@ class TboxVisionEngine(
     private fun ensureInitializedLocked() {
         if (initialized) return
         initialized = true
-        val modelBuf = loadModelAsset(MODEL_ASSET_PATH)
+        val modelBuf = cachedModelBuf ?: loadModelAsset(MODEL_ASSET_PATH)?.also { cachedModelBuf = it }
         if (modelBuf == null) {
             activeDelegateName = "NO_MODEL"
             Log.e(TAG, "Missing asset $MODEL_ASSET_PATH")
@@ -365,7 +372,7 @@ class TboxVisionEngine(
             try {
                 val nnOpts = NnApiDelegate.Options().apply {
                     setExecutionPreference(NnApiDelegate.Options.EXECUTION_PREFERENCE_SUSTAINED_SPEED)
-                    setAllowFp16(true)
+                    setAllowFp16(false)
                     setUseNnapiCpu(false)
                 }
                 val delegate = NnApiDelegate(nnOpts)
@@ -376,7 +383,11 @@ class TboxVisionEngine(
                 interp = Interpreter(modelBuf, opts)
                 nnApiDelegate = delegate
                 activeDelegateName = "NNAPI_NPU"
-                Log.i(TAG, "EfficientDet-Lite0 initialized on Qualcomm NNAPI/Hexagon NPU")
+                nnApiParityVerified = false
+                nnApiParityChecksDone = 0
+                nnApiZeroOutputStreak = 0
+                nnApiLowCeilingStreak = 0
+                Log.i(TAG, "EfficientDet-Lite0 initialized on Qualcomm NNAPI/Hexagon NPU (INT8 strict)")
             } catch (t: Throwable) {
                 Log.w(TAG, "NNAPI delegate init failed (${t.message}); falling back to XNNPACK CPU")
                 runCatching { nnApiDelegate?.close() }
@@ -524,6 +535,10 @@ class TboxVisionEngine(
         var hazardConf = 0f
         var nearbyVehicleCount = 0
         var closestVehicleArea = 0f
+        var rawDecodedCount = 0
+        var peakTargetScore = 0f
+        var peakTargetClass = -1
+        var peakAnyScore = 0f
 
         // 1. Run EfficientDet-Lite0 INT8 on Qualcomm Hexagon NNAPI / XNNPACK
         val interp = interpreter
@@ -533,7 +548,8 @@ class TboxVisionEngine(
         ) {
             fillInputBuffer(argb, width, height, inBuf)
             try {
-                val decodedList: List<EfficientDetRawDecoder.DecodedDetection> = if (useRawSsdOutputs) {
+                var nonFiniteOutputs = 0
+                var decodedList: List<EfficientDetRawDecoder.DecodedDetection> = if (useRawSsdOutputs) {
                     val sBuf = rawScoresBuf!!
                     val bBuf = rawBoxesBuf!!
                     sBuf.rewind()
@@ -547,7 +563,7 @@ class TboxVisionEngine(
                     bBuf.rewind()
                     sBuf.asFloatBuffer().get(rawScoresArray)
                     bBuf.asFloatBuffer().get(rawBoxesArray)
-                    EfficientDetRawDecoder.decodeAndNms(
+                    val stats = EfficientDetRawDecoder.decodeAndNmsWithStats(
                         scores = rawScoresArray,
                         boxes = rawBoxesArray,
                         anchors = rawAnchors,
@@ -558,6 +574,11 @@ class TboxVisionEngine(
                         iouThreshold = 0.45f,
                         maxResults = 20,
                     )
+                    peakTargetScore = stats.maxTargetScore
+                    peakTargetClass = stats.maxTargetClassId
+                    peakAnyScore = stats.maxAnyClassScore
+                    nonFiniteOutputs = stats.nonFiniteCount
+                    stats.detections
                 } else {
                     val outputs = HashMap<Int, Any>(4).apply {
                         put(idxLocations, outLocations)
@@ -580,7 +601,16 @@ class TboxVisionEngine(
                     buildList(count) {
                         for (i in 0 until count) {
                             val score = scoreArr[i]
-                            if (!score.isFinite() || score < MIN_DET_SCORE) continue
+                            if (!score.isFinite()) {
+                                nonFiniteOutputs++
+                                continue
+                            }
+                            if (score > peakAnyScore) peakAnyScore = score
+                            if (score > peakTargetScore) {
+                                peakTargetScore = score
+                                peakTargetClass = classArr[i].toInt()
+                            }
+                            if (score < MIN_DET_SCORE) continue
                             val loc = outLocations[0][i]
                             val y1 = loc[0].coerceIn(0f, 1f)
                             val x1 = loc[1].coerceIn(0f, 1f)
@@ -588,6 +618,68 @@ class TboxVisionEngine(
                             val x2 = loc[3].coerceIn(0f, 1f)
                             if (x2 <= x1 + 0.01f || y2 <= y1 + 0.01f) continue
                             add(EfficientDetRawDecoder.DecodedDetection(classArr[i].toInt(), score, x1, y1, x2, y2))
+                        }
+                    }
+                }
+                rawDecodedCount = decodedList.size
+
+                // Automatic NNAPI numeric parity & sanity guard:
+                // Older Qualcomm Hexagon NNAPI drivers (e.g. qti-default 1.3-20.01:build_lito) can silently
+                // collapse signed INT8 per-channel EfficientDet-Lite0 outputs to flat sigmoid bias (~0.04-0.08).
+                // Cross-check NNAPI against bit-exact XNNPACK_CPU on the first illuminated frame (and re-check
+                // once after 15 low-ceiling frames) and permanently fail over to XNNPACK_CPU if they diverge.
+                if (activeDelegateName == "NNAPI_NPU" && useRawSsdOutputs) {
+                    val meanLuma = estimateMeanLuma(argb)
+                    if (meanLuma >= 18) {
+                        if (peakAnyScore < 0.14f) {
+                            nnApiLowCeilingStreak++
+                        } else {
+                            nnApiLowCeilingStreak = 0
+                        }
+                        val needParityCheck = (!nnApiParityVerified && nnApiParityChecksDone == 0) ||
+                            (nnApiParityChecksDone < 2 && nnApiLowCeilingStreak >= NNAPI_LOW_CEILING_RECHECK_FRAMES)
+                        if (needParityCheck) {
+                            nnApiParityChecksDone++
+                            val cpuOverride = runNnapiParityCheckLocked(
+                                inBuf = inBuf,
+                                nnapiScores = rawScoresArray,
+                                nnapiPeakTarget = peakTargetScore,
+                                nnapiPeakAny = peakAnyScore,
+                                nnapiRawCount = rawDecodedCount,
+                                nnapiNonFinite = nonFiniteOutputs,
+                            )
+                            if (cpuOverride != null) {
+                                decodedList = cpuOverride.detections
+                                rawDecodedCount = decodedList.size
+                                peakTargetScore = cpuOverride.maxTargetScore
+                                peakTargetClass = cpuOverride.maxTargetClassId
+                                peakAnyScore = cpuOverride.maxAnyClassScore
+                            } else {
+                                nnApiParityVerified = true
+                                nnApiLowCeilingStreak = 0
+                            }
+                        } else {
+                            val suspiciousOutput = nonFiniteOutputs > 0 || peakAnyScore < 0.005f
+                            if (suspiciousOutput) {
+                                nnApiZeroOutputStreak++
+                                if (nnApiZeroOutputStreak >= NNAPI_ZERO_FAILOVER_FRAMES) {
+                                    Log.w(
+                                        TAG,
+                                        "NNAPI_NPU output sanity failed for $nnApiZeroOutputStreak frames " +
+                                            "(peakAny=${"%.4f".format(peakAnyScore)}, nonFinite=$nonFiniteOutputs, luma=$meanLuma) " +
+                                            "— failing over to XNNPACK_CPU",
+                                    )
+                                    nnApiFailed = true
+                                    nnApiZeroOutputStreak = 0
+                                    runCatching { interp.close() }
+                                    runCatching { nnApiDelegate?.close() }
+                                    nnApiDelegate = null
+                                    interpreter = null
+                                    initialized = false
+                                }
+                            } else if (peakAnyScore >= 0.01f) {
+                                nnApiZeroOutputStreak = 0
+                            }
                         }
                     }
                 }
@@ -636,10 +728,10 @@ class TboxVisionEngine(
 
                         COCO_CAR, COCO_MOTORCYCLE, COCO_BUS, COCO_TRUCK -> {
                             // Accuracy-first multi-entity 3D tracking + Radar/Vision BSD correlation
-                            // (ignore ego hood reflections below y1 >= 0.85 and tiny distant speckles)
+                            // (ignore ego hood reflections below y1 >= 0.86 while preserving wide-lens & distant highway vehicles)
                             val boxArea = ((x2 - x1).coerceAtLeast(0f) * (y2 - y1).coerceAtLeast(0f))
-                            if (score >= 0.38f && y2 >= 0.30f && y1 < 0.85f && boxArea >= 0.0018f) {
-                                if (boxArea >= 0.004f) {
+                            if (score >= 0.34f && y2 >= 0.28f && y1 < 0.86f && boxArea >= 0.00045f) {
+                                if (boxArea >= 0.0025f) {
                                     nearbyVehicleCount++
                                     if (boxArea > closestVehicleArea) {
                                         closestVehicleArea = boxArea
@@ -677,7 +769,7 @@ class TboxVisionEngine(
                             val boxH = y2 - y1
                             val boxArea = ((x2 - x1).coerceAtLeast(0f) * boxH.coerceAtLeast(0f))
                             // Feed vulnerable road users into multi-entity 3D path-intersect tracker across full frame
-                            if (settings.visionMultiEntityTrackingEnabled && score >= 0.42f && y2 >= 0.35f && boxArea >= 0.0016f) {
+                            if (settings.visionMultiEntityTrackingEnabled && score >= 0.38f && y2 >= 0.32f && boxArea >= 0.00045f) {
                                 val entKind = when (clsId) {
                                     COCO_PERSON -> TrackedEntityKind.PEDESTRIAN
                                     COCO_BICYCLE -> TrackedEntityKind.BICYCLE
@@ -772,7 +864,9 @@ class TboxVisionEngine(
                 TAG,
                 "Vision heartbeat #$totalInferredFrames: delegate=$activeDelegateName infer=${inferMs}ms " +
                     "fps=${"%.1f".format(currentFps)} tl=${tlFiltered.state} sign=${confirmedSign?.speedMph ?: 0} " +
-                    "ocr=$totalOcrRuns boxes=${boxes.size} entities=${rawEntities.size} thermal=${thermal.tier.name}",
+                    "ocr=$totalOcrRuns raw=$rawDecodedCount peak=${"%.2f".format(peakTargetScore)}(c$peakTargetClass) " +
+                    "any=${"%.2f".format(peakAnyScore)} veh=$nearbyVehicleCount boxes=${boxes.size} " +
+                    "entities=${rawEntities.size} trackOn=${settings.visionMultiEntityTrackingEnabled} thermal=${thermal.tier.name}",
             )
         }
 
@@ -868,6 +962,128 @@ class TboxVisionEngine(
         dst.rewind()
     }
 
+    /**
+     * Cross-checks NNAPI output scores on the current [inBuf] against a reference XNNPACK 2-thread CPU
+     * interpreter. If NNAPI numerically diverges or collapses detections, swaps the active [interpreter]
+     * permanently to that already-initialized XNNPACK CPU interpreter and returns the exact CPU stats.
+     * Returns `null` when NNAPI passes numeric parity.
+     */
+    private fun runNnapiParityCheckLocked(
+        inBuf: ByteBuffer,
+        nnapiScores: FloatArray,
+        nnapiPeakTarget: Float,
+        nnapiPeakAny: Float,
+        nnapiRawCount: Int,
+        nnapiNonFinite: Int,
+    ): EfficientDetRawDecoder.DecodeStats? {
+        val modelBuf = cachedModelBuf ?: return null
+        val cpuOpts = Interpreter.Options().apply {
+            setUseXNNPACK(true)
+            setNumThreads(2)
+        }
+        val cpuInterp = runCatching { Interpreter(modelBuf, cpuOpts) }.getOrNull() ?: return null
+        var adoptedCpu = false
+        try {
+            val t0 = SystemClock.elapsedRealtime()
+            val cpuScoresBuf = ByteBuffer.allocateDirect(rawNumAnchors * rawNumClasses * 4).order(ByteOrder.nativeOrder())
+            val cpuBoxesBuf = ByteBuffer.allocateDirect(rawNumAnchors * 4 * 4).order(ByteOrder.nativeOrder())
+            inBuf.rewind()
+            val outputs = HashMap<Int, Any>(2).apply {
+                put(idxRawScores, cpuScoresBuf)
+                put(idxRawBoxes, cpuBoxesBuf)
+            }
+            cpuInterp.runForMultipleInputsOutputs(arrayOf(inBuf), outputs)
+            val cpuMs = (SystemClock.elapsedRealtime() - t0).toInt().coerceAtLeast(1)
+            cpuScoresBuf.rewind()
+            cpuBoxesBuf.rewind()
+            val cpuScoresArr = FloatArray(rawNumAnchors * rawNumClasses)
+            val cpuBoxesArr = FloatArray(rawNumAnchors * 4)
+            cpuScoresBuf.asFloatBuffer().get(cpuScoresArr)
+            cpuBoxesBuf.asFloatBuffer().get(cpuBoxesArr)
+
+            val cpuStats = EfficientDetRawDecoder.decodeAndNmsWithStats(
+                scores = cpuScoresArr,
+                boxes = cpuBoxesArr,
+                anchors = rawAnchors,
+                numAnchors = rawNumAnchors,
+                numClasses = rawNumClasses,
+                targetClasses = TARGET_COCO_CLASSES,
+                scoreThreshold = MIN_DET_SCORE,
+                iouThreshold = 0.45f,
+                maxResults = 20,
+            )
+
+            // Measure max absolute probability divergence across target classes on all anchors
+            var maxAbsDiff = 0f
+            for (a in 0 until rawNumAnchors) {
+                val base = a * rawNumClasses
+                for (c in TARGET_COCO_CLASSES) {
+                    if (c < rawNumClasses) {
+                        val n = nnapiScores[base + c]
+                        val r = cpuScoresArr[base + c]
+                        if (n.isFinite() && r.isFinite()) {
+                            val d = kotlin.math.abs(n - r)
+                            if (d > maxAbsDiff) maxAbsDiff = d
+                        }
+                    }
+                }
+            }
+
+            val failed = nnapiNonFinite > 0 ||
+                maxAbsDiff > NNAPI_PARITY_MAX_DIFF ||
+                (cpuStats.detections.isNotEmpty() && nnapiRawCount == 0) ||
+                (cpuStats.maxAnyClassScore >= 0.16f && nnapiPeakAny < cpuStats.maxAnyClassScore * 0.55f)
+
+            Log.i(
+                TAG,
+                "NNAPI parity check #$nnApiParityChecksDone: " +
+                    "nnapi(peak=${"%.2f".format(nnapiPeakTarget)} any=${"%.2f".format(nnapiPeakAny)} raw=$nnapiRawCount) " +
+                    "vs XNNPACK_CPU(${cpuMs}ms peak=${"%.2f".format(cpuStats.maxTargetScore)} any=${"%.2f".format(cpuStats.maxAnyClassScore)} raw=${cpuStats.detections.size}) " +
+                    "maxDiff=${"%.3f".format(maxAbsDiff)} -> ${if (failed) "FAILOVER_CPU" else "PASS"}",
+            )
+
+            if (failed) {
+                nnApiFailed = true
+                runCatching { interpreter?.close() }
+                runCatching { nnApiDelegate?.close() }
+                nnApiDelegate = null
+                interpreter = cpuInterp
+                activeDelegateName = "XNNPACK_CPU"
+                adoptedCpu = true
+                // Reuse the exact buffers already allocated for raw SSD decoding
+                System.arraycopy(cpuScoresArr, 0, rawScoresArray, 0, rawScoresArray.size)
+                System.arraycopy(cpuBoxesArr, 0, rawBoxesArray, 0, rawBoxesArray.size)
+                return cpuStats
+            }
+            return null
+        } catch (t: Throwable) {
+            Log.w(TAG, "NNAPI parity check skipped: ${t.message}")
+            return null
+        } finally {
+            if (!adoptedCpu) {
+                runCatching { cpuInterp.close() }
+            }
+        }
+    }
+
+    private fun estimateMeanLuma(argb: IntArray): Int {
+        if (argb.isEmpty()) return 0
+        val step = (argb.size / 64).coerceAtLeast(1)
+        var sum = 0L
+        var count = 0
+        var i = 0
+        while (i < argb.size) {
+            val px = argb[i]
+            val r = (px ushr 16) and 0xFF
+            val g = (px ushr 8) and 0xFF
+            val b = px and 0xFF
+            sum += (r * 77 + g * 150 + b * 29) ushr 8
+            count++
+            i += step
+        }
+        return if (count > 0) (sum / count).toInt() else 0
+    }
+
     private fun loadModelAsset(assetPath: String): MappedByteBuffer? = runCatching {
         appContext.assets.openFd(assetPath).use { afd ->
             FileInputStream(afd.fileDescriptor).use { fis ->
@@ -881,6 +1097,9 @@ class TboxVisionEngine(
         private const val MODEL_ASSET_PATH = "models/efficientdet_lite0.tflite"
         const val MODEL_INPUT_SIZE = 320
         private const val MIN_DET_SCORE = 0.34f
+        private const val NNAPI_ZERO_FAILOVER_FRAMES = 8
+        private const val NNAPI_LOW_CEILING_RECHECK_FRAMES = 15
+        private const val NNAPI_PARITY_MAX_DIFF = 0.12f
         private const val OCR_INTERVAL_MS = 300L
         private const val MIN_OCR_SPEED_MPS = 2.2 // ~5 mph (catches city & school-zone signs too)
 

@@ -315,6 +315,10 @@ fun TacticalHudScreen(
         }
 
         // 1. Full-bleed 60 FPS Lockstep Map Surface (Dual Engine: Google Maps + Live Traffic OR Offline MapLibre)
+        // Pause live map GL rendering & 60 FPS Choreographer updates whenever full-screen AR Camera
+        // completely occludes the map, keeping MapView warm in memory for instant resume on mode switch.
+        val mapRenderPaused = effectiveArMode == ArDisplayMode.FULLSCREEN ||
+            (effectiveArMode == ArDisplayMode.SPLIT && layoutSpec.mode == HudLayoutMode.COMPACT_OVERLAY)
         val useGoogleMaps = controller.isGoogleMapsEngineActive(settings)
         if (useGoogleMaps) {
             GoogleMapsSurface(
@@ -336,6 +340,7 @@ fun TacticalHudScreen(
                 rallyCallouts = rallyState.upcomingCallouts,
                 manualZoomDelta = manualZoomDelta,
                 recenterNonce = recenterNonce,
+                renderPaused = mapRenderPaused,
                 onFreePanChanged = { freePanMode = it },
                 onMapLongPress = { pt -> droppedPin = pt },
                 modifier = Modifier.fillMaxSize(),
@@ -361,6 +366,7 @@ fun TacticalHudScreen(
                 rallyCallouts = rallyState.upcomingCallouts,
                 manualZoomDelta = manualZoomDelta,
                 recenterNonce = recenterNonce,
+                renderPaused = mapRenderPaused,
                 onFreePanChanged = { freePanMode = it },
                 onMapLongPress = { pt -> droppedPin = pt },
                 modifier = Modifier.fillMaxSize(),

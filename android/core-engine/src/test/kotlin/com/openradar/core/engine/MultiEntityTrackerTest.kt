@@ -4,6 +4,7 @@ import com.openradar.core.engine.ar.ArCameraModel
 import com.openradar.core.engine.ar.CommaArLead
 import com.openradar.core.engine.ar.CommaArSettings
 import com.openradar.core.engine.ar.CommaArTelemetry
+import com.openradar.core.engine.ar.EfficientDetRawDecoder
 import com.openradar.core.engine.ar.MultiEntityTracker
 import com.openradar.core.engine.ar.PathIntersectKind
 import com.openradar.core.engine.ar.RawEntityObservation
@@ -143,5 +144,56 @@ class MultiEntityTrackerTest {
         assertTrue(ent!!.radarAnchored)
         assertEquals(26.5, ent.xFwdM, 0.9)
         assertTrue("Expected negative closing vxRel anchored toward -3.4", ent.vxRelMps < -2.0)
+    }
+
+    @Test
+    fun lowFpsThermalThrottleDoesNotStarveTracks() {
+        val tracker = MultiEntityTracker()
+        val settings = CommaArSettings()
+        val telemetry = CommaArTelemetry(camWidth = camWidth, camHeight = camHeight, focalPx = 567.0, camHeightM = camHeightM)
+
+        // Simulate 1.0 FPS CRITICAL thermal cadence (1,050 ms between frames) with a missed frame
+        val obs = listOf(synthObs(TrackedEntityKind.CAR, xFwdM = 34.0, yRightM = 3.5, conf = 0.72f))
+        val s1 = tracker.update(obs, camera, telemetry, vEgoMps = 30.0, settings = settings, nowMs = 10_000L)
+        assertEquals(1, s1.entities.size)
+
+        val s2 = tracker.update(obs, camera, telemetry, vEgoMps = 30.0, settings = settings, nowMs = 11_050L)
+        assertEquals("High-confidence car should confirm by frame 2 at 1 FPS", 1, s2.confirmedCount)
+
+        // Single missed frame at 1,050 ms should coast cleanly instead of getting pruned by 900 ms ceiling
+        val s3 = tracker.update(emptyList(), camera, telemetry, vEgoMps = 30.0, settings = settings, nowMs = 12_100L)
+        assertEquals("Track must survive 1 missed frame at 1 FPS cadence", 1, s3.confirmedCount)
+
+        val s4 = tracker.update(obs, camera, telemetry, vEgoMps = 30.0, settings = settings, nowMs = 13_150L)
+        assertEquals(1, s4.confirmedCount)
+        assertEquals(s2.entities.single().trackId, s4.entities.single().trackId)
+    }
+
+    @Test
+    fun decodeAndNmsWithStatsReportsPeakScoresAndNonFiniteOutputs() {
+        val anchors = EfficientDetRawDecoder.buildLite0Anchors()
+        val numAnchors = EfficientDetRawDecoder.LITE0_NUM_ANCHORS
+        val numClasses = EfficientDetRawDecoder.LITE0_NUM_CLASSES
+        val scores = FloatArray(numAnchors * numClasses)
+        val boxes = FloatArray(numAnchors * 4)
+        val targets = intArrayOf(2, 7)
+
+        // All-zero outputs (broken NNAPI driver signature)
+        val zeroStats = EfficientDetRawDecoder.decodeAndNmsWithStats(scores, boxes, anchors, numAnchors, numClasses, targets)
+        assertTrue(zeroStats.detections.isEmpty())
+        assertEquals(0f, zeroStats.maxTargetScore, 1e-6f)
+        assertEquals(0f, zeroStats.maxAnyClassScore, 1e-6f)
+        assertEquals(0, zeroStats.nonFiniteCount)
+
+        // Non-target class signal (empty road background) + finite check
+        scores[0 * numClasses + 50] = 0.14f
+        val bgStats = EfficientDetRawDecoder.decodeAndNmsWithStats(scores, boxes, anchors, numAnchors, numClasses, targets)
+        assertTrue(bgStats.detections.isEmpty())
+        assertEquals(0.14f, bgStats.maxAnyClassScore, 1e-4f)
+
+        // NaN output check
+        scores[8 * numClasses + 2] = Float.NaN
+        val nanStats = EfficientDetRawDecoder.decodeAndNmsWithStats(scores, boxes, anchors, numAnchors, numClasses, targets)
+        assertTrue(nanStats.nonFiniteCount >= 1)
     }
 }

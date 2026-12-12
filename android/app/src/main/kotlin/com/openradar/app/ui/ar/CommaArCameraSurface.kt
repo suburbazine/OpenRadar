@@ -175,9 +175,11 @@ fun CommaArCameraSurface(
         else -> 760
     }
 
-    // Subtle breathing animation for floating 3D turn chevron & orbiting patrol aircraft rings
+    // Subtle breathing animation for floating 3D turn chevron & orbiting patrol aircraft rings.
+    // Keep as State<Float> and read ONLY inside Canvas draw lambda so CommaArCameraSurface
+    // never recomposes at 60 FPS!
     val infiniteTransition = rememberInfiniteTransition(label = "ar_hud_pulse")
-    val pulsePhase by infiniteTransition.animateFloat(
+    val pulsePhaseState = infiniteTransition.animateFloat(
         initialValue = 0f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
@@ -187,7 +189,7 @@ fun CommaArCameraSurface(
         label = "ar_pulse",
     )
     // Smooth near-to-far traveling glow wave along 3D road arrows inside the planner corridor
-    val arrowWavePhase by infiniteTransition.animateFloat(
+    val arrowWavePhaseState = infiniteTransition.animateFloat(
         initialValue = 0f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
@@ -370,6 +372,8 @@ fun CommaArCameraSurface(
 
         Canvas(modifier = Modifier.fillMaxSize()) {
             if (size.width < 8f || size.height < 8f) return@Canvas
+            val pulsePhase = pulsePhaseState.value
+            val arrowWavePhase = arrowWavePhaseState.value
             val scaleFactor = (size.width / 600f).safeCoerceIn(0.68f, 1.35f)
 
             // Subtle top & bottom vignette for high-contrast HUD legibility in bright sun
@@ -529,19 +533,19 @@ fun CommaArCameraSurface(
                 )
             }
 
-            // Layer 4b: All-Vehicle 3D Trajectory Path Plotting & Tactical Entity Markers
+            // Layer 4b: All-Vehicle 3D Trajectory Path Plotting & Tactical Entity Brackets
             if (arSettings.tboxVisionEnabled &&
                 arSettings.visionMultiEntityTrackingEnabled &&
                 multiEntityState.entities.isNotEmpty()
             ) {
                 val plotAllowed = arSettings.visionEntityPathPlotEnabled && thermalState.pathPlotAllowed
                 for (ent in multiEntityState.entities) {
-                    if (!ent.confirmed) continue
+                    if (!ent.confirmed && ent.conf < 0.44f) continue
                     drawTrackedEntityPathAndTag(
                         entity = ent,
                         camera = cameraModel,
                         viewport = viewport,
-                        plotPath = plotAllowed,
+                        plotPath = plotAllowed && ent.confirmed,
                         skipBoxIfRadarLead = arSettings.showLeadBrackets && ent.radarAnchored && scene.leads.isNotEmpty(),
                         pulse = pulsePhase,
                         scaleFactor = scaleFactor,
@@ -1343,21 +1347,72 @@ private fun DrawScope.drawTrackedEntityPathAndTag(
         }
     }
 
-    // 2. Ground contact micro-bracket + distance/converging pill (skip duplicate box on primary Comma lead)
+    // 2. Crisp 4-corner tactical bounding box + distance/converging pill (skip duplicate box on primary Comma lead)
     if (skipBoxIfRadarLead && entity.threatLevel == TrackThreatLevel.CALM) return
-    val basePt = entity.predictedPathCarFrame.firstOrNull()?.let { camera.project(it, viewport) } ?: return
-    if (basePt.x !in 10f..(size.width - 10f) || basePt.y !in 16f..(size.height - 8f)) return
 
-    val halfW = ((entity.kind.halfWidthM / entity.xFwdM.coerceAtLeast(3.0)) * camera.effectiveFocalPx(viewport))
-        .toFloat()
-        .safeCoerceIn(10f * scaleFactor, 72f * scaleFactor)
-    val tickH = (halfW * 0.35f).safeCoerceIn(5f * scaleFactor, 18f * scaleFactor)
-    val bracketAlpha = if (entity.threatLevel == TrackThreatLevel.CALM) 0.55f else 0.92f
-    // Sleek bottom corner ticks anchored cleanly to road contact
-    drawLine(accent.copy(alpha = bracketAlpha), Offset(basePt.x - halfW, basePt.y), Offset(basePt.x - halfW + tickH, basePt.y), strokeWidth = 2.0f * scaleFactor)
-    drawLine(accent.copy(alpha = bracketAlpha), Offset(basePt.x - halfW, basePt.y), Offset(basePt.x - halfW, basePt.y - tickH), strokeWidth = 2.0f * scaleFactor)
-    drawLine(accent.copy(alpha = bracketAlpha), Offset(basePt.x + halfW, basePt.y), Offset(basePt.x + halfW - tickH, basePt.y), strokeWidth = 2.0f * scaleFactor)
-    drawLine(accent.copy(alpha = bracketAlpha), Offset(basePt.x + halfW, basePt.y), Offset(basePt.x + halfW, basePt.y - tickH), strokeWidth = 2.0f * scaleFactor)
+    val hasValid2dBox = entity.x2 > entity.x1 + 0.01f && entity.y2 > entity.y1 + 0.01f
+    val leftX: Float
+    val topY: Float
+    val rightX: Float
+    val bottomY: Float
+    if (hasValid2dBox) {
+        leftX = (entity.x1 * size.width).safeCoerceIn(4f, size.width - 14f)
+        topY = (entity.y1 * size.height).safeCoerceIn(4f, size.height - 14f)
+        rightX = (entity.x2 * size.width).safeCoerceIn(leftX + 12f, size.width - 4f)
+        bottomY = (entity.y2 * size.height).safeCoerceIn(topY + 12f, size.height - 4f)
+    } else {
+        val basePt = entity.predictedPathCarFrame.firstOrNull()?.let { camera.project(it, viewport) } ?: return
+        if (basePt.x !in 10f..(size.width - 10f) || basePt.y !in 16f..(size.height - 8f)) return
+        val halfW = ((entity.kind.halfWidthM / entity.xFwdM.coerceAtLeast(3.0)) * camera.effectiveFocalPx(viewport))
+            .toFloat()
+            .safeCoerceIn(14f * scaleFactor, 84f * scaleFactor)
+        val boxH = (halfW * 1.25f).safeCoerceIn(16f * scaleFactor, 96f * scaleFactor)
+        leftX = (basePt.x - halfW).safeCoerceIn(4f, size.width - 14f)
+        rightX = (basePt.x + halfW).safeCoerceIn(leftX + 12f, size.width - 4f)
+        bottomY = basePt.y.safeCoerceIn(18f, size.height - 4f)
+        topY = (bottomY - boxH).safeCoerceIn(4f, bottomY - 12f)
+    }
+
+    val boxW = rightX - leftX
+    val boxH = bottomY - topY
+    val corner = (minOf(boxW, boxH) * 0.28f).safeCoerceIn(6f * scaleFactor, 20f * scaleFactor)
+    val bracketAlpha = when {
+        !entity.confirmed -> 0.45f
+        entity.threatLevel == TrackThreatLevel.CRITICAL -> 0.78f + 0.22f * pulse
+        entity.threatLevel == TrackThreatLevel.CAUTION -> 0.94f
+        else -> 0.82f
+    }
+    val boxStroke = when {
+        !entity.confirmed -> 1.6f * scaleFactor
+        entity.threatLevel == TrackThreatLevel.CRITICAL -> 3.2f * scaleFactor
+        entity.threatLevel == TrackThreatLevel.CAUTION -> 2.6f * scaleFactor
+        else -> 2.1f * scaleFactor
+    }
+
+    if (entity.confirmed && entity.threatLevel != TrackThreatLevel.CALM) {
+        drawRect(
+            color = accent.copy(alpha = if (entity.threatLevel == TrackThreatLevel.CRITICAL) 0.14f else 0.09f),
+            topLeft = Offset(leftX, topY),
+            size = androidx.compose.ui.geometry.Size(boxW, boxH),
+        )
+    }
+
+    // 4 crisp tactical corner brackets around the detected entity
+    val bracketColor = accent.copy(alpha = bracketAlpha)
+    // Top-left
+    drawLine(bracketColor, Offset(leftX, topY + corner), Offset(leftX, topY), strokeWidth = boxStroke, cap = StrokeCap.Round)
+    drawLine(bracketColor, Offset(leftX, topY), Offset(leftX + corner, topY), strokeWidth = boxStroke, cap = StrokeCap.Round)
+    // Top-right
+    drawLine(bracketColor, Offset(rightX - corner, topY), Offset(rightX, topY), strokeWidth = boxStroke, cap = StrokeCap.Round)
+    drawLine(bracketColor, Offset(rightX, topY), Offset(rightX, topY + corner), strokeWidth = boxStroke, cap = StrokeCap.Round)
+    // Bottom-left
+    drawLine(bracketColor, Offset(leftX, bottomY - corner), Offset(leftX, bottomY), strokeWidth = boxStroke, cap = StrokeCap.Round)
+    drawLine(bracketColor, Offset(leftX, bottomY), Offset(leftX + corner, bottomY), strokeWidth = boxStroke, cap = StrokeCap.Round)
+    // Bottom-right
+    drawLine(bracketColor, Offset(rightX - corner, bottomY), Offset(rightX, bottomY), strokeWidth = boxStroke, cap = StrokeCap.Round)
+    drawLine(bracketColor, Offset(rightX, bottomY), Offset(rightX, bottomY - corner), strokeWidth = boxStroke, cap = StrokeCap.Round)
+
+    if (!entity.confirmed) return
 
     val distLabel = if (unitMetric) {
         "${entity.xFwdM.roundToInt()}m"
@@ -1369,17 +1424,17 @@ private fun DrawScope.drawTrackedEntityPathAndTag(
     } else {
         "${entity.kind.label} $distLabel"
     }
-    if (entity.threatLevel != TrackThreatLevel.CALM || entity.xFwdM <= 42.0) {
+    if (entity.threatLevel != TrackThreatLevel.CALM || entity.xFwdM <= 95.0) {
         drawTagPill(
-            centerX = basePt.x.safeCoerceIn(44f * scaleFactor, size.width - 44f * scaleFactor),
-            bottomY = (basePt.y - tickH - 3f * scaleFactor).coerceAtLeast(24f * scaleFactor),
+            centerX = ((leftX + rightX) * 0.5f).safeCoerceIn(44f * scaleFactor, size.width - 44f * scaleFactor),
+            bottomY = (topY - 4f * scaleFactor).coerceAtLeast(24f * scaleFactor),
             text = tag,
             accent = accent,
-            textSizePx = (if (entity.threatLevel == TrackThreatLevel.CALM) 9.2f else 10.8f) * scaleFactor * (density / 1.5f).coerceIn(0.85f, 1.35f),
+            textSizePx = (if (entity.threatLevel == TrackThreatLevel.CALM) 9.6f else 11.0f) * scaleFactor * (density / 1.5f).coerceIn(0.85f, 1.35f),
             textPaint = textPaint,
             bgPaint = bgPaint,
             borderPaint = borderPaint,
-            bgAlpha = if (entity.threatLevel == TrackThreatLevel.CALM) 160 else 224,
+            bgAlpha = if (entity.threatLevel == TrackThreatLevel.CALM) 186 else 228,
         )
     }
 }

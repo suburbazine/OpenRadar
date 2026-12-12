@@ -962,6 +962,14 @@ object EfficientDetRawDecoder {
         val y2: Float,
     )
 
+    data class DecodeStats(
+        val detections: List<DecodedDetection>,
+        val maxTargetScore: Float,
+        val maxTargetClassId: Int,
+        val maxAnyClassScore: Float,
+        val nonFiniteCount: Int,
+    )
+
     /** Builds the exact 19,206-anchor flat table `[xc, yc, w, h]` for EfficientDet-Lite0 (320x320). */
     fun buildLite0Anchors(): FloatArray {
         val out = FloatArray(LITE0_NUM_ANCHORS * 4)
@@ -1005,12 +1013,44 @@ object EfficientDetRawDecoder {
         scoreThreshold: Float = 0.34f,
         iouThreshold: Float = 0.45f,
         maxResults: Int = 20,
-    ): List<DecodedDetection> {
-        if (numAnchors <= 0 || numClasses <= 0) return emptyList()
+    ): List<DecodedDetection> = decodeAndNmsWithStats(
+        scores = scores,
+        boxes = boxes,
+        anchors = anchors,
+        numAnchors = numAnchors,
+        numClasses = numClasses,
+        targetClasses = targetClasses,
+        scoreThreshold = scoreThreshold,
+        iouThreshold = iouThreshold,
+        maxResults = maxResults,
+    ).detections
+
+    /**
+     * Variant of [decodeAndNms] that also returns peak raw sigmoid score and non-finite count
+     * for live diagnostics and automatic NNAPI output-sanity failover.
+     */
+    fun decodeAndNmsWithStats(
+        scores: FloatArray,
+        boxes: FloatArray,
+        anchors: FloatArray,
+        numAnchors: Int,
+        numClasses: Int,
+        targetClasses: IntArray,
+        scoreThreshold: Float = 0.34f,
+        iouThreshold: Float = 0.45f,
+        maxResults: Int = 20,
+    ): DecodeStats {
+        if (numAnchors <= 0 || numClasses <= 0) {
+            return DecodeStats(emptyList(), 0f, -1, 0f, 0)
+        }
         if (scores.size < numAnchors * numClasses || boxes.size < numAnchors * 4 || anchors.size < numAnchors * 4) {
-            return emptyList()
+            return DecodeStats(emptyList(), 0f, -1, 0f, 0)
         }
         val candidates = ArrayList<DecodedDetection>(32)
+        var maxTargetScore = 0f
+        var maxTargetClassId = -1
+        var nonFiniteCount = 0
+
         for (a in 0 until numAnchors) {
             val sBase = a * numClasses
             var bestCls = -1
@@ -1018,7 +1058,15 @@ object EfficientDetRawDecoder {
             for (c in targetClasses) {
                 if (c < numClasses) {
                     val sc = scores[sBase + c]
-                    if (sc.isFinite() && sc >= bestScore) {
+                    if (!sc.isFinite()) {
+                        nonFiniteCount++
+                        continue
+                    }
+                    if (sc > maxTargetScore) {
+                        maxTargetScore = sc
+                        maxTargetClassId = c
+                    }
+                    if (sc >= bestScore) {
                         bestScore = sc
                         bestCls = c
                     }
@@ -1036,6 +1084,10 @@ object EfficientDetRawDecoder {
             val dx = boxes[bBase + 1]
             val dh = boxes[bBase + 2].coerceIn(-6f, 6f)
             val dw = boxes[bBase + 3].coerceIn(-6f, 6f)
+            if (!dy.isFinite() || !dx.isFinite() || !dh.isFinite() || !dw.isFinite()) {
+                nonFiniteCount++
+                continue
+            }
 
             val yc = dy * ah + ayc
             val xc = dx * aw + axc
@@ -1050,7 +1102,29 @@ object EfficientDetRawDecoder {
 
             candidates += DecodedDetection(bestCls, bestScore, x1, y1, x2, y2)
         }
-        if (candidates.isEmpty()) return emptyList()
+
+        // If target scores are very low, run a lightweight strided probe across all 90 classes
+        // to distinguish an empty rural highway from a dead/zero-output NNAPI driver.
+        var maxAnyClassScore = maxTargetScore
+        if (maxTargetScore < 0.05f) {
+            var a = 0
+            while (a < numAnchors) {
+                val sBase = a * numClasses
+                for (c in 0 until numClasses) {
+                    val sc = scores[sBase + c]
+                    if (!sc.isFinite()) {
+                        nonFiniteCount++
+                    } else if (sc > maxAnyClassScore) {
+                        maxAnyClassScore = sc
+                    }
+                }
+                a += 8
+            }
+        }
+
+        if (candidates.isEmpty()) {
+            return DecodeStats(emptyList(), maxTargetScore, maxTargetClassId, maxAnyClassScore, nonFiniteCount)
+        }
         candidates.sortByDescending { it.score }
 
         val kept = ArrayList<DecodedDetection>(min(maxResults, candidates.size))
@@ -1067,7 +1141,7 @@ object EfficientDetRawDecoder {
                 if (kept.size >= maxResults) break
             }
         }
-        return kept
+        return DecodeStats(kept, maxTargetScore, maxTargetClassId, maxAnyClassScore, nonFiniteCount)
     }
 
     private fun iou(a: DecodedDetection, b: DecodedDetection): Float {

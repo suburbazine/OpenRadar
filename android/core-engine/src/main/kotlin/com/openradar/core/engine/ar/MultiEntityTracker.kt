@@ -259,12 +259,13 @@ class MultiEntityTracker {
         viewportForCroppedInput: ArViewport? = null,
         nowMs: Long = System.currentTimeMillis(),
     ): MultiEntityTrackingSnapshot {
-        val dtSec = if (lastUpdateMs > 0L) {
-            ((nowMs - lastUpdateMs).coerceIn(40L, 1_500L)) / 1000.0
+        val dtMs = if (lastUpdateMs > 0L) {
+            (nowMs - lastUpdateMs).coerceIn(40L, 2_500L)
         } else {
-            0.20
+            200L
         }
-        if (lastUpdateMs > 0L && (nowMs - lastUpdateMs) > 2_500L) {
+        val dtSec = dtMs / 1000.0
+        if (lastUpdateMs > 0L && (nowMs - lastUpdateMs) > 4_500L) {
             tracks.clear()
         }
         lastUpdateMs = nowMs
@@ -363,6 +364,8 @@ class MultiEntityTracker {
         }
 
         // 5. Increment miss counter & prune stale/behind tracks
+        // Scale coast timeout to the active vision cadence so low-FPS thermal tiers (1-2 FPS) never starve tracks.
+        val effectiveMaxCoastMs = max(MAX_COAST_MS, (dtMs * 2.4).toLong()).coerceAtMost(3_200L)
         val it = tracks.iterator()
         while (it.hasNext()) {
             val tr = it.next()
@@ -370,8 +373,8 @@ class MultiEntityTracker {
                 tr.missedFrames++
             }
             val staleMs = nowMs - tr.lastSeenMs
-            val maxMisses = if (tr.ageFrames >= 3) MAX_MISSED_FRAMES_CONFIRMED else 1
-            if (tr.missedFrames > maxMisses || staleMs > MAX_COAST_MS || tr.x < 1.5 || tr.x > 125.0) {
+            val maxMisses = if (tr.ageFrames >= 2) MAX_MISSED_FRAMES_CONFIRMED else 1
+            if (tr.missedFrames > maxMisses || staleMs > effectiveMaxCoastMs || tr.x < 1.5 || tr.x > 125.0) {
                 it.remove()
             }
         }
@@ -386,8 +389,10 @@ class MultiEntityTracker {
         var bestAlert: PathIntersectAlert? = null
 
         for (tr in tracks) {
-            val confirmed = tr.ageFrames >= MIN_CONFIRMED_FRAMES || (tr.radarAnchored && tr.ageFrames >= 2)
-            val predictedPath = if (confirmed) {
+            val confirmed = tr.ageFrames >= MIN_CONFIRMED_FRAMES ||
+                (tr.radarAnchored && tr.ageFrames >= 2) ||
+                (tr.conf >= 0.48f && tr.ageFrames >= 2)
+            val predictedPath = if (confirmed || tr.radarAnchored) {
                 buildPredictedWorldPath(
                     x0 = tr.x,
                     y0 = tr.y,
