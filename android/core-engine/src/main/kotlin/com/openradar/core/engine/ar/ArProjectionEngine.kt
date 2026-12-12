@@ -497,6 +497,16 @@ object ArSceneBuilder {
     private const val DECLUTTER_MIN_SEP_X_PX = 64f
     private const val DECLUTTER_MIN_SEP_Y_PX = 44f
     private const val DECLUTTER_STEP_Y_PX = 48f
+    private const val WIDE_LENS_FOCAL_THRESHOLD_PX = 800.0
+    private const val WIDE_LENS_MIN_DRAW_X_M = 2.6
+    private const val NARROW_LENS_MIN_DRAW_X_M = 1.0
+    private const val MAX_LANE_DRAW_X_M = 140.0
+    private const val MAX_LANE_LATERAL_M = 25.0
+    private const val MAX_ABOVE_HORIZON_FRAC = 0.08f
+    private const val MOVING_LANE_MIN_PROB = 0.15
+    private const val MOVING_EDGE_MIN_PROB = 0.28
+    private const val PARKED_LANE_MIN_PROB = 0.30
+    private const val PARKED_EDGE_MIN_PROB = 0.45
 
     private val ROAD_THREAT_KINDS = setOf(
         ThreatKind.POLICE,
@@ -543,21 +553,56 @@ object ArSceneBuilder {
             ?: telemetry?.takeIf { it.gpsValid }?.gpsAltM?.takeIf { it.isFinite() }
             ?: 0.0
 
+        val rawPath = telemetry?.path ?: emptyList()
+        val isWideLens = camera.focalPx < WIDE_LENS_FOCAL_THRESHOLD_PX ||
+            telemetry?.cam?.trim()?.lowercase(Locale.US) in setOf("wide", "wide_road", "ecam")
+        val nearClipX = if (isWideLens) WIDE_LENS_MIN_DRAW_X_M else NARROW_LENS_MIN_DRAW_X_M
+        val plannerPts = extractPlannerPoints(rawPath, camHeightM)
+        val pathMaxX = plannerPts.lastOrNull()?.xFwd?.coerceIn(3.0, MAX_LANE_DRAW_X_M) ?: MAX_LANE_DRAW_X_M
+        val parkedUnengaged = telemetry != null && !telemetry.engaged && telemetry.vEgoMps < 0.8
+
         // 1. Chronos driving path ribbon (±0.9 m half-width; protocol.py already delivers road-surface z ≈ +camHeightM)
         val (pathLeft, pathRight) = if (settings.showChronosPath && telemetry != null && telemetry.path.size >= 2) {
-            projectChronosPathRibbon(telemetry.path, camHeightM, camera, viewport)
+            projectChronosPathRibbon(
+                rawPath = telemetry.path,
+                camHeightM = camHeightM,
+                minX = nearClipX,
+                horizonY = horizonY,
+                camera = camera,
+                viewport = viewport,
+            )
         } else {
             emptyList<ArScreenPoint>() to emptyList()
         }
 
-        // 2. Lane lines & road edges
+        // 2. Lane lines & road edges (strictly clipped to planner pathMaxX and hood nearClipX, matching openpilot ModelRenderer)
+        val laneMinProb = if (parkedUnengaged) PARKED_LANE_MIN_PROB else MOVING_LANE_MIN_PROB
+        val edgeMinProb = if (parkedUnengaged) PARKED_EDGE_MIN_PROB else MOVING_EDGE_MIN_PROB
         val laneLines = if (settings.showLaneLines && telemetry != null) {
-            projectLanePolylines(telemetry.lanes, camHeightM, camera, viewport)
+            projectLanePolylines(
+                lanes = telemetry.lanes,
+                camHeightM = camHeightM,
+                minX = nearClipX,
+                maxX = pathMaxX,
+                minProb = laneMinProb,
+                horizonY = horizonY,
+                camera = camera,
+                viewport = viewport,
+            )
         } else {
             emptyList()
         }
         val roadEdges = if (settings.showLaneLines && telemetry != null) {
-            projectLanePolylines(telemetry.edges, camHeightM, camera, viewport)
+            projectLanePolylines(
+                lanes = telemetry.edges,
+                camHeightM = camHeightM,
+                minX = nearClipX,
+                maxX = pathMaxX,
+                minProb = edgeMinProb,
+                horizonY = horizonY,
+                camera = camera,
+                viewport = viewport,
+            )
         } else {
             emptyList()
         }
@@ -570,8 +615,6 @@ object ArSceneBuilder {
         }
 
         // 4. OpenRadar Navigation Route Spine & Carpet (locked inside C4 planner unless route diverges!)
-        val rawPath = telemetry?.path ?: emptyList()
-        val plannerPts = extractPlannerPoints(rawPath, camHeightM)
         val trimmedNavRoute = if (navState != null && navState.isActive && navState.route != null && resolvedEgoPos != null) {
             trimAndResampleRouteAhead(
                 egoPos = resolvedEgoPos,
@@ -719,25 +762,24 @@ object ArSceneBuilder {
     private fun projectChronosPathRibbon(
         rawPath: List<List<Double>>,
         camHeightM: Double,
+        minX: Double,
+        horizonY: Float,
         camera: ArCameraModel,
         viewport: ArViewport,
     ): Pair<List<ArScreenPoint>, List<ArScreenPoint>> {
-        val leftOut = ArrayList<ArScreenPoint>(rawPath.size)
-        val rightOut = ArrayList<ArScreenPoint>(rawPath.size)
+        val clipped = clipPolylineRange(rawPath, camHeightM, minX = minX, maxX = MAX_LANE_DRAW_X_M)
+        if (clipped.size < 2) return emptyList<ArScreenPoint>() to emptyList()
+
+        val leftOut = ArrayList<ArScreenPoint>(clipped.size)
+        val rightOut = ArrayList<ArScreenPoint>(clipped.size)
         val clipMarginX = viewport.widthPx * 1.5f
         val clipMarginY = viewport.heightPx * 1.5f
+        val minAllowedScreenY = horizonY - viewport.heightPx * MAX_ABOVE_HORIZON_FRAC
         var minYSeen = Float.POSITIVE_INFINITY
 
-        for (pt in rawPath) {
-            if (pt.size < 2) continue
-            val x = pt[0]
-            val y = pt[1]
-            // Comma AR Link v1 delivers path, lanes, and edges in unified road-surface camera frame (z ≈ +camHeightM).
-            val zRoad = if (pt.size >= 3) pt[2] else camHeightM
-            if (!x.isFinite() || !y.isFinite() || !zRoad.isFinite() || x < 0.6) continue
-
-            val lScreen = camera.project(x, y - CHRONOS_PATH_HALF_WIDTH_M, zRoad, viewport) ?: continue
-            val rScreen = camera.project(x, y + CHRONOS_PATH_HALF_WIDTH_M, zRoad, viewport) ?: continue
+        for (pt in clipped) {
+            val lScreen = camera.project(pt.xFwd, pt.yRight - CHRONOS_PATH_HALF_WIDTH_M, pt.zDown, viewport) ?: continue
+            val rScreen = camera.project(pt.xFwd, pt.yRight + CHRONOS_PATH_HALF_WIDTH_M, pt.zDown, viewport) ?: continue
 
             if (!isWithinClip(lScreen, viewport, clipMarginX, clipMarginY) ||
                 !isWithinClip(rScreen, viewport, clipMarginX, clipMarginY)
@@ -745,8 +787,9 @@ object ArSceneBuilder {
                 continue
             }
 
-            // Prevent ribbon self-inversion over steep hill crests (matching openpilot ModelRenderer)
+            // Prevent ribbon self-inversion over steep hill crests or parking-lot wall climbs
             val avgY = (lScreen.y + rScreen.y) * 0.5f
+            if (avgY < minAllowedScreenY) break
             if (avgY > minYSeen + 1.0f) continue
             if (avgY < minYSeen) minYSeen = avgY
 
@@ -759,26 +802,33 @@ object ArSceneBuilder {
     private fun projectLanePolylines(
         lanes: List<CommaArLane>,
         camHeightM: Double,
+        minX: Double,
+        maxX: Double,
+        minProb: Double,
+        horizonY: Float,
         camera: ArCameraModel,
         viewport: ArViewport,
     ): List<ArPolyline> {
         val clipMarginX = viewport.widthPx * 1.5f
         val clipMarginY = viewport.heightPx * 1.5f
+        val minAllowedScreenY = horizonY - viewport.heightPx * MAX_ABOVE_HORIZON_FRAC
         val result = ArrayList<ArPolyline>(lanes.size)
 
         for (lane in lanes) {
-            if (!lane.prob.isFinite() || lane.prob < 0.05 || lane.pts.size < 2) continue
-            val projected = ArrayList<ArScreenPoint>(lane.pts.size)
-            for (pt in lane.pts) {
-                if (pt.size < 2) continue
-                val x = pt[0]
-                val y = pt[1]
-                val z = if (pt.size >= 3) pt[2] else camHeightM
-                if (!x.isFinite() || !y.isFinite() || !z.isFinite() || x < 0.6) continue
-                val screen = camera.project(x, y, z, viewport) ?: continue
-                if (isWithinClip(screen, viewport, clipMarginX, clipMarginY)) {
-                    projected.add(screen)
-                }
+            if (!lane.prob.isFinite() || lane.prob < minProb || lane.pts.size < 2) continue
+            val clipped = clipPolylineRange(lane.pts, camHeightM, minX = minX, maxX = maxX)
+            if (clipped.size < 2) continue
+
+            val projected = ArrayList<ArScreenPoint>(clipped.size)
+            var minYSeen = Float.POSITIVE_INFINITY
+            for (pt in clipped) {
+                if (abs(pt.yRight) > MAX_LANE_LATERAL_M) break
+                val screen = camera.project(pt.xFwd, pt.yRight, pt.zDown, viewport) ?: continue
+                if (!isWithinClip(screen, viewport, clipMarginX, clipMarginY)) continue
+                if (screen.y < minAllowedScreenY) break
+                if (screen.y > minYSeen + 2.0f) continue
+                if (screen.y < minYSeen) minYSeen = screen.y
+                projected.add(screen)
             }
             if (projected.size >= 2) {
                 result.add(
@@ -790,6 +840,65 @@ object ArSceneBuilder {
             }
         }
         return result
+    }
+
+    /**
+     * Clips a car-frame 3D polyline strictly to `xFwd in [minX..maxX]` with exact linear interpolation
+     * at both endpoints so lane lines & road edges start cleanly past the vehicle hood and terminate
+     * in lockstep with Comma's active planner horizon.
+     */
+    private fun clipPolylineRange(
+        rawPts: List<List<Double>>,
+        defaultZ: Double,
+        minX: Double,
+        maxX: Double,
+    ): List<CarFramePoint> {
+        if (rawPts.size < 2 || maxX <= minX) return emptyList()
+        val clean = ArrayList<CarFramePoint>(rawPts.size)
+        for (pt in rawPts) {
+            if (pt.size < 2) continue
+            val x = pt[0]
+            val y = pt[1]
+            val z = if (pt.size >= 3) pt[2] else defaultZ
+            if (!x.isFinite() || !y.isFinite() || !z.isFinite() || x < 0.2) continue
+            clean.add(CarFramePoint(xFwd = x, yRight = y, zDown = z))
+        }
+        if (clean.size < 2) return emptyList()
+
+        val out = ArrayList<CarFramePoint>(clean.size + 2)
+        var prev: CarFramePoint? = null
+        for (cur in clean) {
+            if (cur.xFwd < minX) {
+                prev = cur
+                continue
+            }
+            if (out.isEmpty() && prev != null && prev.xFwd < minX && cur.xFwd > prev.xFwd + 1e-4) {
+                val t = ((minX - prev.xFwd) / (cur.xFwd - prev.xFwd)).coerceIn(0.0, 1.0)
+                val interpX = minX
+                val interpY = prev.yRight + (cur.yRight - prev.yRight) * t
+                val interpZ = prev.zDown + (cur.zDown - prev.zDown) * t
+                if (interpX <= maxX) {
+                    out.add(CarFramePoint(interpX, interpY, interpZ))
+                }
+            }
+            if (cur.xFwd > maxX) {
+                val anchor = out.lastOrNull() ?: prev
+                if (anchor != null && anchor.xFwd < maxX && cur.xFwd > anchor.xFwd + 1e-4) {
+                    val t = ((maxX - anchor.xFwd) / (cur.xFwd - anchor.xFwd)).coerceIn(0.0, 1.0)
+                    out.add(
+                        CarFramePoint(
+                            xFwd = maxX,
+                            yRight = anchor.yRight + (cur.yRight - anchor.yRight) * t,
+                            zDown = anchor.zDown + (cur.zDown - anchor.zDown) * t,
+                        ),
+                    )
+                }
+                break
+            }
+            out.add(cur)
+            prev = cur
+        }
+        return out
     }
 
     private fun projectLeads(

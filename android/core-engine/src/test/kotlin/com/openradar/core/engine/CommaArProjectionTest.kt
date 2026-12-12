@@ -1016,4 +1016,58 @@ class CommaArProjectionTest {
         )
         assertNotNull(creepingScene)
     }
+
+    @Test
+    fun parkingLotEdgesClipToPlannerHorizonRejectLowConfidenceAndAvoidHood() {
+        val viewport = ArViewport(800f, 480f)
+        val wideCam = ArCameraModel(camWidth = 1928, camHeight = 1208, focalPx = 567.0)
+
+        // Parked in a parking lot at 0 mph facing a storefront:
+        // - Short planner path stops at 7.0 m (starting at 0.8 m over the hood)
+        // - Hallucinated low-confidence road edges shoot out to 100 m and climb upward (z = -6 m) into the wall
+        // - One confident curb edge extends to 80 m (must be truncated to exact planner pathMaxX = 7.0 m!)
+        val telemetry = CommaArTelemetry(
+            cam = "wide",
+            camWidth = 1928,
+            camHeight = 1208,
+            focalPx = 567.0,
+            camHeightM = 1.22,
+            vEgoMps = 0.0,
+            engaged = false,
+            path = listOf(
+                listOf(0.8, 0.0, 1.22),
+                listOf(2.0, 0.0, 1.22),
+                listOf(4.5, 0.0, 1.22),
+                listOf(7.0, 0.0, 1.22),
+            ),
+            edges = listOf(
+                CommaArLane(
+                    prob = 0.22, // Typical uncertain parking-lot road edge -> must be suppressed
+                    pts = listOf(listOf(1.0, -4.0, 1.22), listOf(30.0, -3.5, 0.2), listOf(90.0, -1.0, -6.0)),
+                ),
+                CommaArLane(
+                    prob = 0.75, // Confident nearby curb -> kept, but clipped cleanly to [2.6m .. 7.0m]
+                    pts = listOf(listOf(1.0, 3.5, 1.22), listOf(5.0, 3.5, 1.22), listOf(40.0, 3.5, 1.22), listOf(80.0, 3.5, -5.0)),
+                ),
+            ),
+        )
+
+        val scene = ArSceneBuilder.build(
+            camera = wideCam,
+            viewport = viewport,
+            telemetry = telemetry,
+            settings = CommaArSettings(),
+        )
+
+        // Hood clipping: wide-lens path must start at >= 2.6 m (not 0.8 m over the hood)
+        assertTrue("Path should project cleanly past the hood", scene.pathLeftEdge.size >= 2)
+        assertTrue("First path depth must be clipped past hood (>=2.55m)", scene.pathLeftEdge.first().depthMeters >= 2.55f)
+
+        // Uncertain parking-lot road edge suppressed, confident curb clipped cleanly to pathMaxX (7.0 m)
+        assertEquals("Only the confident curb edge should render while parked", 1, scene.roadEdges.size)
+        val curbPts = scene.roadEdges.single().points
+        assertTrue("Curb must start past hood (>=2.55m)", curbPts.first().depthMeters >= 2.55f)
+        assertTrue("Curb must stop at planner horizon (<=7.1m), not shoot into building", curbPts.last().depthMeters <= 7.1f)
+        assertTrue("Curb must stay below horizon", curbPts.all { it.y > scene.horizonY })
+    }
 }

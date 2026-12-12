@@ -400,24 +400,27 @@ fun CommaArCameraSurface(
                 )
             }
 
-            // Layer 2: Road Edges & Lane Lines
+            // Layer 2: Road Edges & Lane Lines (proportional confidence alpha so low-certainty parking-lot edges fade cleanly)
             for (edge in scene.roadEdges) {
+                val edgeAlpha = (((edge.confidence - 0.18f) / 0.82f) * 0.85f).coerceIn(0.08f, 0.82f)
                 drawArPolyline(
                     points = edge.points,
-                    color = Color(0xFFF59E0B).copy(alpha = (0.35f + 0.45f * edge.confidence).coerceIn(0.25f, 0.85f)),
+                    color = Color(0xFFF59E0B).copy(alpha = edgeAlpha),
                     strokePx = 2.2f * scaleFactor,
                 )
             }
             for (lane in scene.laneLines) {
+                val laneAlpha = (((lane.confidence - 0.10f) / 0.90f) * 0.92f).coerceIn(0.10f, 0.92f)
                 drawArPolyline(
                     points = lane.points,
-                    color = Color(0xFFF8FAFC).copy(alpha = (0.35f + 0.60f * lane.confidence).coerceIn(0.3f, 0.95f)),
+                    color = Color(0xFFF8FAFC).copy(alpha = laneAlpha),
                     strokePx = 2.8f * scaleFactor,
                 )
             }
 
             // Layer 3: Chronos C4 3D Driving Path Ribbon (outer planner corridor)
             if (scene.pathLeftEdge.size >= 2 && scene.pathLeftEdge.size == scene.pathRightEdge.size) {
+                val parkedSubtle = !engaged && (activeTelemetry?.vEgoMps ?: 0.0) < 0.8
                 val (topCol, botCol, edgeCol) = when {
                     engaged && latActive -> Triple(
                         Color(0x2834D399),
@@ -428,6 +431,11 @@ fun CommaArCameraSurface(
                         Color(0x2238BDF8),
                         Color(0x660EA5E9),
                         Color(0xCC38BDF8),
+                    )
+                    parkedSubtle -> Triple(
+                        Color(0x0EF59E0B),
+                        Color(0x28F59E0B),
+                        Color(0x66FB923C),
                     )
                     else -> Triple(
                         Color(0x18F59E0B),
