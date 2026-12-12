@@ -1,0 +1,235 @@
+package com.openradar.core.radar
+
+import com.openradar.core.engine.model.GeoPoint
+import com.openradar.core.engine.settings.DetectorSettings
+import com.openradar.core.engine.settings.SoftwareAutoMuteMode
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class SmartRadarFilterEngineTest {
+
+    private val intersectionPos = GeoPoint(33.4504, -88.8184)
+
+    @Test
+    fun laserAndKaAreNeverSuppressedEvenWithTrafficLightAndLeadCar() {
+        val store = GpsLockoutStore(storageFile = null)
+        val engine = SmartRadarFilterEngine(store)
+        val cfg = DetectorSettings(
+            softwareAutoMuteEnabled = true,
+            softwareAutoMuteMode = SoftwareAutoMuteMode.FULL_MUTE,
+            softwareAutoMuteDelaySec = 2,
+            bsdAutoLockoutEnabled = true,
+            visionRadarCorrelationEnabled = true,
+            trafficSignalKFilterEnabled = true,
+        )
+        val ctx = RadarVisionContext(
+            driverPos = intersectionPos,
+            driverSpeedMph = 45.0,
+            trafficLightVisible = true,
+            nearbyTrafficSignalMeters = 40.0,
+            leadVehicleDistMeters = 25.0,
+            leadVehicleRelSpeedMps = 0.2,
+            visionVehicleCount = 2,
+            closestVisionVehicleArea = 0.05f,
+        )
+        val kaBogey = RadarBogey(
+            id = "ka1",
+            band = RadarBand.KA,
+            frequencyMhz = 34_720.0,
+            signalStrength = 3,
+            direction = RadarDirection.FRONT,
+        )
+        val laserBogey = RadarBogey(
+            id = "las1",
+            band = RadarBand.LASER,
+            frequencyMhz = null,
+            signalStrength = 8,
+            laserGunName = "DragonEye",
+        )
+
+        val r1 = engine.evaluate(listOf(kaBogey, laserBogey), cfg, ctx, nowMs = 1_000L)
+        val r2 = engine.evaluate(listOf(kaBogey, laserBogey), cfg, ctx, nowMs = 10_000L)
+
+        assertTrue(r1.bogeys.none { it.muted })
+        assertTrue(r2.bogeys.none { it.muted })
+        assertTrue(r2.bogeys.all { it.duckGain == 1.0f })
+        assertFalse(r2.shouldMuteHardwareSpeaker)
+        assertTrue(store.activeLockouts().isEmpty())
+    }
+
+    @Test
+    fun trafficSignalKBandSensorSilencedImmediatelyAndPersistedPermanently() {
+        val store = GpsLockoutStore(storageFile = null)
+        val engine = SmartRadarFilterEngine(store)
+        val cfg = DetectorSettings(
+            trafficSignalKFilterEnabled = true,
+            trafficSignalFastLearnEnabled = true,
+            syncHardwareMuteOnFilter = true,
+        )
+        val kSensor = RadarBogey(
+            id = "k_sig",
+            band = RadarBand.K,
+            frequencyMhz = 24_125.0,
+            signalStrength = 4,
+            direction = RadarDirection.FRONT,
+        )
+        val ctxAtLight = RadarVisionContext(
+            driverPos = intersectionPos,
+            driverSpeedMph = 32.0,
+            trafficLightVisible = true,
+            nearbyTrafficSignalMeters = 85.0,
+            streetName = "Hwy 12",
+        )
+
+        val res = engine.evaluate(listOf(kSensor), cfg, ctxAtLight, nowMs = 10_000L)
+        val filtered = res.bogeys.single()
+        assertTrue(filtered.muted)
+        assertTrue(filtered.lockedOut)
+        assertEquals(MuteReason.TRAFFIC_SENSOR_LOCKOUT, filtered.muteReason)
+        assertTrue(res.shouldMuteHardwareSpeaker)
+        assertNotNull(res.learnedTrafficSensor)
+        assertEquals(LockoutCategory.TRAFFIC_SENSOR, res.learnedTrafficSensor?.category)
+        assertTrue(res.learnedTrafficSensor?.isLockedActive == true)
+
+        // Future pass at the same intersection (even at night with NO camera visibility) stays silent via GpsLockoutStore!
+        val futureEvaluated = store.evaluateAndLearn(kSensor, intersectionPos, nowEpochMs = 500_000L)
+        assertTrue(futureEvaluated.muted)
+        assertEquals(MuteReason.TRAFFIC_SENSOR_LOCKOUT, futureEvaluated.muteReason)
+    }
+
+    @Test
+    fun emergencyVehicleOrNearbyPoliceSuspendsTemporaryKFilters() {
+        val store = GpsLockoutStore(storageFile = null)
+        val engine = SmartRadarFilterEngine(store)
+        val cfg = DetectorSettings(
+            bsdAutoLockoutEnabled = true,
+            visionRadarCorrelationEnabled = true,
+            trafficSignalKFilterEnabled = true,
+        )
+        val kBogey = RadarBogey(
+            id = "k_cop",
+            band = RadarBand.K,
+            frequencyMhz = 24_199.0,
+            signalStrength = 5,
+            direction = RadarDirection.FRONT,
+        )
+        val emergencyCtx = RadarVisionContext(
+            driverPos = intersectionPos,
+            driverSpeedMph = 55.0,
+            trafficLightVisible = true,
+            emergencyVehicleVisible = true,
+            leadVehicleDistMeters = 30.0,
+            leadVehicleRelSpeedMps = 0.0,
+        )
+        val rEmerg = engine.evaluate(listOf(kBogey), cfg, emergencyCtx, nowMs = 5_000L)
+        assertTrue(rEmerg.safetyOverrideActive)
+        assertFalse(rEmerg.bogeys.single().muted)
+
+        val policeCtx = emergencyCtx.copy(
+            emergencyVehicleVisible = false,
+            nearbyPoliceThreatMeters = 400.0,
+        )
+        val rPolice = engine.evaluate(listOf(kBogey), cfg, policeCtx, nowMs = 8_000L)
+        assertTrue(rPolice.safetyOverrideActive)
+        assertFalse(rPolice.bogeys.single().muted)
+    }
+
+    @Test
+    fun hondaBsdWithPacingLeadCreatesTemporaryAutoLockoutThatAutoExpires() {
+        val engine = SmartRadarFilterEngine()
+        val cfg = DetectorSettings(
+            bsdAutoLockoutEnabled = true,
+            bsdTempLockoutSeconds = 60,
+            visionRadarCorrelationEnabled = true,
+            trafficSignalKFilterEnabled = false,
+            softwareAutoMuteEnabled = false,
+        )
+        val bsdBogey = RadarBogey(
+            id = "k_honda",
+            band = RadarBand.K,
+            frequencyMhz = 24_199.0,
+            signalStrength = 3,
+            direction = RadarDirection.FRONT,
+        )
+        val pacingCtx = RadarVisionContext(
+            driverPos = intersectionPos,
+            driverSpeedMph = 68.0,
+            leadVehicleDistMeters = 35.0,
+            leadVehicleRelSpeedMps = 0.5,
+            visionVehicleCount = 1,
+            closestVisionVehicleArea = 0.04f,
+        )
+
+        // Initial detection (< 1.5s): alerts briefly
+        val t0 = engine.evaluate(listOf(bsdBogey), cfg, pacingCtx, nowMs = 1_000L)
+        assertFalse(t0.bogeys.single().muted)
+
+        // After 2.0s of OEM Honda BSM + pacing vehicle: locked out temporarily
+        val t1 = engine.evaluate(listOf(bsdBogey), cfg, pacingCtx, nowMs = 3_000L)
+        assertTrue(t1.bogeys.single().muted)
+        assertEquals(MuteReason.BSD_AUTO_LOCKOUT, t1.bogeys.single().muteReason)
+        assertEquals(1, t1.activeTempLockouts.size)
+
+        // After TTL expires with vehicle gone, fresh K-band on open road alerts again
+        val openRoadCtx = RadarVisionContext(driverPos = GeoPoint(33.4800, -88.8184), driverSpeedMph = 68.0)
+        val t2 = engine.evaluate(listOf(bsdBogey), cfg, openRoadCtx, nowMs = 70_000L)
+        assertFalse(t2.bogeys.single().muted)
+        assertTrue(t2.activeTempLockouts.isEmpty())
+    }
+
+    @Test
+    fun autoDuckAttenuatesAfterDelayAndBreaksOutOnStrongSignal() {
+        val engine = SmartRadarFilterEngine()
+        val cfg = DetectorSettings(
+            softwareAutoMuteEnabled = true,
+            softwareAutoMuteMode = SoftwareAutoMuteMode.DUCK,
+            softwareAutoMuteDelaySec = 4,
+            softwareAutoDuckGain = 0.25f,
+            softwareAutoMuteMaxStrength = 5,
+            bsdAutoLockoutEnabled = false,
+            visionRadarCorrelationEnabled = false,
+            trafficSignalKFilterEnabled = false,
+        )
+        val weakK = RadarBogey(
+            id = "k_door",
+            band = RadarBand.K,
+            frequencyMhz = 24_150.0,
+            signalStrength = 3,
+            direction = RadarDirection.FRONT,
+        )
+        val ctx = RadarVisionContext(driverPos = intersectionPos, driverSpeedMph = 40.0)
+
+        val rStart = engine.evaluate(listOf(weakK), cfg, ctx, nowMs = 1_000L)
+        assertEquals(1.0f, rStart.bogeys.single().duckGain, 0.001f)
+
+        val rDucked = engine.evaluate(listOf(weakK), cfg, ctx, nowMs = 5_500L)
+        assertFalse(rDucked.bogeys.single().muted)
+        assertEquals(0.25f, rDucked.bogeys.single().duckGain, 0.001f)
+
+        // Strength climbs to 7/8 (> maxStrength 5): immediately breaks out to full volume!
+        val strongK = weakK.copy(signalStrength = 7)
+        val rBreakout = engine.evaluate(listOf(strongK), cfg, ctx, nowMs = 6_500L)
+        assertEquals(1.0f, rBreakout.bogeys.single().duckGain, 0.001f)
+    }
+
+    @Test
+    fun hardwareSpeakerMuteNeverFiresWhenSimultaneousUnmutedKaIsActive() {
+        val engine = SmartRadarFilterEngine()
+        val cfg = DetectorSettings(
+            trafficSignalKFilterEnabled = true,
+            syncHardwareMuteOnFilter = true,
+        )
+        val kSensor = RadarBogey(id = "k1", band = RadarBand.K, frequencyMhz = 24_125.0, signalStrength = 3)
+        val kaReal = RadarBogey(id = "ka1", band = RadarBand.KA, frequencyMhz = 35_500.0, signalStrength = 4)
+        val ctx = RadarVisionContext(driverPos = intersectionPos, trafficLightVisible = true)
+
+        val res = engine.evaluate(listOf(kSensor, kaReal), cfg, ctx, nowMs = 5_000L)
+        // K sensor is silenced, Ka stays unmuted, and physical speaker is NOT muted!
+        assertTrue(res.bogeys.first { it.id == "k1" }.muted)
+        assertFalse(res.bogeys.first { it.id == "ka1" }.muted)
+        assertFalse(res.shouldMuteHardwareSpeaker)
+    }
+}

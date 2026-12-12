@@ -157,6 +157,13 @@ data class AlertFilterSettings(
 )
 
 @Serializable
+enum class SoftwareAutoMuteMode {
+    OFF,
+    DUCK,
+    FULL_MUTE,
+}
+
+@Serializable
 data class DetectorSettings(
     val driverMode: DetectorDriverMode = DetectorDriverMode.UNIDEN_BLE,
     val quietRideSpeedMph: Int = 25, // Software auto-mute below this speed for non-Laser bogeys
@@ -166,6 +173,24 @@ data class DetectorSettings(
     val v1DarkModeOnConnect: Boolean = false,
     val autoMuteKaLockoutsAllowed: Boolean = false, // Always false by default for safety
     val frequencyRules: List<FrequencyRule> = defaultFrequencyRules(),
+    // Advanced Auto-Mute / Auto-Duck controls (never mutes Laser or Ka)
+    val softwareAutoMuteEnabled: Boolean = true,
+    val softwareAutoMuteMode: SoftwareAutoMuteMode = SoftwareAutoMuteMode.DUCK,
+    val softwareAutoMuteDelaySec: Int = 4,
+    val softwareAutoDuckGain: Float = 0.30f,
+    val softwareAutoMuteMaxStrength: Int = 5,
+    val rearKMuteEnabled: Boolean = false,
+    val syncHardwareMuteOnFilter: Boolean = true,
+    // BSD / BSM Channel Auto-Lockout controls
+    val bsdAutoLockoutEnabled: Boolean = true,
+    val bsdTempLockoutSeconds: Int = 120,
+    val bsdPromoteToHardwareBlock: Boolean = false,
+    // Vision + Radar Correlation temporary auto-lockout controls
+    val visionRadarCorrelationEnabled: Boolean = true,
+    val visionTempLockoutSeconds: Int = 90,
+    // K-Band Traffic Signal Sensor auto-filter & permanent silencing
+    val trafficSignalKFilterEnabled: Boolean = true,
+    val trafficSignalFastLearnEnabled: Boolean = true,
 ) {
     companion object {
         fun defaultFrequencyRules(): List<FrequencyRule> = listOf(

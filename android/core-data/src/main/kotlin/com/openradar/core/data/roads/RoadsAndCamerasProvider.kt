@@ -53,6 +53,10 @@ class RoadsAndCamerasProvider(
     private var lastOverpassMs: Long = 0L
     @Volatile
     private var cachedOverpassRoad: RoadMatchResult? = null
+    @Volatile
+    private var cachedOverpassTrafficSignals: List<GeoPoint> = emptyList()
+
+    fun nearbyTrafficSignals(): List<GeoPoint> = cachedOverpassTrafficSignals
 
     @Synchronized
     fun configure(roadsSource: TilePackSource?, camerasSource: TilePackSource?) {
@@ -154,7 +158,9 @@ class RoadsAndCamerasProvider(
     private fun queryOverpassRoad(pos: GeoPoint): RoadMatchResult? = runCatching {
         val query = String.format(
             Locale.US,
-            "[out:json][timeout:8];way(around:50,%.5f,%.5f)[\"highway\"~\"^(motorway|motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link|unclassified|residential|living_street|road)$\"];out tags geom 12;",
+            "[out:json][timeout:8];(way(around:50,%.5f,%.5f)[\"highway\"~\"^(motorway|motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link|unclassified|residential|living_street|road)$\"];node(around:350,%.5f,%.5f)[\"highway\"=\"traffic_signals\"];);out tags geom 25;",
+            pos.lat,
+            pos.lon,
             pos.lat,
             pos.lon,
         )
@@ -164,6 +170,7 @@ class RoadsAndCamerasProvider(
             connectTimeoutSec = 6,
             readTimeoutSec = 10,
         ).getOrNull() ?: return@runCatching null
+        cachedOverpassTrafficSignals = extractTrafficSignalsFromDto(result.response)
         parseOverpassRoadDto(result.response, pos)
     }.getOrNull()
 
@@ -248,9 +255,24 @@ class RoadsAndCamerasProvider(
             )
         }
 
+        fun extractTrafficSignalsFromDto(response: OverpassResponseDto): List<GeoPoint> {
+            val out = ArrayList<GeoPoint>()
+            for (el in response.elements) {
+                val tags = el.tags ?: continue
+                if (tags["highway"] != "traffic_signals") continue
+                val lat = el.lat ?: el.center?.lat ?: continue
+                val lon = el.lon ?: el.center?.lon ?: continue
+                if (!lat.isNaN() && !lon.isNaN()) {
+                    out.add(GeoPoint(lat, lon))
+                }
+            }
+            return out
+        }
+
         fun parseOverpassRoadDto(response: OverpassResponseDto, driverPos: GeoPoint): RoadMatchResult? {
             val candidates = ArrayList<RoadCandidate>(response.elements.size)
             for (el in response.elements) {
+                if (el.type == "node") continue
                 val tags = el.tags ?: continue
                 val geomPts = el.geometry?.mapNotNull { g ->
                     if (!g.lat.isNaN() && !g.lon.isNaN()) GeoPoint(g.lat, g.lon) else null

@@ -539,6 +539,7 @@ class PriorityAudioRouter(context: Context) {
         maxUnmutedStrength: Int,
         band: RadarBeepBand,
         nowMs: Long = System.currentTimeMillis(),
+        gainMultiplier: Float = 1.0f,
     ) {
         if (muted || audioSettings.masterMuted) return
         val cfg = audioSettings
@@ -546,7 +547,9 @@ class PriorityAudioRouter(context: Context) {
             RadarBeepBand.LASER, RadarBeepBand.KA, RadarBeepBand.MRCD -> AlertSoundCategory.RADAR_BEEP_CRITICAL
             RadarBeepBand.K, RadarBeepBand.X -> AlertSoundCategory.RADAR_BEEP_STANDARD
         }
-        val seg = policy.planDynamicBeep(maxUnmutedStrength, band, nowMs, cfg) ?: return
+        val rawSeg = policy.planDynamicBeep(maxUnmutedStrength, band, nowMs, cfg) ?: return
+        val scaledGain = (rawSeg.gain * gainMultiplier.coerceIn(0.15f, 1.0f)).coerceIn(0.08f, 0.95f)
+        val seg = if (scaledGain != rawSeg.gain) rawSeg.copy(gain = scaledGain) else rawSeg
         val toneDurMs = (seg.durationMs + seg.pauseAfterMs + 140L).coerceAtLeast(220L)
         val grant = arbiter.tryAcquire(
             category = category,

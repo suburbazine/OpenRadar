@@ -508,6 +508,8 @@ class TboxVisionEngine(
         var roadHazard = false
         var hazardLabel = ""
         var hazardConf = 0f
+        var nearbyVehicleCount = 0
+        var closestVehicleArea = 0f
 
         // 1. Run EfficientDet-Lite0 INT8 on Qualcomm Hexagon NNAPI / XNNPACK
         val interp = interpreter
@@ -615,6 +617,18 @@ class TboxVisionEngine(
                                     x2 = x2,
                                     y2 = y2,
                                 )
+                            }
+                        }
+
+                        COCO_CAR, COCO_MOTORCYCLE, COCO_BUS, COCO_TRUCK -> {
+                            // Lightweight vehicle presence for Radar + Vision BSD temporary auto-lockout correlation
+                            // (not added to AR overlay boxes so the HUD stays clean and uncluttered)
+                            val boxArea = ((x2 - x1).coerceAtLeast(0f) * (y2 - y1).coerceAtLeast(0f))
+                            if (score >= 0.40f && y2 >= 0.30f && boxArea >= 0.004f) {
+                                nearbyVehicleCount++
+                                if (boxArea > closestVehicleArea) {
+                                    closestVehicleArea = boxArea
+                                }
                             }
                         }
 
@@ -731,6 +745,8 @@ class TboxVisionEngine(
             signSpeedLimitMph = confirmedSign?.speedMph ?: 0,
             signWorkZone = confirmedSign?.isWorkZone == true,
             signConf = confirmedSign?.confidence ?: 0f,
+            nearbyVehicleCount = nearbyVehicleCount,
+            closestVehicleArea = closestVehicleArea,
             boxes = boxes.take(8),
             updatedAtMs = nowMs,
         )
@@ -817,6 +833,10 @@ class TboxVisionEngine(
         // Verified 0-based indices against labels.txt embedded inside official efficientdet_lite0.tflite
         private const val COCO_PERSON = 0
         private const val COCO_BICYCLE = 1
+        private const val COCO_CAR = 2
+        private const val COCO_MOTORCYCLE = 3
+        private const val COCO_BUS = 5
+        private const val COCO_TRUCK = 7
         private const val COCO_TRAFFIC_LIGHT = 9
         private const val COCO_STOP_SIGN = 12
         private const val COCO_CAT = 16
@@ -829,6 +849,10 @@ class TboxVisionEngine(
         private val TARGET_COCO_CLASSES = intArrayOf(
             COCO_PERSON,
             COCO_BICYCLE,
+            COCO_CAR,
+            COCO_MOTORCYCLE,
+            COCO_BUS,
+            COCO_TRUCK,
             COCO_TRAFFIC_LIGHT,
             COCO_STOP_SIGN,
             COCO_CAT,

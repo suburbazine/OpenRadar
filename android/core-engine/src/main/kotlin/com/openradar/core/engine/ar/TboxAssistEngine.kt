@@ -49,6 +49,8 @@ data class TboxVisionSnapshot(
     val signSpeedLimitMph: Int = 0,
     val signWorkZone: Boolean = false,
     val signConf: Float = 0f,
+    val nearbyVehicleCount: Int = 0,
+    val closestVehicleArea: Float = 0f,
     val boxes: List<VisionDetectionBox> = emptyList(),
     val updatedAtMs: Long = 0L,
 )

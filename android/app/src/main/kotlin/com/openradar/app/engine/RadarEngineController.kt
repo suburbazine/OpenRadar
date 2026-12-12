@@ -111,14 +111,20 @@ import com.openradar.core.radar.DetectorConnectionState
 import com.openradar.core.radar.DetectorStatus
 import com.openradar.core.radar.FrequencyRuleEngine
 import com.openradar.core.radar.GpsLockoutStore
+import com.openradar.core.radar.LockoutCategory
 import com.openradar.core.radar.LockoutEntry
 import com.openradar.core.radar.MuteReason
 import com.openradar.core.radar.RadarBand
 import com.openradar.core.radar.RadarBogey
 import com.openradar.core.radar.RadarDetectorDriver
 import com.openradar.core.radar.RadarDirection
+import com.openradar.core.radar.RadarVisionContext
+import com.openradar.core.radar.SmartRadarFilterEngine
 import com.openradar.core.radar.StandaloneDetectorDriver
+import com.openradar.core.radar.TemporaryRadarLockout
 import com.openradar.core.radar.UnidenBleDriver
+import com.openradar.core.radar.UnidenHardwareSettingsState
+import com.openradar.core.radar.UnidenSettingsCodec
 import com.openradar.core.radar.ValentineV1G2BleDriver
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -150,6 +156,7 @@ class RadarEngineController(private val appContext: Context) {
     val audioRouter = PriorityAudioRouter(appContext)
     val interpolator = KinematicInterpolator()
     val lockoutStore = GpsLockoutStore(File(appContext.filesDir, "gps_lockouts.json"))
+    private val smartFilterEngine = SmartRadarFilterEngine(lockoutStore)
 
     private val overpassClient = OverpassClient()
     val offlinePackStore = OfflineRegionPackStore(File(appContext.filesDir, "offline_regions"), overpassClient)
@@ -272,6 +279,16 @@ class RadarEngineController(private val appContext: Context) {
 
     private val _detectorStatus = MutableStateFlow(DetectorStatus())
     val detectorStatus: StateFlow<DetectorStatus> = _detectorStatus.asStateFlow()
+
+    val unidenHardwareSettings: StateFlow<UnidenHardwareSettingsState> = unidenDriver.hardwareSettings
+
+    private val _activeTempLockouts = MutableStateFlow<List<TemporaryRadarLockout>>(emptyList())
+    val activeTempLockouts: StateFlow<List<TemporaryRadarLockout>> = _activeTempLockouts.asStateFlow()
+
+    private val _smartFilterSafetyOverride = MutableStateFlow(false)
+    val smartFilterSafetyOverride: StateFlow<Boolean> = _smartFilterSafetyOverride.asStateFlow()
+
+    @Volatile private var lastRawDetectorStatus: DetectorStatus = DetectorStatus()
 
     private val _lockoutEntries = MutableStateFlow(lockoutStore.allEntries())
     val lockoutEntries: StateFlow<List<LockoutEntry>> = _lockoutEntries.asStateFlow()
@@ -808,6 +825,14 @@ class RadarEngineController(private val appContext: Context) {
 
         val urgentVision = snap.greenLightGoEvent || snap.emergencyVehicle || snap.workZone || snap.signSpeedLimitMph > 0
         maybeSendTboxAssistUplink(nowMs, force = urgentVision)
+
+        // Immediately re-evaluate active radar bogeys when camera vision updates
+        // (instant K-band traffic-light sensor silencing or emergency-vehicle safety override!)
+        if (lastRawDetectorStatus.activeBogeys.isNotEmpty() && !_simulationEnabled.value) {
+            scope.launch {
+                applyDetectorStatus(lastRawDetectorStatus)
+            }
+        }
     }
 
     private fun maybeSendTboxAssistUplink(nowMs: Long, force: Boolean) {
@@ -1630,6 +1655,60 @@ class RadarEngineController(private val appContext: Context) {
         activeDriver.setDarkMode(dark)
     }
 
+    fun refreshDetectorHardwareSettings() {
+        activeDriver.refreshHardwareSettings()
+    }
+
+    fun writeDetectorHardwareSetting(writeIndex: Int, value: Int): Boolean {
+        val ok = activeDriver.writeHardwareSetting(writeIndex, value)
+        if (ok) {
+            Log.i("RadarEngineController", "Sent Uniden HW setting BTreqSETC:$writeIndex=$value")
+        }
+        return ok
+    }
+
+    fun writeUnidenUserKBlock(
+        slot1To5: Int,
+        minFreqMhz: Int,
+        maxFreqMhz: Int,
+        direction: Int = 0,
+        mode: Int = 3,
+    ): Boolean {
+        val updates = UnidenSettingsCodec.buildUserKBlockUpdates(
+            slot1To5 = slot1To5,
+            minFreqMhz = minFreqMhz,
+            maxFreqMhz = maxFreqMhz,
+            direction = direction,
+            mode = mode,
+        )
+        val ok = activeDriver.writeHardwareSettingsBatch(updates)
+        if (ok) {
+            Log.i("RadarEngineController", "Programmed Uniden User K Block #$slot1To5: $minFreqMhz..$maxFreqMhz MHz mode=$mode dir=$direction")
+        }
+        return ok
+    }
+
+    fun removeTemporaryLockout(id: String) {
+        smartFilterEngine.removeTemporaryLockout(id)
+        _activeTempLockouts.value = smartFilterEngine.activeTemporaryLockouts()
+        if (lastRawDetectorStatus.activeBogeys.isNotEmpty()) {
+            applyDetectorStatus(lastRawDetectorStatus)
+        }
+    }
+
+    fun clearTemporaryLockouts() {
+        smartFilterEngine.clearTemporaryLockouts()
+        _activeTempLockouts.value = emptyList()
+        if (lastRawDetectorStatus.activeBogeys.isNotEmpty()) {
+            applyDetectorStatus(lastRawDetectorStatus)
+        }
+    }
+
+    fun clearTrafficSensorLockouts() {
+        lockoutStore.clearByCategory(LockoutCategory.TRAFFIC_SENSOR)
+        refreshLockoutFlows()
+    }
+
     fun acknowledgeThreat(threatId: String) {
         acknowledgedThreatIds.add(threatId)
         val pose = _engineState.value.pose
@@ -2093,9 +2172,106 @@ class RadarEngineController(private val appContext: Context) {
         _lockoutCount.value = lockoutStore.activeLockouts().size
     }
 
+    private fun buildRadarVisionContext(nowMs: Long): RadarVisionContext {
+        val st = _engineState.value
+        val pose = st.pose
+        val pos = pose?.position?.takeIf { it.isValid() }
+        val speedMph = pose?.speedMph ?: 0.0
+
+        val vis = tboxVisionEngine.snapshot.value
+        val visionFresh = vis.updatedAtMs > 0L && (nowMs - vis.updatedAtMs) <= 2_500L
+        val tlVisible = visionFresh && vis.trafficLight != com.openradar.core.engine.ar.TrafficLightState.NONE
+        val emergencyVisible = visionFresh && vis.emergencyVehicle
+
+        val leads = commaArState.value.telemetry?.leads.orEmpty()
+        val bestLead = leads
+            .filter { it.prob >= 0.45 && it.dRel > 1.0 && it.dRel <= 120.0 }
+            .minByOrNull { it.dRel }
+
+        val nearestPoliceMeters = st.activeThreats
+            .filter { it.kind == ThreatKind.POLICE }
+            .minOfOrNull { it.distanceMeters }
+
+        var nearestSignalMeters: Double? = null
+        var nearestSignalLabel: String? = null
+        if (pos != null) {
+            for (sign in liveRallyCorridor.signs) {
+                if (sign.kind == RallySignKind.TRAFFIC_SIGNAL) {
+                    val d = pos.distanceMetersTo(sign.position)
+                    if (nearestSignalMeters == null || d < nearestSignalMeters) {
+                        nearestSignalMeters = d
+                        nearestSignalLabel = sign.label?.takeIf { it.isNotBlank() } ?: "Traffic Signal"
+                    }
+                }
+            }
+            for (sigPt in roadsAndCamerasProvider.nearbyTrafficSignals()) {
+                val d = pos.distanceMetersTo(sigPt)
+                if (nearestSignalMeters == null || d < nearestSignalMeters) {
+                    nearestSignalMeters = d
+                    nearestSignalLabel = "Traffic Signal"
+                }
+            }
+        }
+
+        return RadarVisionContext(
+            driverPos = pos,
+            driverSpeedMph = speedMph,
+            trafficLightVisible = tlVisible,
+            trafficLightStateLabel = if (tlVisible) vis.trafficLight.name else "",
+            emergencyVehicleVisible = emergencyVisible,
+            nearbyPoliceThreatMeters = nearestPoliceMeters,
+            nearbyTrafficSignalMeters = nearestSignalMeters,
+            nearbyTrafficSignalLabel = nearestSignalLabel,
+            leadVehicleDistMeters = bestLead?.dRel,
+            leadVehicleRelSpeedMps = bestLead?.vRel,
+            visionVehicleCount = if (visionFresh) vis.nearbyVehicleCount else 0,
+            closestVisionVehicleArea = if (visionFresh) vis.closestVehicleArea else 0f,
+            streetName = st.currentStreetName,
+        )
+    }
+
     private fun applyDetectorStatus(rawDs: DetectorStatus) {
+        lastRawDetectorStatus = rawDs
+        val nowMs = System.currentTimeMillis()
+        val detCfg = settings.value.detector
         val speedMph = _engineState.value.pose?.speedMph ?: 0.0
-        val processedBogeys = FrequencyRuleEngine.apply(rawDs.activeBogeys, settings.value.detector, speedMph)
+        val ruleBogeys = FrequencyRuleEngine.apply(rawDs.activeBogeys, detCfg, speedMph)
+        val visionCtx = buildRadarVisionContext(nowMs)
+        val smartRes = smartFilterEngine.evaluate(
+            bogeys = ruleBogeys,
+            settings = detCfg,
+            ctx = visionCtx,
+            nowMs = nowMs,
+        )
+        val processedBogeys = smartRes.bogeys
+
+        if (smartRes.shouldMuteHardwareSpeaker && !_simulationEnabled.value) {
+            Log.i("SmartRadarFilter", "Auto-muting hardware detector speaker: ${smartRes.hardwareMuteReason}")
+            activeDriver.requestMute(true)
+        }
+
+        // Optional: promote recurring BSD K-band channel into a free Uniden hardware User K Block slot
+        smartRes.bsdHardwareBlockCandidateMhz?.let { candMhz ->
+            if (detCfg.bsdPromoteToHardwareBlock && detCfg.driverMode == DetectorDriverMode.UNIDEN_BLE && !_simulationEnabled.value) {
+                val hw = unidenDriver.hardwareSettings.value
+                if (hw.loaded && !hw.hasActiveHardwareKBlockCovering(candMhz)) {
+                    val freeSlot = hw.findFreeUserKBlockSlot()
+                    if (freeSlot != null) {
+                        writeUnidenUserKBlock(
+                            slot1To5 = freeSlot,
+                            minFreqMhz = (candMhz - 4).coerceIn(23_900, 24_250),
+                            maxFreqMhz = (candMhz + 4).coerceIn(23_900, 24_250),
+                            direction = 0,
+                            mode = 3, // Mute
+                        )
+                    }
+                }
+            }
+        }
+
+        _activeTempLockouts.value = smartRes.activeTempLockouts
+        _smartFilterSafetyOverride.value = smartRes.safetyOverrideActive
+
         val ds = rawDs.copy(
             activeBogeys = processedBogeys,
             detectorMuted = processedBogeys.isNotEmpty() && processedBogeys.all { it.muted },
@@ -2483,6 +2659,7 @@ class RadarEngineController(private val appContext: Context) {
                             maxUnmutedStrength = top.signalStrength,
                             band = mapRadarBeepBand(top.band),
                             nowMs = System.currentTimeMillis(),
+                            gainMultiplier = top.duckGain,
                         )
                     }
                 }

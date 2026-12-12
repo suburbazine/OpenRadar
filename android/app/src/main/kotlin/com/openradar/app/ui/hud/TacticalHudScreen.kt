@@ -1256,10 +1256,10 @@ private fun RadarBogeyBanner(
                     if (extraCount > 0) {
                         Text("+$extraCount", color = AccentAmber, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     }
-                    if (bogey.muted) {
+                    bogey.muteBadgeLabel?.let { badge ->
                         Text(
-                            text = if (bogey.lockedOut) "LOCKED" else "MUTED",
-                            color = TextMuted,
+                            text = badge,
+                            color = if (bogey.muted) TextMuted else AccentCyan,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Bold,
                         )
@@ -2246,6 +2246,19 @@ private fun RailBogeyCard(
                         }
                     }
                 }
+            }
+
+            // Subtle filter/mute badge on Tactical Rail card so driver always sees BSD / Signal K / Auto-Mute reason
+            bogey.muteBadgeLabel?.let { badge ->
+                Text(
+                    text = bogey.muteDetail?.take(26) ?: badge,
+                    color = if (bogey.muted) AccentCyan else AccentAmber,
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
 
             // Full-width 8-segment hardware signal bar
