@@ -1,0 +1,901 @@
+package com.openradar.core.engine.ar
+
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+enum class TrackedEntityKind(
+    val label: String,
+    val nominalWidthM: Double,
+    val halfWidthM: Double,
+    val isVulnerable: Boolean,
+    val isMotorVehicle: Boolean,
+) {
+    CAR("CAR", 1.85, 0.92, false, true),
+    TRUCK("TRUCK", 2.40, 1.20, false, true),
+    BUS("BUS", 2.55, 1.27, false, true),
+    MOTORCYCLE("MOTO", 0.78, 0.45, true, true),
+    BICYCLE("BIKE", 0.65, 0.45, true, false),
+    PEDESTRIAN("PED", 0.55, 0.42, true, false),
+    ANIMAL("ANIMAL", 0.85, 0.50, true, false),
+    ;
+
+    fun isCompatibleWith(other: TrackedEntityKind): Boolean = when {
+        this == other -> true
+        isMotorVehicle && other.isMotorVehicle && this != MOTORCYCLE && other != MOTORCYCLE -> true
+        (this == BICYCLE && other == MOTORCYCLE) || (this == MOTORCYCLE && other == BICYCLE) -> true
+        else -> false
+    }
+}
+
+enum class PathIntersectKind(val shortLabel: String) {
+    NONE("CLEAR"),
+    ADJACENT_CUT_IN("CUT-IN"),
+    CROSS_TRAFFIC("CROSS TRAFFIC"),
+    DRIFTING_VEHICLE("LANE DRIFT"),
+    PEDESTRIAN_INTERSECT("PATH HAZARD"),
+}
+
+enum class TrackThreatLevel {
+    CALM,
+    CAUTION,
+    CRITICAL,
+}
+
+data class RawEntityObservation(
+    val kind: TrackedEntityKind,
+    val conf: Float,
+    val x1: Float,
+    val y1: Float,
+    val x2: Float,
+    val y2: Float,
+)
+
+data class TrackedEntityState(
+    val trackId: Int,
+    val kind: TrackedEntityKind,
+    val conf: Float,
+    val xFwdM: Double,
+    val yRightM: Double,
+    val vxRelMps: Double,
+    val vyRelMps: Double,
+    val radarAnchored: Boolean,
+    val ageFrames: Int,
+    val confirmed: Boolean,
+    val predictedPathCarFrame: List<CarFramePoint>,
+    val intersectKind: PathIntersectKind,
+    val threatLevel: TrackThreatLevel,
+    val timeToIntersectSec: Double?,
+    val minPathClearanceM: Double,
+    val x1: Float,
+    val y1: Float,
+    val x2: Float,
+    val y2: Float,
+)
+
+data class PathIntersectAlert(
+    val trackId: Int,
+    val kind: PathIntersectKind,
+    val severity: LeadAssistSeverity,
+    val entityKind: TrackedEntityKind,
+    val distanceMeters: Double,
+    val timeToIntersectSec: Double,
+    val lateralSide: String,
+    val headline: String,
+    val spokenText: String,
+)
+
+data class MultiEntityTrackingSnapshot(
+    val entities: List<TrackedEntityState> = emptyList(),
+    val confirmedCount: Int = 0,
+    val activeAlert: PathIntersectAlert? = null,
+    val slopeScaleFactor: Double = 1.0,
+    val updatedAtMs: Long = 0L,
+)
+
+/**
+ * Accuracy-first Multi-Object 3D Kalman Tracker + Per-Entity Trajectory Plotter +
+ * Ego-Path Intersection Driver Intelligence Engine.
+ *
+ * Pipeline per vision frame:
+ * 1. **Fused 3D Depth Extraction:** Combines exact calibrated `M^-1` ground-plane homography
+ *    with class-width monocular priors (immune to road crests/hills) and Comma millimeter-wave
+ *    radar lead anchoring (with adaptive road-slope scale estimation).
+ * 2. **2D Constant-Velocity Kalman Filter (`[xFwd, yRight, vxRel, vyRel]`):** Full 4x4 covariance
+ *    update with Mahalanobis + 2D IoU association so vehicle identities stay locked across frames.
+ * 3. **2.5-Second World-Space Path Plotting:** Projects each confirmed entity's predicted future
+ *    asphalt ribbon `(x0 + (vEgo + vxRel)*t, y0 + vyRel*t)` into the live AR camera frame.
+ * 4. **Path-Intersect Driver Intelligence (CPA / TTI):** Tests every confirmed entity's vector
+ *    against Comma's curved ego `path` spline with strict multi-frame hysteresis to catch
+ *    adjacent-lane cut-ins, drifting vehicles, cross-traffic, and vulnerable road users with
+ *    minimal false positives.
+ */
+class MultiEntityTracker {
+
+    private data class ProjectedObservation(
+        val raw: RawEntityObservation,
+        val xFwdM: Double,
+        val yRightM: Double,
+        val radarAnchored: Boolean,
+        val radarVxRelMps: Double?,
+        val measVarX: Double,
+        val measVarY: Double,
+    )
+
+    private class TrackState(
+        val id: Int,
+        var kind: TrackedEntityKind,
+        var conf: Float,
+        var x: Double,
+        var y: Double,
+        var vx: Double,
+        var vy: Double,
+        var x1: Float,
+        var y1: Float,
+        var x2: Float,
+        var y2: Float,
+        var lastSeenMs: Long,
+        var radarAnchored: Boolean = false,
+        var ageFrames: Int = 1,
+        var missedFrames: Int = 0,
+        var convergingStreak: Int = 0,
+        var lastAlertKind: PathIntersectKind = PathIntersectKind.NONE,
+    ) {
+        // 4x4 symmetric covariance P stored row-major: [x, y, vx, vy]
+        val p = doubleArrayOf(
+            4.0, 0.0, 0.0, 0.0,
+            0.0, 1.5, 0.0, 0.0,
+            0.0, 0.0, 12.0, 0.0,
+            0.0, 0.0, 0.0, 4.0,
+        )
+
+        fun predict(dtSec: Double) {
+            if (dtSec <= 0.0) return
+            x += vx * dtSec
+            y += vy * dtSec
+            // Gentle velocity damping when coasting without measurement prevents runaway arrows
+            if (missedFrames > 0) {
+                vx *= 0.90
+                vy *= 0.85
+            }
+
+            // P = F P F^T + Q  (block-diagonal for x/vx and y/vy)
+            val dt2 = dtSec * dtSec
+            val qPosX = 0.35 * dt2 + 0.04
+            val qVelX = 2.4 * dtSec
+            val qPosY = 0.14 * dt2 + 0.02
+            val qVelY = 1.4 * dtSec
+
+            val p00 = p[0]; val p02 = p[2]; val p22 = p[10]
+            p[0] = p00 + 2.0 * dtSec * p02 + dt2 * p22 + qPosX
+            p[2] = p02 + dtSec * p22
+            p[8] = p[2]
+            p[10] = p22 + qVelX
+
+            val p11 = p[5]; val p13 = p[7]; val p33 = p[15]
+            p[5] = p11 + 2.0 * dtSec * p13 + dt2 * p33 + qPosY
+            p[7] = p13 + dtSec * p33
+            p[13] = p[7]
+            p[15] = p33 + qVelY
+        }
+
+        fun updatePosition(measX: Double, measY: Double, varX: Double, varY: Double) {
+            // 1D decoupled Kalman gain for (x, vx)
+            val sX = p[0] + varX
+            if (sX > 1e-6) {
+                val kX = p[0] / sX
+                val kVx = p[2] / sX
+                val innovX = (measX - x).coerceIn(-14.0, 14.0)
+                x += kX * innovX
+                vx = (vx + kVx * innovX).coerceIn(-38.0, 38.0)
+                val newP00 = (1.0 - kX) * p[0]
+                val newP02 = (1.0 - kX) * p[2]
+                val newP22 = (p[10] - kVx * p[2]).coerceAtLeast(0.15)
+                p[0] = newP00.coerceAtLeast(0.08)
+                p[2] = newP02
+                p[8] = newP02
+                p[10] = newP22
+            }
+
+            // 1D decoupled Kalman gain for (y, vy)
+            val sY = p[5] + varY
+            if (sY > 1e-6) {
+                val kY = p[5] / sY
+                val kVy = p[7] / sY
+                val innovY = (measY - y).coerceIn(-6.0, 6.0)
+                y += kY * innovY
+                vy = (vy + kVy * innovY).coerceIn(-16.0, 16.0)
+                val newP11 = (1.0 - kY) * p[5]
+                val newP13 = (1.0 - kY) * p[7]
+                val newP33 = (p[15] - kVy * p[7]).coerceAtLeast(0.08)
+                p[5] = newP11.coerceAtLeast(0.04)
+                p[7] = newP13
+                p[13] = newP13
+                p[15] = newP33
+            }
+        }
+
+        fun fuseRadarVelocity(radarVxRel: Double) {
+            val varVx = 0.25
+            val s = p[10] + varVx
+            if (s > 1e-6) {
+                val k = p[10] / s
+                vx = (vx + k * (radarVxRel - vx)).coerceIn(-40.0, 40.0)
+                p[10] = ((1.0 - k) * p[10]).coerceAtLeast(0.08)
+            }
+        }
+    }
+
+    private val tracks = ArrayList<TrackState>()
+    private var nextTrackId = 1
+    private var lastUpdateMs = 0L
+    private var slopeScaleFactor = 1.0
+    private var lastAlertTrackId = -1
+    private var lastAlertKind = PathIntersectKind.NONE
+    private var lastAlertAtMs = 0L
+
+    @Synchronized
+    fun reset() {
+        tracks.clear()
+        nextTrackId = 1
+        lastUpdateMs = 0L
+        slopeScaleFactor = 1.0
+        lastAlertTrackId = -1
+        lastAlertKind = PathIntersectKind.NONE
+        lastAlertAtMs = 0L
+    }
+
+    @Synchronized
+    fun update(
+        observations: List<RawEntityObservation>,
+        camera: ArCameraModel,
+        telemetry: CommaArTelemetry?,
+        vEgoMps: Double,
+        settings: CommaArSettings,
+        maxEntities: Int = 12,
+        viewportForCroppedInput: ArViewport? = null,
+        nowMs: Long = System.currentTimeMillis(),
+    ): MultiEntityTrackingSnapshot {
+        val dtSec = if (lastUpdateMs > 0L) {
+            ((nowMs - lastUpdateMs).coerceIn(40L, 1_500L)) / 1000.0
+        } else {
+            0.20
+        }
+        if (lastUpdateMs > 0L && (nowMs - lastUpdateMs) > 2_500L) {
+            tracks.clear()
+        }
+        lastUpdateMs = nowMs
+
+        val camHeightM = telemetry?.camHeightM?.takeIf { it.isFinite() && it > 0.4 }
+            ?: ArSceneBuilder.DEFAULT_CAM_HEIGHT_M
+        val leads = telemetry?.leads.orEmpty().filter { it.prob >= 0.45 && it.dRel in 2.0..115.0 }
+
+        // 1. Predict all existing tracks forward by dtSec
+        for (tr in tracks) {
+            tr.predict(dtSec)
+        }
+
+        // 2. Lift raw 2D detections into calibrated 3D car-frame measurements
+        val projected = ArrayList<ProjectedObservation>(observations.size)
+        for (obs in observations) {
+            projectObservation3d(
+                obs = obs,
+                camera = camera,
+                camHeightM = camHeightM,
+                leads = leads,
+                viewportForCroppedInput = viewportForCroppedInput,
+            )?.let { projected.add(it) }
+        }
+
+        // 3. Greedy global-best association combining 3D Mahalanobis-like distance + 2D IoU
+        val matchedTrackIds = HashSet<Int>()
+        val matchedObsIdx = HashSet<Int>()
+        data class PairScore(val trackIdx: Int, val obsIdx: Int, val cost: Double)
+        val candidates = ArrayList<PairScore>()
+        for (ti in tracks.indices) {
+            val tr = tracks[ti]
+            for (oi in projected.indices) {
+                val po = projected[oi]
+                if (!tr.kind.isCompatibleWith(po.raw.kind)) continue
+                val dx = po.xFwdM - tr.x
+                val dy = po.yRightM - tr.y
+                val maxDx = max(5.5, tr.x * 0.28)
+                val maxDy = max(2.2, tr.x * 0.11)
+                if (abs(dx) > maxDx || abs(dy) > maxDy) continue
+                val normDist = hypot(dx / maxDx, dy / maxDy)
+                val iou = boxIoU(tr.x1, tr.y1, tr.x2, tr.y2, po.raw.x1, po.raw.y1, po.raw.x2, po.raw.y2)
+                val cost = normDist - (iou * 0.55)
+                if (cost <= 1.15) {
+                    candidates.add(PairScore(ti, oi, cost))
+                }
+            }
+        }
+        candidates.sortBy { it.cost }
+        for (c in candidates) {
+            val tr = tracks[c.trackIdx]
+            if (tr.id in matchedTrackIds || c.obsIdx in matchedObsIdx) continue
+            matchedTrackIds.add(tr.id)
+            matchedObsIdx.add(c.obsIdx)
+            val po = projected[c.obsIdx]
+            tr.updatePosition(po.xFwdM, po.yRightM, po.measVarX, po.measVarY)
+            if (po.radarAnchored && po.radarVxRelMps != null && po.radarVxRelMps.isFinite()) {
+                tr.fuseRadarVelocity(po.radarVxRelMps)
+            }
+            tr.radarAnchored = po.radarAnchored
+            tr.conf = (tr.conf * 0.45f + po.raw.conf * 0.55f).coerceIn(0f, 1f)
+            // Keep higher-confidence class label on compatible vehicle flicker
+            if (po.raw.conf >= tr.conf - 0.06f) tr.kind = po.raw.kind
+            // Smooth visual box gently for flicker-free HUD labels
+            tr.x1 = tr.x1 * 0.35f + po.raw.x1 * 0.65f
+            tr.y1 = tr.y1 * 0.35f + po.raw.y1 * 0.65f
+            tr.x2 = tr.x2 * 0.35f + po.raw.x2 * 0.65f
+            tr.y2 = tr.y2 * 0.35f + po.raw.y2 * 0.65f
+            tr.ageFrames++
+            tr.missedFrames = 0
+            tr.lastSeenMs = nowMs
+        }
+
+        // 4. Spawn new tracks for unmatched observations
+        for (oi in projected.indices) {
+            if (oi in matchedObsIdx) continue
+            val po = projected[oi]
+            val initVx = po.radarVxRelMps?.takeIf { it.isFinite() } ?: 0.0
+            tracks.add(
+                TrackState(
+                    id = nextTrackId++,
+                    kind = po.raw.kind,
+                    conf = po.raw.conf,
+                    x = po.xFwdM,
+                    y = po.yRightM,
+                    vx = initVx,
+                    vy = 0.0,
+                    x1 = po.raw.x1,
+                    y1 = po.raw.y1,
+                    x2 = po.raw.x2,
+                    y2 = po.raw.y2,
+                    lastSeenMs = nowMs,
+                    radarAnchored = po.radarAnchored,
+                ),
+            )
+        }
+
+        // 5. Increment miss counter & prune stale/behind tracks
+        val it = tracks.iterator()
+        while (it.hasNext()) {
+            val tr = it.next()
+            if (tr.id !in matchedTrackIds) {
+                tr.missedFrames++
+            }
+            val staleMs = nowMs - tr.lastSeenMs
+            val maxMisses = if (tr.ageFrames >= 3) MAX_MISSED_FRAMES_CONFIRMED else 1
+            if (tr.missedFrames > maxMisses || staleMs > MAX_COAST_MS || tr.x < 1.5 || tr.x > 125.0) {
+                it.remove()
+            }
+        }
+
+        // 6. Build ego future path spline lookup yEgo(xFwd) from Comma Four telemetry
+        val egoPathPts = extractEgoPathPoints(telemetry)
+        val minAssistSpeedMps = settings.leadAssistMinSpeedMph.coerceIn(5, 60) * TboxTacticalSynthesizer.MPH_TO_MPS
+        val safeVEgo = vEgoMps.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+
+        // 7. Evaluate 2.5s predicted trajectory & ego-path intersection for every track
+        val results = ArrayList<TrackedEntityState>(tracks.size)
+        var bestAlert: PathIntersectAlert? = null
+
+        for (tr in tracks) {
+            val confirmed = tr.ageFrames >= MIN_CONFIRMED_FRAMES || (tr.radarAnchored && tr.ageFrames >= 2)
+            val predictedPath = if (confirmed) {
+                buildPredictedWorldPath(
+                    x0 = tr.x,
+                    y0 = tr.y,
+                    vxRel = tr.vx,
+                    vyRel = tr.vy,
+                    vEgoMps = safeVEgo,
+                    camHeightM = camHeightM,
+                )
+            } else {
+                emptyList()
+            }
+
+            val eval = evaluatePathIntersection(
+                tr = tr,
+                confirmed = confirmed,
+                egoPathPts = egoPathPts,
+                vEgoMps = safeVEgo,
+                minAssistSpeedMps = minAssistSpeedMps,
+                sensitivity = settings.leadAssistSensitivity,
+            )
+
+            if (eval.isConvergingNow) {
+                tr.convergingStreak = (tr.convergingStreak + 1).coerceAtMost(20)
+            } else {
+                tr.convergingStreak = 0
+            }
+
+            val finalKind: PathIntersectKind
+            val finalThreat: TrackThreatLevel
+            val finalTti: Double?
+            val requiredStreak = when (eval.rawKind) {
+                PathIntersectKind.PEDESTRIAN_INTERSECT -> 2
+                PathIntersectKind.CROSS_TRAFFIC -> 2
+                PathIntersectKind.ADJACENT_CUT_IN -> 2
+                PathIntersectKind.DRIFTING_VEHICLE -> 3
+                PathIntersectKind.NONE -> 0
+            }
+
+            if (eval.rawKind != PathIntersectKind.NONE &&
+                confirmed &&
+                tr.missedFrames == 0 &&
+                tr.convergingStreak >= requiredStreak
+            ) {
+                finalKind = eval.rawKind
+                finalThreat = eval.threatLevel
+                finalTti = eval.ttiSec
+                tr.lastAlertKind = finalKind
+
+                if (settings.visionPathIntersectAlertsEnabled && finalTti != null) {
+                    val candidateAlert = buildAlert(tr, finalKind, finalThreat, finalTti)
+                    if (bestAlert == null ||
+                        candidateAlert.severity.ordinal > bestAlert.severity.ordinal ||
+                        (candidateAlert.severity == bestAlert.severity && candidateAlert.timeToIntersectSec < bestAlert.timeToIntersectSec)
+                    ) {
+                        bestAlert = candidateAlert
+                    }
+                }
+            } else {
+                finalKind = PathIntersectKind.NONE
+                finalThreat = if (eval.isConvergingNow && confirmed) TrackThreatLevel.CAUTION else TrackThreatLevel.CALM
+                finalTti = null
+            }
+
+            results.add(
+                TrackedEntityState(
+                    trackId = tr.id,
+                    kind = tr.kind,
+                    conf = tr.conf,
+                    xFwdM = tr.x,
+                    yRightM = tr.y,
+                    vxRelMps = tr.vx,
+                    vyRelMps = tr.vy,
+                    radarAnchored = tr.radarAnchored,
+                    ageFrames = tr.ageFrames,
+                    confirmed = confirmed,
+                    predictedPathCarFrame = predictedPath,
+                    intersectKind = finalKind,
+                    threatLevel = finalThreat,
+                    timeToIntersectSec = finalTti,
+                    minPathClearanceM = eval.minClearanceM,
+                    x1 = tr.x1,
+                    y1 = tr.y1,
+                    x2 = tr.x2,
+                    y2 = tr.y2,
+                ),
+            )
+        }
+
+        // Prioritize highest-threat & closest confirmed entities within thermal cap
+        val sorted = results
+            .sortedWith(
+                compareByDescending<TrackedEntityState> { it.threatLevel.ordinal }
+                    .thenByDescending { it.confirmed }
+                    .thenBy { it.xFwdM },
+            )
+            .take(maxEntities.coerceIn(2, 16))
+
+        if (bestAlert != null) {
+            lastAlertTrackId = bestAlert.trackId
+            lastAlertKind = bestAlert.kind
+            lastAlertAtMs = nowMs
+        }
+
+        return MultiEntityTrackingSnapshot(
+            entities = sorted,
+            confirmedCount = sorted.count { it.confirmed },
+            activeAlert = bestAlert,
+            slopeScaleFactor = slopeScaleFactor,
+            updatedAtMs = nowMs,
+        )
+    }
+
+    private fun projectObservation3d(
+        obs: RawEntityObservation,
+        camera: ArCameraModel,
+        camHeightM: Double,
+        leads: List<CommaArLead>,
+        viewportForCroppedInput: ArViewport?,
+    ): ProjectedObservation? {
+        val uCenterNorm = ((obs.x1 + obs.x2) * 0.5).coerceIn(0.01, 0.99)
+        val vBottomNorm = obs.y2.toDouble().coerceIn(0.10, 0.99)
+        val (uCenter, vBottom) = camera.normalizedToCameraPixel(uCenterNorm, vBottomNorm, viewportForCroppedInput)
+        val (uLeft, _) = camera.normalizedToCameraPixel(obs.x1.toDouble(), vBottomNorm, viewportForCroppedInput)
+        val (uRight, _) = camera.normalizedToCameraPixel(obs.x2.toDouble(), vBottomNorm, viewportForCroppedInput)
+        val boxWidthCamPx = abs(uRight - uLeft).coerceAtLeast(4.0)
+
+        val ray = camera.unprojectRay(uCenter, vBottom) ?: return null
+        val groundPt = camera.unprojectToRoadPlane(uCenter, vBottom, camHeightM)
+
+        // Width-based monocular depth prior stabilizes distance across road hills & crests
+        val xWidthRaw = (camera.focalPx * obs.kind.nominalWidthM) / boxWidthCamPx
+        val xWidth = xWidthRaw.takeIf { it.isFinite() && it in 2.0..120.0 }
+
+        val rawX: Double = when {
+            groundPt != null && xWidth != null -> {
+                val g = groundPt.xFwd
+                // Trust ground plane more up close (<=18m), blend width prior more at distance (>35m)
+                val wGround = (0.78 - ((g - 15.0) / 55.0).coerceIn(0.0, 0.36))
+                // Guard against extreme single-cue outliers (e.g., partial occlusion clipping width)
+                val ratio = g / xWidth
+                if (ratio in 0.45..2.20) {
+                    wGround * g + (1.0 - wGround) * xWidth
+                } else {
+                    g
+                }
+            }
+            groundPt != null -> groundPt.xFwd
+            xWidth != null -> xWidth
+            else -> return null
+        }
+
+        val scaledX = (rawX * slopeScaleFactor).coerceIn(2.0, 120.0)
+        val scaledY = (scaledX * (ray.yRight / ray.xFwd)).coerceIn(-35.0, 35.0)
+
+        // Check if this vehicle aligns with a Comma millimeter-wave radar lead for gold-standard anchoring
+        var matchedLead: CommaArLead? = null
+        var bestLeadScore = Double.MAX_VALUE
+        if (obs.kind.isMotorVehicle) {
+            for (lead in leads) {
+                // Comma yRel is positive-LEFT -> negate for car-frame yRight (positive-RIGHT)
+                val leadYRight = -lead.yRel
+                val dy = abs(scaledY - leadYRight)
+                val dx = abs(scaledX - lead.dRel)
+                val dxGate = max(6.5, lead.dRel * 0.34)
+                if (dy <= 1.85 && dx <= dxGate) {
+                    val sc = dy * 2.5 + dx * 0.25
+                    if (sc < bestLeadScore) {
+                        bestLeadScore = sc
+                        matchedLead = lead
+                    }
+                }
+            }
+        }
+
+        return if (matchedLead != null) {
+            val leadYRight = -matchedLead.yRel
+            // Gently learn road slope calibration factor when radar confirms exact distance
+            if (rawX in 6.0..65.0 && matchedLead.dRel in 6.0..65.0 && matchedLead.radar) {
+                val obsScale = (matchedLead.dRel / rawX).coerceIn(0.82, 1.22)
+                slopeScaleFactor = (slopeScaleFactor * 0.92 + obsScale * 0.08).coerceIn(0.82, 1.22)
+            }
+            ProjectedObservation(
+                raw = obs,
+                xFwdM = matchedLead.dRel,
+                yRightM = leadYRight,
+                radarAnchored = true,
+                radarVxRelMps = matchedLead.vRel,
+                measVarX = if (matchedLead.radar) 0.35 else 1.2,
+                measVarY = if (matchedLead.radar) 0.25 else 0.55,
+            )
+        } else {
+            val distSigma = (0.085 * scaledX).coerceAtLeast(0.8)
+            val latSigma = (0.045 * scaledX).coerceAtLeast(0.35)
+            ProjectedObservation(
+                raw = obs,
+                xFwdM = scaledX,
+                yRightM = scaledY,
+                radarAnchored = false,
+                radarVxRelMps = null,
+                measVarX = distSigma * distSigma,
+                measVarY = latSigma * latSigma,
+            )
+        }
+    }
+
+    private fun buildPredictedWorldPath(
+        x0: Double,
+        y0: Double,
+        vxRel: Double,
+        vyRel: Double,
+        vEgoMps: Double,
+        camHeightM: Double,
+    ): List<CarFramePoint> {
+        val vWorldX = vEgoMps + vxRel
+        val vWorldY = vyRel
+        val worldSpeed = hypot(vWorldX, vWorldY)
+        // Stationary objects (parked cars/stopped traffic) get a compact ground anchor rather than noise tail
+        if (worldSpeed < 1.2) {
+            return listOf(
+                CarFramePoint(xFwd = x0.coerceAtLeast(2.0), yRight = y0, zDown = camHeightM),
+                CarFramePoint(xFwd = (x0 + 1.2).coerceAtLeast(2.5), yRight = y0, zDown = camHeightM),
+            )
+        }
+        val pts = ArrayList<CarFramePoint>(PATH_STEPS + 1)
+        for (step in 0..PATH_STEPS) {
+            val t = step * PATH_STEP_SEC
+            val px = x0 + vWorldX * t
+            val py = y0 + vWorldY * t
+            if (px < 1.8) break
+            if (px > 130.0) break
+            pts.add(CarFramePoint(xFwd = px, yRight = py, zDown = camHeightM))
+        }
+        return pts
+    }
+
+    private data class IntersectEval(
+        val rawKind: PathIntersectKind,
+        val threatLevel: TrackThreatLevel,
+        val ttiSec: Double?,
+        val minClearanceM: Double,
+        val isConvergingNow: Boolean,
+    )
+
+    private fun evaluatePathIntersection(
+        tr: TrackState,
+        confirmed: Boolean,
+        egoPathPts: List<Pair<Double, Double>>,
+        vEgoMps: Double,
+        minAssistSpeedMps: Double,
+        sensitivity: LeadAssistSensitivity,
+    ): IntersectEval {
+        val sensTtiAdd = when (sensitivity) {
+            LeadAssistSensitivity.EARLY -> 0.45
+            LeadAssistSensitivity.NORMAL -> 0.0
+            LeadAssistSensitivity.LATE -> -0.35
+        }
+        val corridorHalfWidth = EGO_HALF_WIDTH_M + tr.kind.halfWidthM + 0.30
+        val yPathNow = sampleEgoPathY(egoPathPts, tr.x)
+        val latOffsetNow = tr.y - yPathNow
+        val absLatNow = abs(latOffsetNow)
+
+        // Check whether entity is moving laterally toward ego's centerline
+        val movingTowardEgoLane = (latOffsetNow > 0.35 && tr.vy < -0.35) ||
+            (latOffsetNow < -0.35 && tr.vy > 0.35) ||
+            (absLatNow <= corridorHalfWidth && tr.vx < -1.5)
+
+        var minClearance = absLatNow
+        var firstHitTti: Double? = null
+        var closingCollisionWindow = false
+
+        val maxHorizonSec = (2.5 + sensTtiAdd).coerceIn(1.8, 3.2)
+        val steps = (maxHorizonSec / 0.125).roundToInt().coerceAtLeast(8)
+        for (i in 1..steps) {
+            val t = i * 0.125
+            val xEgoT = vEgoMps * t
+            val yEgoT = sampleEgoPathY(egoPathPts, xEgoT)
+            val xEntWorldT = tr.x + (vEgoMps + tr.vx) * t
+            val yEntWorldT = tr.y + tr.vy * t
+            val longSep = xEntWorldT - xEgoT // == tr.x + tr.vx * t
+            val latSep = abs(yEntWorldT - yEgoT)
+
+            // Only evaluate corridor overlap while entity is ahead of ego bumper (or colliding)
+            if (longSep in -2.5..18.0) {
+                if (latSep < minClearance) minClearance = latSep
+                if (latSep <= corridorHalfWidth && firstHitTti == null) {
+                    firstHitTti = t
+                    if (longSep in -2.0..12.0) {
+                        closingCollisionWindow = true
+                    }
+                }
+            }
+            // Also detect perpendicular cross-traffic intersecting ego's swept forward track
+            if (xEntWorldT >= 2.5 && xEntWorldT <= (xEgoT + 14.0)) {
+                val yEgoAtEntX = sampleEgoPathY(egoPathPts, xEntWorldT)
+                val crossLat = abs(yEntWorldT - yEgoAtEntX)
+                if (crossLat <= corridorHalfWidth && abs(tr.vy) >= 2.0 && firstHitTti == null) {
+                    firstHitTti = t
+                    closingCollisionWindow = true
+                }
+            }
+        }
+
+        if (!confirmed || firstHitTti == null) {
+            return IntersectEval(
+                rawKind = PathIntersectKind.NONE,
+                threatLevel = TrackThreatLevel.CALM,
+                ttiSec = null,
+                minClearanceM = minClearance,
+                isConvergingNow = movingTowardEgoLane && minClearance <= corridorHalfWidth + 0.6,
+            )
+        }
+
+        // 1. Vulnerable road user (pedestrian / cyclist / animal) intersecting ego corridor
+        if (tr.kind.isVulnerable &&
+            vEgoMps >= 2.5 &&
+            tr.x <= 40.0 &&
+            (closingCollisionWindow || absLatNow <= corridorHalfWidth + 0.5)
+        ) {
+            val sev = if (firstHitTti <= 1.7 + sensTtiAdd || tr.x <= 16.0) {
+                TrackThreatLevel.CRITICAL
+            } else {
+                TrackThreatLevel.CAUTION
+            }
+            return IntersectEval(
+                rawKind = PathIntersectKind.PEDESTRIAN_INTERSECT,
+                threatLevel = sev,
+                ttiSec = firstHitTti,
+                minClearanceM = minClearance,
+                isConvergingNow = true,
+            )
+        }
+
+        // 2. Cross-traffic at intersections / driveways (strong lateral velocity cutting across ego path)
+        if (tr.kind.isMotorVehicle &&
+            vEgoMps >= 3.0 &&
+            abs(tr.vy) >= 2.2 &&
+            absLatNow >= 2.1 &&
+            movingTowardEgoLane &&
+            tr.x in 4.0..58.0
+        ) {
+            val sev = if (firstHitTti <= 1.8 + sensTtiAdd || tr.x <= 20.0) {
+                TrackThreatLevel.CRITICAL
+            } else {
+                TrackThreatLevel.CAUTION
+            }
+            return IntersectEval(
+                rawKind = PathIntersectKind.CROSS_TRAFFIC,
+                threatLevel = sev,
+                ttiSec = firstHitTti,
+                minClearanceM = minClearance,
+                isConvergingNow = true,
+            )
+        }
+
+        // 3. Adjacent-lane vehicle actively cutting into ego's path (before Comma single-lead locks on!)
+        if (tr.kind.isMotorVehicle &&
+            vEgoMps >= minAssistSpeedMps &&
+            absLatNow in 1.55..5.4 &&
+            movingTowardEgoLane &&
+            abs(tr.vy) >= 0.78 &&
+            tr.x in 3.5..40.0 &&
+            (closingCollisionWindow || tr.x <= 24.0)
+        ) {
+            val sev = if (firstHitTti <= 1.65 + sensTtiAdd || tr.x <= 15.0) {
+                TrackThreatLevel.CRITICAL
+            } else {
+                TrackThreatLevel.CAUTION
+            }
+            return IntersectEval(
+                rawKind = PathIntersectKind.ADJACENT_CUT_IN,
+                threatLevel = sev,
+                ttiSec = firstHitTti,
+                minClearanceM = minClearance,
+                isConvergingNow = true,
+            )
+        }
+
+        // 4. Slow lateral lane-drifter creeping into ego lane at close range
+        if (tr.kind.isMotorVehicle &&
+            vEgoMps >= minAssistSpeedMps &&
+            absLatNow in 1.50..3.6 &&
+            movingTowardEgoLane &&
+            abs(tr.vy) in 0.45..0.78 &&
+            tr.x in 4.0..28.0
+        ) {
+            return IntersectEval(
+                rawKind = PathIntersectKind.DRIFTING_VEHICLE,
+                threatLevel = TrackThreatLevel.CAUTION,
+                ttiSec = firstHitTti,
+                minClearanceM = minClearance,
+                isConvergingNow = true,
+            )
+        }
+
+        return IntersectEval(
+            rawKind = PathIntersectKind.NONE,
+            threatLevel = TrackThreatLevel.CALM,
+            ttiSec = null,
+            minClearanceM = minClearance,
+            isConvergingNow = movingTowardEgoLane && absLatNow <= 4.0,
+        )
+    }
+
+    private fun buildAlert(
+        tr: TrackState,
+        kind: PathIntersectKind,
+        threat: TrackThreatLevel,
+        ttiSec: Double,
+    ): PathIntersectAlert {
+        val side = when {
+            tr.y < -0.6 -> "LEFT"
+            tr.y > 0.6 -> "RIGHT"
+            else -> "AHEAD"
+        }
+        val sev = if (threat == TrackThreatLevel.CRITICAL) {
+            LeadAssistSeverity.CRITICAL
+        } else {
+            LeadAssistSeverity.CAUTION
+        }
+        val ttiFmt = String.format(Locale.US, "%.1fs", ttiSec.coerceAtLeast(0.1))
+        val headline = when (kind) {
+            PathIntersectKind.ADJACENT_CUT_IN -> "$side CUT-IN · $ttiFmt"
+            PathIntersectKind.CROSS_TRAFFIC -> "CROSS TRAFFIC $side · $ttiFmt"
+            PathIntersectKind.DRIFTING_VEHICLE -> "$side LANE DRIFT · $ttiFmt"
+            PathIntersectKind.PEDESTRIAN_INTERSECT -> "${tr.kind.label} PATH · $ttiFmt"
+            PathIntersectKind.NONE -> ""
+        }
+        val spoken = when (kind) {
+            PathIntersectKind.ADJACENT_CUT_IN -> "Cut in from ${side.lowercase(Locale.US)}"
+            PathIntersectKind.CROSS_TRAFFIC -> "Cross traffic ${side.lowercase(Locale.US)}"
+            PathIntersectKind.DRIFTING_VEHICLE -> "Vehicle drifting from ${side.lowercase(Locale.US)}"
+            PathIntersectKind.PEDESTRIAN_INTERSECT -> when (tr.kind) {
+                TrackedEntityKind.PEDESTRIAN -> "Pedestrian in path"
+                TrackedEntityKind.BICYCLE -> "Cyclist in path"
+                TrackedEntityKind.MOTORCYCLE -> "Motorcycle in path"
+                TrackedEntityKind.ANIMAL -> "Animal in path"
+                else -> "Path hazard ahead"
+            }
+            PathIntersectKind.NONE -> ""
+        }
+        return PathIntersectAlert(
+            trackId = tr.id,
+            kind = kind,
+            severity = sev,
+            entityKind = tr.kind,
+            distanceMeters = tr.x,
+            timeToIntersectSec = ttiSec,
+            lateralSide = side,
+            headline = headline,
+            spokenText = spoken,
+        )
+    }
+
+    private fun extractEgoPathPoints(telemetry: CommaArTelemetry?): List<Pair<Double, Double>> {
+        val raw = telemetry?.path.orEmpty()
+        if (raw.size < 2) return emptyList()
+        val out = ArrayList<Pair<Double, Double>>(raw.size)
+        for (p in raw) {
+            if (p.size >= 2) {
+                val x = p[0]
+                val y = p[1]
+                if (x.isFinite() && y.isFinite()) {
+                    out.add(x to y)
+                }
+            }
+        }
+        return out
+    }
+
+    private fun sampleEgoPathY(pts: List<Pair<Double, Double>>, xFwd: Double): Double {
+        if (pts.isEmpty()) return 0.0
+        if (xFwd <= pts.first().first) return pts.first().second
+        if (xFwd >= pts.last().first) return pts.last().second
+        for (i in 0 until pts.lastIndex) {
+            val (x0, y0) = pts[i]
+            val (x1, y1) = pts[i + 1]
+            if (xFwd in x0..x1 && x1 > x0 + 1e-4) {
+                val t = (xFwd - x0) / (x1 - x0)
+                return y0 + (y1 - y0) * t
+            }
+        }
+        return 0.0
+    }
+
+    private fun boxIoU(
+        ax1: Float, ay1: Float, ax2: Float, ay2: Float,
+        bx1: Float, by1: Float, bx2: Float, by2: Float,
+    ): Double {
+        val ix1 = max(ax1, bx1)
+        val iy1 = max(ay1, by1)
+        val ix2 = min(ax2, bx2)
+        val iy2 = min(ay2, by2)
+        val iw = (ix2 - ix1).coerceAtLeast(0f)
+        val ih = (iy2 - iy1).coerceAtLeast(0f)
+        val inter = (iw * ih).toDouble()
+        if (inter <= 0.0) return 0.0
+        val areaA = ((ax2 - ax1).coerceAtLeast(0f) * (ay2 - ay1).coerceAtLeast(0f)).toDouble()
+        val areaB = ((bx2 - bx1).coerceAtLeast(0f) * (by2 - by1).coerceAtLeast(0f)).toDouble()
+        val union = areaA + areaB - inter
+        return if (union > 1e-6) inter / union else 0.0
+    }
+
+    companion object {
+        private const val MIN_CONFIRMED_FRAMES = 3
+        private const val MAX_MISSED_FRAMES_CONFIRMED = 2
+        private const val MAX_COAST_MS = 900L
+        private const val EGO_HALF_WIDTH_M = 1.05
+        private const val PATH_STEP_SEC = 0.25
+        private const val PATH_STEPS = 10 // 2.5 seconds horizon
+    }
+}

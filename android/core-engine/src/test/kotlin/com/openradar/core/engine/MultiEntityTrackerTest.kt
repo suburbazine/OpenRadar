@@ -1,0 +1,147 @@
+package com.openradar.core.engine
+
+import com.openradar.core.engine.ar.ArCameraModel
+import com.openradar.core.engine.ar.CommaArLead
+import com.openradar.core.engine.ar.CommaArSettings
+import com.openradar.core.engine.ar.CommaArTelemetry
+import com.openradar.core.engine.ar.MultiEntityTracker
+import com.openradar.core.engine.ar.PathIntersectKind
+import com.openradar.core.engine.ar.RawEntityObservation
+import com.openradar.core.engine.ar.TrackThreatLevel
+import com.openradar.core.engine.ar.TrackedEntityKind
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class MultiEntityTrackerTest {
+
+    private val camWidth = 1344
+    private val camHeight = 760
+    private val camHeightM = 1.22
+    private val camera = ArCameraModel(
+        camWidth = camWidth,
+        camHeight = camHeight,
+        focalPx = 567.0,
+        rpyCalib = listOf(0.0, 0.02, -0.01),
+    )
+
+    private fun synthObs(
+        kind: TrackedEntityKind,
+        xFwdM: Double,
+        yRightM: Double,
+        conf: Float = 0.82f,
+    ): RawEntityObservation {
+        val leftPx = camera.projectToCameraPixel(xFwdM, yRightM - kind.halfWidthM, camHeightM)!!
+        val rightPx = camera.projectToCameraPixel(xFwdM, yRightM + kind.halfWidthM, camHeightM)!!
+        val topPx = camera.projectToCameraPixel(xFwdM, yRightM, camHeightM - 1.5)!!
+        val x1 = (minOf(leftPx.u, rightPx.u) / camWidth).toFloat().coerceIn(0f, 1f)
+        val x2 = (maxOf(leftPx.u, rightPx.u) / camWidth).toFloat().coerceIn(0f, 1f)
+        val y2 = (((leftPx.v + rightPx.v) * 0.5) / camHeight).toFloat().coerceIn(0f, 1f)
+        val y1 = (topPx.v / camHeight).toFloat().coerceIn(0f, (y2 - 0.02f).coerceAtLeast(0f))
+        return RawEntityObservation(kind, conf, x1, y1, x2, y2)
+    }
+
+    @Test
+    fun unprojectToRoadPlaneRoundTripsCalibratedCameraProjection() {
+        val px = camera.projectToCameraPixel(24.0, -3.5, camHeightM)!!
+        val unproj = camera.unprojectToRoadPlane(px.u, px.v, camHeightM)!!
+        assertEquals(24.0, unproj.xFwd, 0.02)
+        assertEquals(-3.5, unproj.yRight, 0.02)
+    }
+
+    @Test
+    fun parallelAdjacentTrafficProducesCalmPathAndZeroFalseAlerts() {
+        val tracker = MultiEntityTracker()
+        val settings = CommaArSettings()
+        val telemetry = CommaArTelemetry(camWidth = camWidth, camHeight = camHeight, focalPx = 567.0, camHeightM = camHeightM)
+
+        var lastSnap = tracker.update(emptyList(), camera, telemetry, 25.0, settings, nowMs = 1_000L)
+        for (frame in 1..6) {
+            val tMs = 1_000L + frame * 200L
+            // Car pacing smoothly in adjacent right lane (+3.6 m right, 22 m ahead)
+            val obs = listOf(synthObs(TrackedEntityKind.CAR, xFwdM = 22.0, yRightM = 3.6))
+            lastSnap = tracker.update(obs, camera, telemetry, vEgoMps = 25.0, settings = settings, nowMs = tMs)
+        }
+
+        assertEquals(1, lastSnap.confirmedCount)
+        val ent = lastSnap.entities.single()
+        assertEquals(TrackThreatLevel.CALM, ent.threatLevel)
+        assertEquals(PathIntersectKind.NONE, ent.intersectKind)
+        assertTrue(ent.predictedPathCarFrame.size >= 5)
+        assertNull(lastSnap.activeAlert)
+    }
+
+    @Test
+    fun adjacentLaneCutInTriggersCutInIntersectAlert() {
+        val tracker = MultiEntityTracker()
+        val settings = CommaArSettings(leadAssistMinSpeedMph = 15)
+        val telemetry = CommaArTelemetry(camWidth = camWidth, camHeight = camHeight, focalPx = 567.0, camHeightM = camHeightM)
+
+        // Vehicle in left lane (y = -3.8 m) aggressively cutting right into ego lane at +2.0 m/s
+        var alerted = false
+        var lastKind = PathIntersectKind.NONE
+        for (frame in 0..8) {
+            val tSec = frame * 0.20
+            val yNow = -3.8 + 2.0 * tSec
+            val xNow = 18.0 - 1.5 * tSec
+            val obs = listOf(synthObs(TrackedEntityKind.CAR, xFwdM = xNow, yRightM = yNow))
+            val snap = tracker.update(obs, camera, telemetry, vEgoMps = 22.0, settings = settings, nowMs = 1_000L + (frame * 200L))
+            snap.activeAlert?.let { a ->
+                alerted = true
+                lastKind = a.kind
+                assertEquals("LEFT", a.lateralSide)
+            }
+        }
+        assertTrue("Expected cut-in path intersect alert", alerted)
+        assertEquals(PathIntersectKind.ADJACENT_CUT_IN, lastKind)
+    }
+
+    @Test
+    fun crossTrafficAtIntersectionTriggersCrossTrafficAlert() {
+        val tracker = MultiEntityTracker()
+        val settings = CommaArSettings()
+        val telemetry = CommaArTelemetry(camWidth = camWidth, camHeight = camHeight, focalPx = 567.0, camHeightM = camHeightM)
+
+        var sawCross = false
+        for (frame in 0..7) {
+            val tSec = frame * 0.20
+            val xNow = 28.0 - 10.0 * tSec
+            val yNow = 9.0 - 5.5 * tSec // Crossing right-to-left across intersection
+            val obs = listOf(synthObs(TrackedEntityKind.CAR, xFwdM = xNow, yRightM = yNow))
+            val snap = tracker.update(obs, camera, telemetry, vEgoMps = 10.0, settings = settings, nowMs = 2_000L + frame * 200L)
+            if (snap.activeAlert?.kind == PathIntersectKind.CROSS_TRAFFIC) {
+                sawCross = true
+                assertEquals("RIGHT", snap.activeAlert!!.lateralSide)
+            }
+        }
+        assertTrue("Expected cross-traffic alert", sawCross)
+    }
+
+    @Test
+    fun radarLeadAnchoringFusesExactDepthAndVelocity() {
+        val tracker = MultiEntityTracker()
+        val settings = CommaArSettings()
+        val lead = CommaArLead(dRel = 26.5, yRel = 0.2, vRel = -3.4, prob = 0.96, radar = true)
+        val telemetry = CommaArTelemetry(
+            camWidth = camWidth,
+            camHeight = camHeight,
+            focalPx = 567.0,
+            camHeightM = camHeightM,
+            leads = listOf(lead),
+        )
+
+        var lastSnap = tracker.update(emptyList(), camera, telemetry, 20.0, settings, nowMs = 1_000L)
+        for (frame in 1..4) {
+            // Vision box slightly biased in depth (~29 m), radar says 26.5 m @ -3.4 m/s
+            val obs = listOf(synthObs(TrackedEntityKind.CAR, xFwdM = 29.0, yRightM = -0.2))
+            lastSnap = tracker.update(obs, camera, telemetry, 20.0, settings, nowMs = 1_000L + frame * 200L)
+        }
+        val ent = lastSnap.entities.singleOrNull()
+        assertNotNull(ent)
+        assertTrue(ent!!.radarAnchored)
+        assertEquals(26.5, ent.xFwdM, 0.9)
+        assertTrue("Expected negative closing vxRel anchored toward -3.4", ent.vxRelMps < -2.0)
+    }
+}

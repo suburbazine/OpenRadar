@@ -90,6 +90,8 @@ class ArCameraModel(
         )
     }
 
+    private val invMatrix: DoubleArray? = invert3x3(matrix)
+
     fun calibTransformList(): List<Double> = matrix.toList()
 
     /**
@@ -147,6 +149,68 @@ class ArCameraModel(
 
     /** Projects the road-parallel optical vanishing point `(100, 0, 0)` into [viewport]. */
     fun vanishingPoint(viewport: ArViewport): ArScreenPoint? = project(100.0, 0.0, 0.0, viewport)
+
+    /**
+     * Converts a normalized `[0..1]` image coordinate from either the full camera frame
+     * (`viewportForCroppedInput == null`) or a `CENTER_CROP` viewport snapshot back into raw camera pixels `(u, v)`.
+     */
+    fun normalizedToCameraPixel(
+        xNorm: Double,
+        yNorm: Double,
+        viewportForCroppedInput: ArViewport? = null,
+    ): Pair<Double, Double> {
+        return if (viewportForCroppedInput != null && viewportForCroppedInput.isValid) {
+            val crop = centerCropParams(viewportForCroppedInput)
+            val vx = xNorm * viewportForCroppedInput.widthPx.toDouble()
+            val vy = yNorm * viewportForCroppedInput.heightPx.toDouble()
+            val u = (vx - crop.offsetX) / crop.scale
+            val v = (vy - crop.offsetY) / crop.scale
+            u to v
+        } else {
+            (xNorm * safeWidth) to (yNorm * safeHeight)
+        }
+    }
+
+    /**
+     * Unprojects a raw camera pixel `(u, v)` into a unit direction ray `(xFwd, yRight, zDown)`
+     * in openpilot's calibrated car frame using the exact inverse `M^-1`.
+     * Returns `null` if the camera matrix is singular or the ray points behind the camera.
+     */
+    fun unprojectRay(u: Double, v: Double): CarFramePoint? {
+        val inv = invMatrix ?: return null
+        if (!u.isFinite() || !v.isFinite()) return null
+        val rx = inv[0] * u + inv[1] * v + inv[2]
+        val ry = inv[3] * u + inv[4] * v + inv[5]
+        val rz = inv[6] * u + inv[7] * v + inv[8]
+        val norm = sqrt(rx * rx + ry * ry + rz * rz)
+        if (!norm.isFinite() || norm < 1e-9) return null
+        // Enforce forward-facing sign (xFwd > 0)
+        val sign = if (rx >= 0.0) 1.0 else -1.0
+        val dx = (rx * sign) / norm
+        val dy = (ry * sign) / norm
+        val dz = (rz * sign) / norm
+        if (dx <= 0.05) return null
+        return CarFramePoint(xFwd = dx, yRight = dy, zDown = dz)
+    }
+
+    /**
+     * Intersects the calibrated optical ray through camera pixel `(u, v)` with the road asphalt plane
+     * `zDown = camHeightM`. Returns `null` when the pixel lies above/near the horizon or outside `[1.5..140] m`.
+     */
+    fun unprojectToRoadPlane(
+        u: Double,
+        v: Double,
+        camHeightM: Double = ArSceneBuilder.DEFAULT_CAM_HEIGHT_M,
+    ): CarFramePoint? {
+        val ray = unprojectRay(u, v) ?: return null
+        if (ray.zDown <= 0.008) return null
+        val h = if (camHeightM.isFinite() && camHeightM > 0.4) camHeightM else ArSceneBuilder.DEFAULT_CAM_HEIGHT_M
+        val lambda = h / ray.zDown
+        val xFwd = ray.xFwd * lambda
+        val yRight = ray.yRight * lambda
+        if (!xFwd.isFinite() || !yRight.isFinite() || xFwd < 1.5 || xFwd > 140.0) return null
+        return CarFramePoint(xFwd = xFwd, yRight = yRight, zDown = h)
+    }
 
     companion object {
         const val MIN_CAMERA_DEPTH_M = 0.5
@@ -257,6 +321,30 @@ class ArCameraModel(
                 out[r + 2] = a0 * b[2] + a1 * b[5] + a2 * b[8]
             }
             return out
+        }
+
+        fun invert3x3(m: DoubleArray): DoubleArray? {
+            if (m.size != 9) return null
+            val a = m[0]; val b = m[1]; val c = m[2]
+            val d = m[3]; val e = m[4]; val f = m[5]
+            val g = m[6]; val h = m[7]; val i = m[8]
+            val c00 = e * i - f * h
+            val c01 = -(d * i - f * g)
+            val c02 = d * h - e * g
+            val det = a * c00 + b * c01 + c * c02
+            if (!det.isFinite() || abs(det) < 1e-12) return null
+            val invDet = 1.0 / det
+            return doubleArrayOf(
+                c00 * invDet,
+                -(b * i - c * h) * invDet,
+                (b * f - c * e) * invDet,
+                c01 * invDet,
+                (a * i - c * g) * invDet,
+                -(a * f - c * d) * invDet,
+                c02 * invDet,
+                -(a * h - b * g) * invDet,
+                (a * e - b * d) * invDet,
+            )
         }
     }
 }

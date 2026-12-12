@@ -9,12 +9,16 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import com.openradar.core.engine.ar.ArViewport
 import com.openradar.core.engine.ar.CommaArSettings
 import com.openradar.core.engine.ar.EfficientDetRawDecoder
 import com.openradar.core.engine.ar.EmergencyStrobeDetector
+import com.openradar.core.engine.ar.RawEntityObservation
 import com.openradar.core.engine.ar.SpeedLimitSignOcrParser
 import com.openradar.core.engine.ar.SpeedSignTemporalFilter
+import com.openradar.core.engine.ar.TboxThermalState
 import com.openradar.core.engine.ar.TboxVisionSnapshot
+import com.openradar.core.engine.ar.TrackedEntityKind
 import com.openradar.core.engine.ar.TrafficLightColorClassifier
 import com.openradar.core.engine.ar.TrafficLightState
 import com.openradar.core.engine.ar.TrafficLightTemporalFilter
@@ -48,6 +52,8 @@ import kotlin.math.min
 class TboxVisionEngine(
     private val appContext: Context,
     private val onSnapshotUpdated: ((TboxVisionSnapshot) -> Unit)? = null,
+    private val onEntityObservations: ((List<RawEntityObservation>, ArViewport?, Long) -> Unit)? = null,
+    private val thermalStateProvider: () -> TboxThermalState = { TboxThermalState() },
 ) {
     private val executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "TboxVisionNpu").apply {
@@ -155,7 +161,7 @@ class TboxVisionEngine(
         val frameCopy = argb.copyOf(width * height)
         executor.execute {
             try {
-                processFrameLocked(frameCopy, width, height, vEgoMps, settings, nowMs)
+                processFrameLocked(frameCopy, width, height, vEgoMps, settings, null, nowMs)
             } catch (t: Throwable) {
                 Log.w(TAG, "Vision inference frame error: ${t.message}")
             } finally {
@@ -168,6 +174,7 @@ class TboxVisionEngine(
         bitmap: Bitmap,
         vEgoMps: Double,
         settings: CommaArSettings,
+        sourceViewport: ArViewport? = null,
         nowMs: Long = System.currentTimeMillis(),
     ) {
         if (closed || !settings.enabled || !settings.tboxVisionEnabled) return
@@ -191,7 +198,7 @@ class TboxVisionEngine(
 
         executor.execute {
             try {
-                processFrameLocked(pixels, w, h, vEgoMps, settings, nowMs)
+                processFrameLocked(pixels, w, h, vEgoMps, settings, sourceViewport, nowMs)
             } catch (t: Throwable) {
                 Log.w(TAG, "Vision bitmap inference error: ${t.message}")
             } finally {
@@ -202,7 +209,7 @@ class TboxVisionEngine(
 
     /**
      * Submits a native-resolution high-contrast sign ROI (`~768x410` from the decoded 1344x760 HEVC
-     * frame) directly to offline ML Kit Latin OCR at ~3 Hz (4.2x sharper than the 320x320 NPU frame).
+     * frame) directly to offline ML Kit Latin OCR at thermally governed cadence (4.2x sharper than 320x320 NPU).
      */
     fun submitSignOcrArgb(
         argb: IntArray,
@@ -213,8 +220,10 @@ class TboxVisionEngine(
         nowMs: Long = System.currentTimeMillis(),
     ) {
         if (closed || !settings.enabled || !settings.tboxVisionEnabled || !settings.visionSpeedSignOcrEnabled) return
+        val thermal = thermalStateProvider()
+        if (!thermal.signOcrAllowed) return
         if (vEgoMps < MIN_OCR_SPEED_MPS || width < 32 || height < 32 || argb.size < width * height) return
-        if ((nowMs - lastOcrStartMs) < OCR_INTERVAL_MS) return
+        if ((nowMs - lastOcrStartMs) < thermal.targetOcrIntervalMs.coerceAtLeast(OCR_INTERVAL_MS)) return
         val recognizer = textRecognizer ?: return
         if (!ocrBusy.compareAndSet(false, true)) return
         lastOcrStartMs = nowMs
@@ -240,8 +249,10 @@ class TboxVisionEngine(
         nowMs: Long = System.currentTimeMillis(),
     ) {
         if (closed || !settings.enabled || !settings.tboxVisionEnabled || !settings.visionSpeedSignOcrEnabled) return
+        val thermal = thermalStateProvider()
+        if (!thermal.signOcrAllowed) return
         if (vEgoMps < MIN_OCR_SPEED_MPS || bitmap.isRecycled || bitmap.width < 64 || bitmap.height < 64) return
-        if ((nowMs - lastOcrStartMs) < OCR_INTERVAL_MS) return
+        if ((nowMs - lastOcrStartMs) < thermal.targetOcrIntervalMs.coerceAtLeast(OCR_INTERVAL_MS)) return
         val recognizer = textRecognizer ?: return
         if (!ocrBusy.compareAndSet(false, true)) return
         lastOcrStartMs = nowMs
@@ -495,12 +506,15 @@ class TboxVisionEngine(
         height: Int,
         vEgoMps: Double,
         settings: CommaArSettings,
+        sourceViewport: ArViewport?,
         nowMs: Long,
     ) {
         ensureInitializedLocked()
         val t0 = SystemClock.elapsedRealtime()
+        val thermal = thermalStateProvider()
 
         val boxes = mutableListOf<VisionDetectionBox>()
+        val rawEntities = mutableListOf<RawEntityObservation>()
         var bestTlState = TrafficLightState.NONE
         var bestTlConf = 0f
         var stopSign = false
@@ -515,7 +529,7 @@ class TboxVisionEngine(
         val interp = interpreter
         val inBuf = inputBuffer
         if (interp != null && inBuf != null &&
-            (settings.visionTrafficLightsEnabled || settings.visionHazardsEnabled)
+            (settings.visionTrafficLightsEnabled || settings.visionHazardsEnabled || settings.visionMultiEntityTrackingEnabled)
         ) {
             fillInputBuffer(argb, width, height, inBuf)
             try {
@@ -621,13 +635,31 @@ class TboxVisionEngine(
                         }
 
                         COCO_CAR, COCO_MOTORCYCLE, COCO_BUS, COCO_TRUCK -> {
-                            // Lightweight vehicle presence for Radar + Vision BSD temporary auto-lockout correlation
-                            // (not added to AR overlay boxes so the HUD stays clean and uncluttered)
+                            // Accuracy-first multi-entity 3D tracking + Radar/Vision BSD correlation
+                            // (ignore ego hood reflections below y1 >= 0.85 and tiny distant speckles)
                             val boxArea = ((x2 - x1).coerceAtLeast(0f) * (y2 - y1).coerceAtLeast(0f))
-                            if (score >= 0.40f && y2 >= 0.30f && boxArea >= 0.004f) {
-                                nearbyVehicleCount++
-                                if (boxArea > closestVehicleArea) {
-                                    closestVehicleArea = boxArea
+                            if (score >= 0.38f && y2 >= 0.30f && y1 < 0.85f && boxArea >= 0.0018f) {
+                                if (boxArea >= 0.004f) {
+                                    nearbyVehicleCount++
+                                    if (boxArea > closestVehicleArea) {
+                                        closestVehicleArea = boxArea
+                                    }
+                                }
+                                if (settings.visionMultiEntityTrackingEnabled) {
+                                    val entKind = when (clsId) {
+                                        COCO_TRUCK -> TrackedEntityKind.TRUCK
+                                        COCO_BUS -> TrackedEntityKind.BUS
+                                        COCO_MOTORCYCLE -> TrackedEntityKind.MOTORCYCLE
+                                        else -> TrackedEntityKind.CAR
+                                    }
+                                    rawEntities += RawEntityObservation(
+                                        kind = entKind,
+                                        conf = score,
+                                        x1 = x1,
+                                        y1 = y1,
+                                        x2 = x2,
+                                        y2 = y2,
+                                    )
                                 }
                             }
                         }
@@ -641,9 +673,26 @@ class TboxVisionEngine(
                         }
 
                         COCO_PERSON, COCO_BICYCLE, COCO_CAT, COCO_DOG, COCO_HORSE, COCO_SHEEP, COCO_COW, COCO_BEAR -> {
-                            // Only flag pedestrians / cyclists / animals near the driving corridor (not distant sidewalks)
                             val cx = (x1 + x2) * 0.5f
                             val boxH = y2 - y1
+                            val boxArea = ((x2 - x1).coerceAtLeast(0f) * boxH.coerceAtLeast(0f))
+                            // Feed vulnerable road users into multi-entity 3D path-intersect tracker across full frame
+                            if (settings.visionMultiEntityTrackingEnabled && score >= 0.42f && y2 >= 0.35f && boxArea >= 0.0016f) {
+                                val entKind = when (clsId) {
+                                    COCO_PERSON -> TrackedEntityKind.PEDESTRIAN
+                                    COCO_BICYCLE -> TrackedEntityKind.BICYCLE
+                                    else -> TrackedEntityKind.ANIMAL
+                                }
+                                rawEntities += RawEntityObservation(
+                                    kind = entKind,
+                                    conf = score,
+                                    x1 = x1,
+                                    y1 = y1,
+                                    x2 = x2,
+                                    y2 = y2,
+                                )
+                            }
+                            // Only flag direct corridor hazard audio/box near driving corridor (not distant sidewalks)
                             val inRoadCorridor = cx in 0.18f..0.82f && y2 >= 0.42f && boxH >= 0.08f
                             if (settings.visionHazardsEnabled && inRoadCorridor && score >= 0.46f) {
                                 val label = when (clsId) {
@@ -690,11 +739,12 @@ class TboxVisionEngine(
         strobe.emergencyBox?.let { boxes += it }
         strobe.workZoneBox?.let { boxes += it }
 
-        // 3. Fallback Sign OCR on 320x320 frame ONLY when no native high-res sign ROI arrived recently
+        // 3. Fallback Sign OCR on 320x320 frame ONLY when no native high-res sign ROI arrived recently & thermally allowed
         if (settings.visionSpeedSignOcrEnabled &&
+            thermal.signOcrAllowed &&
             vEgoMps >= MIN_OCR_SPEED_MPS &&
             (nowMs - lastHighResOcrSubmitMs) > 1_500L &&
-            (nowMs - lastOcrStartMs) >= OCR_INTERVAL_MS
+            (nowMs - lastOcrStartMs) >= thermal.targetOcrIntervalMs.coerceAtLeast(OCR_INTERVAL_MS)
         ) {
             triggerSignOcrAsync(argb, width, height, nowMs)
         }
@@ -722,8 +772,12 @@ class TboxVisionEngine(
                 TAG,
                 "Vision heartbeat #$totalInferredFrames: delegate=$activeDelegateName infer=${inferMs}ms " +
                     "fps=${"%.1f".format(currentFps)} tl=${tlFiltered.state} sign=${confirmedSign?.speedMph ?: 0} " +
-                    "ocr=$totalOcrRuns boxes=${boxes.size}",
+                    "ocr=$totalOcrRuns boxes=${boxes.size} entities=${rawEntities.size} thermal=${thermal.tier.name}",
             )
+        }
+
+        if (settings.visionMultiEntityTrackingEnabled) {
+            onEntityObservations?.invoke(rawEntities, sourceViewport, nowMs)
         }
 
         val snap = TboxVisionSnapshot(

@@ -87,6 +87,11 @@ data class CommaArSettings(
     val visionEmergencyLightsEnabled: Boolean = true,
     val visionSpeedSignOcrEnabled: Boolean = true,
     val visionHazardsEnabled: Boolean = true,
+    // Multi-Entity All-Vehicle 3D Kalman Tracking, Trajectory Plotting & Path-Intersect Alerts
+    val visionMultiEntityTrackingEnabled: Boolean = true,
+    val visionEntityPathPlotEnabled: Boolean = true,
+    val visionPathIntersectAlertsEnabled: Boolean = true,
+    val visionThermalThrottleEnabled: Boolean = true,
     // Bidirectional Tactical & Vision Bridge back to Comma (sunnypilot advisory uplink)
     val tboxTelemetryBridgeEnabled: Boolean = true,
     val bridgeEnforcementSlowdownEnabled: Boolean = true,

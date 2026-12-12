@@ -3513,10 +3513,20 @@ private fun CommaArLinkPane(
     }
 
     ObsidianCollapsibleCard(
-        title = "Tbox NPU Vision & Sunnypilot Bridge",
-        subtitle = "Runs 5 FPS INT8 vision on Qualcomm Hexagon NNAPI & pushes tactical advisories back to Comma Four",
+        title = "Tbox NPU Vision, Multi-Entity Tracking & Thermal Governor",
+        subtitle = "Accuracy-first all-vehicle 3D Kalman tracking, path plotting, path-intersect alerts & SoC thermal throttling",
         accent = Obsidian.Cyan,
     ) {
+        val multiEntityState by controller.multiEntityState.collectAsState()
+        val thermalState by controller.thermalState.collectAsState()
+        val thermalAccent = when (thermalState.tier) {
+            com.openradar.core.engine.ar.ThermalThrottleTier.NOMINAL -> Obsidian.Emerald
+            com.openradar.core.engine.ar.ThermalThrottleTier.WARM -> Obsidian.Amber
+            com.openradar.core.engine.ar.ThermalThrottleTier.THROTTLED -> Obsidian.Orange
+            com.openradar.core.engine.ar.ThermalThrottleTier.CRITICAL -> Obsidian.Crimson
+        }
+        val socLabel = thermalState.socTempC.takeIf { it.isFinite() }?.let { String.format(Locale.US, "%.0f°C", it) } ?: "—"
+        val npuLabel = thermalState.npuTempC.takeIf { it.isFinite() }?.let { String.format(Locale.US, "NPU %.0f°C", it) }
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -3525,33 +3535,73 @@ private fun CommaArLinkPane(
                 label = "Accelerator",
                 value = visionState.delegate.ifBlank { "IDLE" },
                 valueColor = if (visionState.delegate == "NNAPI_NPU") Obsidian.Emerald else Obsidian.Cyan,
-                modifier = Modifier.weight(1f),
-            )
-            ObsidianMetricTile(
-                label = "Vision Rate",
-                value = if (visionState.fps > 0.1f) String.format(Locale.US, "%.1f fps", visionState.fps) else "—",
                 secondary = if (visionState.inferenceMs > 0) "${visionState.inferenceMs} ms" else null,
                 modifier = Modifier.weight(1f),
             )
             ObsidianMetricTile(
-                label = "Bridge TX",
-                value = when {
-                    bridgeStatus.sunnypilotAcked -> "LINKED"
-                    bridgeStatus.uplinkActive -> "TX ${bridgeStatus.packetsSent}"
-                    else -> "IDLE"
-                },
-                valueColor = if (bridgeStatus.sunnypilotAcked) Obsidian.Emerald else Obsidian.Amber,
-                secondary = bridgeStatus.lastAdvisoryReason.takeIf { it != "NONE" },
+                label = "Vision / Cap",
+                value = if (visionState.fps > 0.1f) String.format(Locale.US, "%.1f fps", visionState.fps) else "—",
+                secondary = String.format(Locale.US, "cap %.1f", thermalState.targetFps),
+                modifier = Modifier.weight(1f),
+            )
+            ObsidianMetricTile(
+                label = "Thermal",
+                value = "${thermalState.tier.shortLabel} $socLabel",
+                valueColor = thermalAccent,
+                secondary = npuLabel,
+                modifier = Modifier.weight(1f),
+            )
+            ObsidianMetricTile(
+                label = "Tracked",
+                value = "${multiEntityState.confirmedCount}",
+                valueColor = if (multiEntityState.activeAlert != null) Obsidian.Crimson else Obsidian.Cyan,
+                secondary = if (bridgeStatus.sunnypilotAcked) "C4 LINK" else "max ${thermalState.maxTrackedEntities}",
                 modifier = Modifier.weight(1f),
             )
         }
         ObsidianToggleRow(
-            title = "Tbox NPU Vision Co-Processor (5 FPS)",
+            title = "Tbox NPU Vision Co-Processor",
             subtitle = "Runs EfficientDet-Lite0 INT8 + strobe/OCR detectors headless or alongside AR view",
             checked = ar.tboxVisionEnabled,
             accent = Obsidian.Cyan,
             onCheckedChange = { on ->
                 controller.updateSettings { it.copy(commaAr = it.commaAr.copy(tboxVisionEnabled = on)) }
+            },
+        )
+        ObsidianToggleRow(
+            title = "All-Vehicle 3D Kalman Entity Tracking",
+            subtitle = "Tracks every visible car, truck, motorcycle, cyclist & pedestrian with radar-anchored depth",
+            checked = ar.visionMultiEntityTrackingEnabled,
+            accent = Obsidian.Cyan,
+            onCheckedChange = { on ->
+                controller.updateSettings { it.copy(commaAr = it.commaAr.copy(visionMultiEntityTrackingEnabled = on)) }
+            },
+        )
+        ObsidianToggleRow(
+            title = "Per-Entity Predicted Path Plotting (2.5 s)",
+            subtitle = "Projects color-coded future asphalt trajectories for every tracked entity on the AR view",
+            checked = ar.visionEntityPathPlotEnabled,
+            accent = Obsidian.Emerald,
+            onCheckedChange = { on ->
+                controller.updateSettings { it.copy(commaAr = it.commaAr.copy(visionEntityPathPlotEnabled = on)) }
+            },
+        )
+        ObsidianToggleRow(
+            title = "Path-Intersect Driver Intelligence Alerts",
+            subtitle = "Warns on adjacent-lane cut-ins, lane drifters, cross-traffic & pedestrians entering your ego path",
+            checked = ar.visionPathIntersectAlertsEnabled,
+            accent = Obsidian.Crimson,
+            onCheckedChange = { on ->
+                controller.updateSettings { it.copy(commaAr = it.commaAr.copy(visionPathIntersectAlertsEnabled = on)) }
+            },
+        )
+        ObsidianToggleRow(
+            title = "Thermal Throttling Governor (Accuracy-First)",
+            subtitle = "Monitors Qualcomm SoC/NPU/skin sensors and scales cadence (5→3.3→2→1 FPS) with 6°C hysteresis",
+            checked = ar.visionThermalThrottleEnabled,
+            accent = Obsidian.Amber,
+            onCheckedChange = { on ->
+                controller.updateSettings { it.copy(commaAr = it.commaAr.copy(visionThermalThrottleEnabled = on)) }
             },
         )
         ObsidianToggleRow(

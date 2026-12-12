@@ -223,6 +223,8 @@ fun TacticalHudScreen(
     val commaArState by controller.commaArState.collectAsState()
     val leadAssistState by controller.leadAssistState.collectAsState()
     val visionState by controller.visionState.collectAsState()
+    val multiEntityState by controller.multiEntityState.collectAsState()
+    val thermalState by controller.thermalState.collectAsState()
     val effectiveArMode by controller.effectiveArDisplayMode.collectAsState()
     val liveAircraftTracks by controller.liveAircraftTracks.collectAsState()
 
@@ -378,6 +380,8 @@ fun TacticalHudScreen(
                 isFullscreen = true,
                 leadAssistAlert = leadAssistState.activeAlert,
                 visionSnapshot = visionState,
+                multiEntityState = multiEntityState,
+                thermalState = thermalState,
                 onVisionBitmapSample = controller::submitArVisionBitmap,
                 onVisionSignOcrBitmap = controller::submitArSignOcrBitmap,
                 syncedTelemetryProvider = controller::syncedArTelemetry,
@@ -431,6 +435,8 @@ fun TacticalHudScreen(
                     isFullscreen = false,
                     leadAssistAlert = leadAssistState.activeAlert,
                     visionSnapshot = visionState,
+                    multiEntityState = multiEntityState,
+                    thermalState = thermalState,
                     onVisionBitmapSample = controller::submitArVisionBitmap,
                     onVisionSignOcrBitmap = controller::submitArSignOcrBitmap,
                     syncedTelemetryProvider = controller::syncedArTelemetry,

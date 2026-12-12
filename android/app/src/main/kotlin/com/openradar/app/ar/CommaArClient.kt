@@ -124,6 +124,16 @@ class CommaArClient(
     private var configuredHeadless: Boolean = false
     private var visionArgbScratch: IntArray = IntArray(VISION_SAMPLE_SIZE * VISION_SAMPLE_SIZE)
     private var signOcrScratch: IntArray = IntArray(SIGN_OCR_MAX_W * SIGN_OCR_MAX_H)
+    @Volatile private var dynamicVisionIntervalMs: Long = VISION_MIN_INTERVAL_MS
+    @Volatile private var dynamicSignOcrIntervalMs: Long = SIGN_OCR_MIN_INTERVAL_MS
+    @Volatile private var dynamicSignOcrAllowed: Boolean = true
+
+    fun updateThermalBudget(visionIntervalMs: Long, ocrIntervalMs: Long, signOcrAllowed: Boolean) {
+        dynamicVisionIntervalMs = visionIntervalMs.coerceIn(150L, 2_000L)
+        dynamicSignOcrIntervalMs = ocrIntervalMs.coerceIn(300L, 6_000L)
+        dynamicSignOcrAllowed = signOcrAllowed
+    }
+
     private var lastVisionEmitMs: Long = 0L
     private var lastSignOcrEmitMs: Long = 0L
     private var signOcrSlotIndex: Int = 0
@@ -691,10 +701,11 @@ class CommaArClient(
                 when {
                     outIdx >= 0 -> {
                         if (useHeadlessVision) {
-                            val wantVision = (nowMs - lastVisionEmitMs) >= VISION_MIN_INTERVAL_MS
+                            val wantVision = (nowMs - lastVisionEmitMs) >= dynamicVisionIntervalMs
                             val wantSignOcr = onVisionSignOcrArgb != null &&
                                 currentSettings.visionSpeedSignOcrEnabled &&
-                                (nowMs - lastSignOcrEmitMs) >= SIGN_OCR_MIN_INTERVAL_MS
+                                dynamicSignOcrAllowed &&
+                                (nowMs - lastSignOcrEmitMs) >= dynamicSignOcrIntervalMs
                             if (wantVision || wantSignOcr) {
                                 val outImg = runCatching { codec.getOutputImage(outIdx) }.getOrNull()
                                 if (outImg != null) {

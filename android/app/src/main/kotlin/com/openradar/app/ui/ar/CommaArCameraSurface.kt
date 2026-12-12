@@ -82,7 +82,13 @@ import com.openradar.core.engine.ar.ArLeadMarker
 import com.openradar.core.engine.ar.LeadAssistAlert
 import com.openradar.core.engine.ar.LeadAssistAlertKind
 import com.openradar.core.engine.ar.LeadAssistSeverity
+import com.openradar.core.engine.ar.MultiEntityTrackingSnapshot
+import com.openradar.core.engine.ar.PathIntersectAlert
+import com.openradar.core.engine.ar.TboxThermalState
 import com.openradar.core.engine.ar.TboxVisionSnapshot
+import com.openradar.core.engine.ar.ThermalThrottleTier
+import com.openradar.core.engine.ar.TrackThreatLevel
+import com.openradar.core.engine.ar.TrackedEntityState
 import com.openradar.core.engine.ar.VisionDetectionBox
 import com.openradar.core.engine.ar.ArNavTurnMarker
 import com.openradar.core.engine.ar.ArRenderScene
@@ -129,7 +135,9 @@ fun CommaArCameraSurface(
     isFullscreen: Boolean,
     leadAssistAlert: LeadAssistAlert? = null,
     visionSnapshot: TboxVisionSnapshot = TboxVisionSnapshot(),
-    onVisionBitmapSample: ((Bitmap) -> Unit)? = null,
+    multiEntityState: MultiEntityTrackingSnapshot = MultiEntityTrackingSnapshot(),
+    thermalState: TboxThermalState = TboxThermalState(),
+    onVisionBitmapSample: ((Bitmap, Float, Float) -> Unit)? = null,
     onVisionSignOcrBitmap: ((Bitmap) -> Unit)? = null,
     syncedTelemetryProvider: () -> com.openradar.core.engine.ar.CommaArTelemetry?,
     onAttachSurface: (Surface?) -> Unit,
@@ -145,6 +153,7 @@ fun CommaArCameraSurface(
     val latestAttach by rememberUpdatedState(onAttachSurface)
     val latestVisionEnabled by rememberUpdatedState(arSettings.tboxVisionEnabled)
     val latestSignOcrEnabled by rememberUpdatedState(arSettings.visionSpeedSignOcrEnabled)
+    val latestThermalState by rememberUpdatedState(thermalState)
     val latestVisionSampler by rememberUpdatedState(onVisionBitmapSample)
     val latestSignOcrSampler by rememberUpdatedState(onVisionSignOcrBitmap)
     val lastVisionSampleMs = remember { longArrayOf(0L) }
@@ -233,17 +242,22 @@ fun CommaArCameraSurface(
                         override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
                             if (!latestVisionEnabled) return
                             val now = SystemClock.elapsedRealtime()
+                            val thermal = latestThermalState
                             val sampler = latestVisionSampler
-                            if (sampler != null && now - lastVisionSampleMs[0] >= 200L) {
+                            if (sampler != null && now - lastVisionSampleMs[0] >= thermal.targetVisionIntervalMs) {
                                 lastVisionSampleMs[0] = now
                                 val bmp = runCatching { this@apply.getBitmap(320, 320) }.getOrNull()
                                 if (bmp != null) {
-                                    sampler(bmp)
+                                    sampler(bmp, this@apply.width.toFloat(), this@apply.height.toFloat())
                                     if (!bmp.isRecycled) bmp.recycle()
                                 }
                             }
                             val ocrSampler = latestSignOcrSampler
-                            if (ocrSampler != null && latestSignOcrEnabled && now - lastSignOcrSampleMs[0] >= 320L) {
+                            if (ocrSampler != null &&
+                                latestSignOcrEnabled &&
+                                thermal.signOcrAllowed &&
+                                now - lastSignOcrSampleMs[0] >= thermal.targetOcrIntervalMs
+                            ) {
                                 lastSignOcrSampleMs[0] = now
                                 val w = this@apply.width.coerceIn(320, 800)
                                 val h = this@apply.height.coerceIn(240, 480)
@@ -515,6 +529,30 @@ fun CommaArCameraSurface(
                 )
             }
 
+            // Layer 4b: All-Vehicle 3D Trajectory Path Plotting & Tactical Entity Markers
+            if (arSettings.tboxVisionEnabled &&
+                arSettings.visionMultiEntityTrackingEnabled &&
+                multiEntityState.entities.isNotEmpty()
+            ) {
+                val plotAllowed = arSettings.visionEntityPathPlotEnabled && thermalState.pathPlotAllowed
+                for (ent in multiEntityState.entities) {
+                    if (!ent.confirmed) continue
+                    drawTrackedEntityPathAndTag(
+                        entity = ent,
+                        camera = cameraModel,
+                        viewport = viewport,
+                        plotPath = plotAllowed,
+                        skipBoxIfRadarLead = arSettings.showLeadBrackets && ent.radarAnchored && scene.leads.isNotEmpty(),
+                        pulse = pulsePhase,
+                        scaleFactor = scaleFactor,
+                        unitMetric = unitMetric,
+                        textPaint = textPaint,
+                        bgPaint = bgPaint,
+                        borderPaint = borderPaint,
+                    )
+                }
+            }
+
             // Layer 5: OpenRadar 3D Geo-Anchored Road Threats (police, speed cams, ALPR, hazards)
             for (threat in scene.roadThreats) {
                 drawRoadThreatPin(
@@ -583,6 +621,8 @@ fun CommaArCameraSurface(
                 effectiveMode = effectiveMode,
                 isFullscreen = isFullscreen,
                 compact = compactChrome,
+                trackedCount = multiEntityState.confirmedCount,
+                thermalState = thermalState,
                 onCycleLens = onCycleLens,
                 onToggleFullscreenSplit = onToggleFullscreenSplit,
                 onCloseToMap = onCloseToMap,
@@ -590,6 +630,18 @@ fun CommaArCameraSurface(
                     .align(Alignment.TopCenter)
                     .fillMaxWidth()
                     .padding(start = topBarStartPadding, top = topBarTopPadding, end = topBarEndPadding),
+            )
+        }
+
+        // 5. Path-Intersect Driver Intelligence Tactical Banner (cut-in / cross-traffic / lane-drift / pedestrian)
+        val pathAlert = multiEntityState.activeAlert
+        if (pathAlert != null && arSettings.visionPathIntersectAlertsEnabled && leadAssistAlert?.severity != LeadAssistSeverity.CRITICAL) {
+            PathIntersectAlertPill(
+                alert = pathAlert,
+                unitMetric = unitMetric,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = topBarTopPadding + if (compactChrome) 28.dp else 34.dp),
             )
         }
     }
@@ -1170,12 +1222,177 @@ private fun maneuverGlyph(m: NavManeuverType): String = when (m) {
 }
 
 @Composable
+private fun PathIntersectAlertPill(
+    alert: PathIntersectAlert,
+    unitMetric: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val accent = if (alert.severity == LeadAssistSeverity.CRITICAL) Obsidian.Crimson else Obsidian.Amber
+    val distLabel = if (unitMetric) {
+        "${alert.distanceMeters.roundToInt()} m"
+    } else {
+        "${(alert.distanceMeters * 3.28084).roundToInt()} ft"
+    }
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(10.dp),
+        color = Color(0xEE14090E),
+        border = BorderStroke(1.5.dp, accent),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "⚠ ${alert.headline}",
+                color = accent,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Black,
+                fontFamily = FontFamily.Monospace,
+            )
+            Text(
+                text = distLabel,
+                color = Obsidian.TextPrimary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+            )
+        }
+    }
+}
+
+private fun DrawScope.drawTrackedEntityPathAndTag(
+    entity: TrackedEntityState,
+    camera: ArCameraModel,
+    viewport: ArViewport,
+    plotPath: Boolean,
+    skipBoxIfRadarLead: Boolean,
+    pulse: Float,
+    scaleFactor: Float,
+    unitMetric: Boolean,
+    textPaint: Paint,
+    bgPaint: Paint,
+    borderPaint: Paint,
+) {
+    val (accent, strokeW) = when (entity.threatLevel) {
+        TrackThreatLevel.CRITICAL -> Color(0xFFEF4444) to (3.4f * scaleFactor)
+        TrackThreatLevel.CAUTION -> Color(0xFFF59E0B) to (2.6f * scaleFactor)
+        TrackThreatLevel.CALM -> Color(0xFF38BDF8) to (1.7f * scaleFactor)
+    }
+
+    // 1. Project 2.5-second predicted ground-plane trajectory path onto the road surface
+    if (plotPath && entity.predictedPathCarFrame.size >= 2) {
+        val screenPts = ArrayList<ArScreenPoint>(entity.predictedPathCarFrame.size)
+        for (pt in entity.predictedPathCarFrame) {
+            camera.project(pt, viewport)?.let { sp ->
+                if (sp.x in -120f..(size.width + 120f) && sp.y in -60f..(size.height + 120f)) {
+                    screenPts.add(sp)
+                }
+            }
+        }
+        if (screenPts.size >= 2) {
+            val alpha = when (entity.threatLevel) {
+                TrackThreatLevel.CRITICAL -> 0.72f + 0.25f * pulse
+                TrackThreatLevel.CAUTION -> 0.78f
+                TrackThreatLevel.CALM -> 0.48f
+            }
+            // Soft outer glow for converging/critical vectors
+            if (entity.threatLevel != TrackThreatLevel.CALM) {
+                drawArPolyline(
+                    points = screenPts,
+                    color = accent.copy(alpha = (alpha * 0.35f).coerceIn(0.12f, 0.45f)),
+                    strokePx = strokeW * 2.4f,
+                )
+            }
+            drawArPolyline(
+                points = screenPts,
+                color = accent.copy(alpha = alpha),
+                strokePx = strokeW,
+            )
+            // Directional arrowhead / target ring at trajectory tip
+            val tip = screenPts.last()
+            val prev = screenPts[screenPts.lastIndex - 1]
+            val dx = tip.x - prev.x
+            val dy = tip.y - prev.y
+            val len = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
+            if (len >= 4f) {
+                val ux = dx / len
+                val uy = dy / len
+                val headLen = (if (entity.threatLevel == TrackThreatLevel.CALM) 7f else 11f) * scaleFactor
+                val leftX = tip.x - ux * headLen - uy * (headLen * 0.52f)
+                val leftY = tip.y - uy * headLen + ux * (headLen * 0.52f)
+                val rightX = tip.x - ux * headLen + uy * (headLen * 0.52f)
+                val rightY = tip.y - uy * headLen - ux * (headLen * 0.52f)
+                val arrow = Path().apply {
+                    moveTo(tip.x, tip.y)
+                    lineTo(leftX, leftY)
+                    lineTo(rightX, rightY)
+                    close()
+                }
+                drawPath(path = arrow, color = accent.copy(alpha = alpha))
+            }
+            if (entity.threatLevel == TrackThreatLevel.CRITICAL) {
+                drawCircle(
+                    color = accent.copy(alpha = 0.40f + 0.45f * pulse),
+                    radius = (8f + 5f * pulse) * scaleFactor,
+                    center = Offset(tip.x, tip.y),
+                    style = Stroke(width = 2.0f * scaleFactor),
+                )
+            }
+        }
+    }
+
+    // 2. Ground contact micro-bracket + distance/converging pill (skip duplicate box on primary Comma lead)
+    if (skipBoxIfRadarLead && entity.threatLevel == TrackThreatLevel.CALM) return
+    val basePt = entity.predictedPathCarFrame.firstOrNull()?.let { camera.project(it, viewport) } ?: return
+    if (basePt.x !in 10f..(size.width - 10f) || basePt.y !in 16f..(size.height - 8f)) return
+
+    val halfW = ((entity.kind.halfWidthM / entity.xFwdM.coerceAtLeast(3.0)) * camera.effectiveFocalPx(viewport))
+        .toFloat()
+        .safeCoerceIn(10f * scaleFactor, 72f * scaleFactor)
+    val tickH = (halfW * 0.35f).safeCoerceIn(5f * scaleFactor, 18f * scaleFactor)
+    val bracketAlpha = if (entity.threatLevel == TrackThreatLevel.CALM) 0.55f else 0.92f
+    // Sleek bottom corner ticks anchored cleanly to road contact
+    drawLine(accent.copy(alpha = bracketAlpha), Offset(basePt.x - halfW, basePt.y), Offset(basePt.x - halfW + tickH, basePt.y), strokeWidth = 2.0f * scaleFactor)
+    drawLine(accent.copy(alpha = bracketAlpha), Offset(basePt.x - halfW, basePt.y), Offset(basePt.x - halfW, basePt.y - tickH), strokeWidth = 2.0f * scaleFactor)
+    drawLine(accent.copy(alpha = bracketAlpha), Offset(basePt.x + halfW, basePt.y), Offset(basePt.x + halfW - tickH, basePt.y), strokeWidth = 2.0f * scaleFactor)
+    drawLine(accent.copy(alpha = bracketAlpha), Offset(basePt.x + halfW, basePt.y), Offset(basePt.x + halfW, basePt.y - tickH), strokeWidth = 2.0f * scaleFactor)
+
+    val distLabel = if (unitMetric) {
+        "${entity.xFwdM.roundToInt()}m"
+    } else {
+        "${(entity.xFwdM * 3.28084).roundToInt()}ft"
+    }
+    val tag = if (entity.timeToIntersectSec != null && entity.threatLevel != TrackThreatLevel.CALM) {
+        "${entity.intersectKind.shortLabel} ${String.format(Locale.US, "%.1fs", entity.timeToIntersectSec)}"
+    } else {
+        "${entity.kind.label} $distLabel"
+    }
+    if (entity.threatLevel != TrackThreatLevel.CALM || entity.xFwdM <= 42.0) {
+        drawTagPill(
+            centerX = basePt.x.safeCoerceIn(44f * scaleFactor, size.width - 44f * scaleFactor),
+            bottomY = (basePt.y - tickH - 3f * scaleFactor).coerceAtLeast(24f * scaleFactor),
+            text = tag,
+            accent = accent,
+            textSizePx = (if (entity.threatLevel == TrackThreatLevel.CALM) 9.2f else 10.8f) * scaleFactor * (density / 1.5f).coerceIn(0.85f, 1.35f),
+            textPaint = textPaint,
+            bgPaint = bgPaint,
+            borderPaint = borderPaint,
+            bgAlpha = if (entity.threatLevel == TrackThreatLevel.CALM) 160 else 224,
+        )
+    }
+}
+
+@Composable
 private fun CommaArTopBar(
     arState: CommaArLinkState,
     configuredLens: ArCameraLens,
     effectiveMode: ArDisplayMode,
     isFullscreen: Boolean,
     compact: Boolean,
+    trackedCount: Int,
+    thermalState: TboxThermalState,
     onCycleLens: () -> Unit,
     onToggleFullscreenSplit: () -> Unit,
     onCloseToMap: () -> Unit,
@@ -1264,6 +1481,31 @@ private fun CommaArTopBar(
                             if (isNotEmpty()) append("·")
                             append("${arState.latencyMs}ms")
                         }
+                    }
+                    if (trackedCount > 0 || thermalState.peakReportedTempC.isFinite()) {
+                        val tempStr = thermalState.peakReportedTempC.takeIf { it.isFinite() }?.let { "${it.roundToInt()}°C" }.orEmpty()
+                        val thermalColor = when (thermalState.tier) {
+                            ThermalThrottleTier.NOMINAL -> Obsidian.Emerald
+                            ThermalThrottleTier.WARM -> Obsidian.Amber
+                            ThermalThrottleTier.THROTTLED -> Obsidian.Orange
+                            ThermalThrottleTier.CRITICAL -> Obsidian.Crimson
+                        }
+                        val statusBadge = buildString {
+                            if (trackedCount > 0) append("T:$trackedCount")
+                            if (tempStr.isNotEmpty()) {
+                                if (isNotEmpty()) append(" ")
+                                append(tempStr)
+                            }
+                            if (thermalState.throttlingActive) append(" ${thermalState.tier.shortLabel}")
+                        }
+                        Text(
+                            text = statusBadge,
+                            color = thermalColor,
+                            fontSize = if (compact) 8.5.sp else 9.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                        )
                     }
                     Text(
                         text = metrics,

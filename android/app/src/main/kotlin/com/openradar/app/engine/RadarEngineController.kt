@@ -12,6 +12,7 @@ import android.util.Log
 import android.view.Surface
 import com.openradar.app.BuildConfig
 import com.openradar.app.ar.CommaArClient
+import com.openradar.app.ar.TboxThermalMonitor
 import com.openradar.app.ar.TboxVisionEngine
 import com.openradar.app.navigation.CarPlayHudBridge
 import com.openradar.app.offline.OfflineDownloadProgress
@@ -46,8 +47,10 @@ import com.openradar.core.data.update.UpdateState
 import com.openradar.core.data.weather.ResolvedWeatherTiles
 import com.openradar.core.data.weather.WeatherTileResolver
 import com.openradar.core.engine.ar.ArCameraLens
+import com.openradar.core.engine.ar.ArCameraModel
 import com.openradar.core.engine.ar.ArDisplayMode
 import com.openradar.core.engine.ar.ArModeArbiter
+import com.openradar.core.engine.ar.ArViewport
 import com.openradar.core.engine.ar.CommaArCodec
 import com.openradar.core.engine.ar.CommaArLinkState
 import com.openradar.core.engine.ar.CommaArTelemetry
@@ -56,9 +59,14 @@ import com.openradar.core.engine.ar.CommaLeadAssistState
 import com.openradar.core.engine.ar.LeadAssistAlert
 import com.openradar.core.engine.ar.LeadAssistAlertKind
 import com.openradar.core.engine.ar.LeadAssistSeverity
+import com.openradar.core.engine.ar.MultiEntityTracker
+import com.openradar.core.engine.ar.MultiEntityTrackingSnapshot
+import com.openradar.core.engine.ar.PathIntersectKind
+import com.openradar.core.engine.ar.RawEntityObservation
 import com.openradar.core.engine.ar.TboxAssistUplinkPayload
 import com.openradar.core.engine.ar.TboxBridgeLinkStatus
 import com.openradar.core.engine.ar.TboxTacticalSynthesizer
+import com.openradar.core.engine.ar.TboxThermalState
 import com.openradar.core.engine.ar.TboxVisionSnapshot
 import com.openradar.core.engine.kinematics.KinematicInterpolator
 import com.openradar.core.engine.model.EngineState
@@ -193,9 +201,20 @@ class RadarEngineController(private val appContext: Context) {
     )
     private val rallyPacenoteEngine = RallyPacenoteEngine()
     private val carPlayHudBridge = CarPlayHudBridge(appContext)
+    private val thermalMonitor = TboxThermalMonitor(appContext)
+    private val multiEntityTracker = MultiEntityTracker()
+    private val _multiEntityState = MutableStateFlow(MultiEntityTrackingSnapshot())
+    val multiEntityState: StateFlow<MultiEntityTrackingSnapshot> = _multiEntityState.asStateFlow()
+    val thermalState: StateFlow<TboxThermalState> = thermalMonitor.state
+    @Volatile private var lastPathIntersectAudioMs: Long = 0L
+    @Volatile private var lastPathIntersectKind: PathIntersectKind = PathIntersectKind.NONE
+    @Volatile private var lastThermalPollMs: Long = 0L
+
     private val tboxVisionEngine = TboxVisionEngine(
         appContext = appContext,
         onSnapshotUpdated = ::handleVisionSnapshotUpdated,
+        onEntityObservations = ::handleEntityObservations,
+        thermalStateProvider = { thermalMonitor.state.value },
     )
     val commaArClient = CommaArClient(
         appContext = appContext,
@@ -726,16 +745,91 @@ class RadarEngineController(private val appContext: Context) {
         )
     }
 
-    fun submitArVisionBitmap(bitmap: Bitmap) {
+    fun submitArVisionBitmap(bitmap: Bitmap, viewportWidthPx: Float = 0f, viewportHeightPx: Float = 0f) {
         val cfg = settings.value.commaAr
         if (!cfg.enabled || !cfg.tboxVisionEnabled) return
         if (commaArState.value.telemetry?.started != true) return
+        val vp = if (viewportWidthPx > 1f && viewportHeightPx > 1f) {
+            ArViewport(viewportWidthPx, viewportHeightPx)
+        } else {
+            null
+        }
         tboxVisionEngine.submitBitmapFrame(
             bitmap = bitmap,
             vEgoMps = currentEgoSpeedMps(),
             settings = cfg,
+            sourceViewport = vp,
             nowMs = System.currentTimeMillis(),
         )
+    }
+
+    private fun handleEntityObservations(
+        observations: List<RawEntityObservation>,
+        sourceViewport: ArViewport?,
+        nowMs: Long,
+    ) {
+        val cfg = settings.value.commaAr
+        if (!cfg.enabled || !cfg.tboxVisionEnabled || !cfg.visionMultiEntityTrackingEnabled) {
+            if (_multiEntityState.value.entities.isNotEmpty()) {
+                _multiEntityState.value = MultiEntityTrackingSnapshot()
+            }
+            return
+        }
+        val telemetry = syncedArTelemetry() ?: commaArState.value.telemetry
+        val camera = if (telemetry != null) {
+            ArCameraModel.fromTelemetry(telemetry)
+        } else {
+            val st = commaArState.value
+            ArCameraModel(
+                camWidth = st.videoWidth.takeIf { it > 0 } ?: 1344,
+                camHeight = st.videoHeight.takeIf { it > 0 } ?: 760,
+                focalPx = 425.25,
+            )
+        }
+        val thermal = thermalMonitor.state.value
+        val snap = multiEntityTracker.update(
+            observations = observations,
+            camera = camera,
+            telemetry = telemetry,
+            vEgoMps = currentEgoSpeedMps(),
+            settings = cfg,
+            maxEntities = thermal.maxTrackedEntities,
+            viewportForCroppedInput = sourceViewport,
+            nowMs = nowMs,
+        )
+        _multiEntityState.value = snap
+
+        val alert = snap.activeAlert
+        if (alert != null && cfg.visionPathIntersectAlertsEnabled && cfg.leadAssistAudioAlerts) {
+            val cooldownMs = if (alert.severity == LeadAssistSeverity.CRITICAL) 2_800L else 5_000L
+            val escalated = alert.kind != lastPathIntersectKind && (nowMs - lastPathIntersectAudioMs) >= 1_800L
+            if (escalated || (nowMs - lastPathIntersectAudioMs) >= cooldownMs) {
+                lastPathIntersectAudioMs = nowMs
+                lastPathIntersectKind = alert.kind
+                when (alert.kind) {
+                    PathIntersectKind.ADJACENT_CUT_IN, PathIntersectKind.DRIFTING_VEHICLE -> {
+                        audioRouter.playDriverAssistAlert(
+                            kind = LeadAssistAlertKind.CUT_IN,
+                            severity = alert.severity,
+                            spokenText = alert.spokenText,
+                            speakVoice = cfg.leadAssistVoiceWarnings,
+                        )
+                    }
+                    PathIntersectKind.CROSS_TRAFFIC, PathIntersectKind.PEDESTRIAN_INTERSECT -> {
+                        audioRouter.playVisionHazardChime(
+                            spokenText = alert.spokenText,
+                            isEmergency = alert.severity == LeadAssistSeverity.CRITICAL,
+                            speakVoice = cfg.leadAssistVoiceWarnings,
+                            nowMs = nowMs,
+                        )
+                    }
+                    PathIntersectKind.NONE -> Unit
+                }
+                if (alert.severity == LeadAssistSeverity.CRITICAL && settings.value.audio.visualScreenFlashOnCritical) {
+                    _engineState.update { it.copy(criticalFlashEpochMs = nowMs) }
+                }
+            }
+        }
     }
 
     fun submitArSignOcrBitmap(bitmap: Bitmap) {
@@ -908,6 +1002,8 @@ class RadarEngineController(private val appContext: Context) {
             leadAssistEngine.reset()
         }
         tboxVisionEngine.reset()
+        multiEntityTracker.reset()
+        _multiEntityState.value = MultiEntityTrackingSnapshot()
         _bridgeLinkStatus.update { it.copy(uplinkActive = false, sunnypilotAcked = false) }
         val prev = _leadAssistState.value
         if (prev.activeAlert?.isPreview != true) {
@@ -2692,6 +2788,19 @@ class RadarEngineController(private val appContext: Context) {
                     )
                 }
                 refreshArModeAndLens()
+                val nowThermalMs = System.currentTimeMillis()
+                if ((nowThermalMs - lastThermalPollMs) >= 2_500L) {
+                    lastThermalPollMs = nowThermalMs
+                    val th = thermalMonitor.sample(
+                        governorEnabled = settings.value.commaAr.visionThermalThrottleEnabled,
+                        nowMs = nowThermalMs,
+                    )
+                    commaArClient.updateThermalBudget(
+                        visionIntervalMs = th.targetVisionIntervalMs,
+                        ocrIntervalMs = th.targetOcrIntervalMs,
+                        signOcrAllowed = th.signOcrAllowed,
+                    )
+                }
             }
         }
     }
