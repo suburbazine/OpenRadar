@@ -201,6 +201,134 @@ class AudioPolicyTests {
         )
     }
 
+    @Test
+    fun priorityArbiter_blocksLowerPriority_andImmediatelyPreemptsOnHigherPriority() {
+        val arbiter = AudioPriorityArbiter()
+
+        // Start a low-priority navigation announcement
+        val navGrant = arbiter.tryAcquire(AlertSoundCategory.NAVIGATION_ADVISORY, 3_000L, nowMs = 1_000L)
+        assertNotNull(navGrant)
+        assertEquals(false, navGrant!!.preemptedPrevious)
+
+        // Green light (26) is lower than Navigation Advisory (30) -> suppressed!
+        assertNull(arbiter.tryAcquire(AlertSoundCategory.GREEN_LIGHT, 500L, nowMs = 1_100L))
+
+        // Pothole (56) > Navigation Advisory (30) -> immediately preempts navigation!
+        val potholeGrant = arbiter.tryAcquire(AlertSoundCategory.POTHOLE, 1_200L, nowMs = 1_200L)
+        assertNotNull(potholeGrant)
+        assertTrue(potholeGrant!!.preemptedPrevious)
+        assertEquals(AlertSoundCategory.NAVIGATION_ADVISORY, potholeGrant.preemptedCategory)
+
+        // Stale completion of preempted nav token MUST NOT release pothole's slot
+        arbiter.markCompleted(navGrant.token, nowMs = 1_250L)
+        assertEquals(potholeGrant.token, arbiter.currentToken())
+        assertNull(arbiter.tryAcquire(AlertSoundCategory.CAMERA_ALPR, 800L, nowMs = 1_300L))
+
+        // Critical FCW Collision (100) preempts Pothole (56) immediately!
+        val fcwGrant = arbiter.tryAcquire(AlertSoundCategory.COLLISION_CRITICAL, 2_000L, nowMs = 1_350L)
+        assertNotNull(fcwGrant)
+        assertTrue(fcwGrant!!.preemptedPrevious)
+        assertEquals(AlertSoundCategory.POTHOLE, fcwGrant.preemptedCategory)
+
+        // During FCW playback & tail guard, Laser (96), Ka (88), Police (70), and Ka Beeper (64) are suppressed
+        assertNull(arbiter.tryAcquire(AlertSoundCategory.LASER, 1_500L, nowMs = 1_500L))
+        assertNull(arbiter.tryAcquire(AlertSoundCategory.RADAR_KA, 1_500L, nowMs = 1_600L))
+        assertNull(arbiter.tryAcquire(AlertSoundCategory.RADAR_BEEP_CRITICAL, 250L, nowMs = 1_700L))
+
+        // After FCW finishes at t=2_500ms, its 1_400ms tail guard still blocks lower alerts until t=3_900ms
+        arbiter.markCompleted(fcwGrant.token, nowMs = 2_500L)
+        assertNull(arbiter.tryAcquire(AlertSoundCategory.POTHOLE, 1_000L, nowMs = 3_200L))
+        // Once tail guard expires, Police (70) is cleanly granted
+        val policeGrant = arbiter.tryAcquire(AlertSoundCategory.POLICE, 1_200L, nowMs = 4_000L)
+        assertNotNull(policeGrant)
+        assertEquals(false, policeGrant!!.preemptedPrevious)
+    }
+
+    @Test
+    fun priorityArbiter_allowsKaBeeperPromptlyAfterKaVoiceCompletes_andSupportsForcePreempt() {
+        val arbiter = AudioPriorityArbiter()
+
+        val kaGrant = arbiter.tryAcquire(AlertSoundCategory.RADAR_KA, 2_000L, nowMs = 1_000L)
+        assertNotNull(kaGrant)
+        // While RADAR_KA speech is actively playing, Ka beeper MUST NOT talk over it
+        assertNull(arbiter.tryAcquire(AlertSoundCategory.RADAR_BEEP_CRITICAL, 220L, nowMs = 1_400L))
+
+        // Once RADAR_KA playback completes, Ka/Laser beeper resumes immediately while lower alerts stay blocked
+        arbiter.markCompleted(kaGrant!!.token, nowMs = 2_200L)
+        assertNull(arbiter.tryAcquire(AlertSoundCategory.POTHOLE, 900L, nowMs = 2_300L))
+        val beepGrant = arbiter.tryAcquire(AlertSoundCategory.RADAR_BEEP_CRITICAL, 220L, nowMs = 2_350L)
+        assertNotNull(beepGrant)
+
+        // Manual Settings preview (forcePreempt = true) always preempts cleanly
+        val previewGrant = arbiter.tryAcquire(
+            AlertSoundCategory.GREEN_LIGHT,
+            600L,
+            nowMs = 2_400L,
+            forcePreempt = true,
+        )
+        assertNotNull(previewGrant)
+    }
+
+    @Test
+    fun uniqueAlertTones_produceDistinctSignaturesAndCleanSynthesizedPcm() {
+        val audited = listOf(
+            AlertSoundCategory.COLLISION_CRITICAL,
+            AlertSoundCategory.CUT_IN_CRITICAL,
+            AlertSoundCategory.LASER,
+            AlertSoundCategory.EMERGENCY_VEHICLE,
+            AlertSoundCategory.RADAR_KA,
+            AlertSoundCategory.VISION_HAZARD,
+            AlertSoundCategory.COLLISION_CAUTION,
+            AlertSoundCategory.CUT_IN_CAUTION,
+            AlertSoundCategory.ROAD_INCIDENT,
+            AlertSoundCategory.POLICE,
+            AlertSoundCategory.AIRCRAFT,
+            AlertSoundCategory.RADAR_KX,
+            AlertSoundCategory.POTHOLE,
+            AlertSoundCategory.CAMERA_ALPR,
+            AlertSoundCategory.WORK_ZONE_HAZARD,
+            AlertSoundCategory.GREEN_LIGHT,
+            AlertSoundCategory.UI_FEEDBACK,
+        )
+
+        val signatures = HashSet<String>()
+        for (cat in audited) {
+            val tones = AlertAudioPolicy.buildTonesForCategory(
+                cat,
+                com.openradar.core.engine.settings.ToneProfile.TACTICAL,
+                gainScale = 1.0f,
+            )
+            assertTrue("Expected non-empty tone motif for $cat", tones.isNotEmpty())
+            val sig = tones.joinToString("|") { "${it.freqHz.toInt()}->${it.freqEndHz.toInt()}:${it.durationMs}" }
+            assertTrue("Duplicate acoustic signature for $cat ($sig)", signatures.add(sig))
+
+            // Verify glide + harmonic PCM synthesis produces audible, non-clipping audio
+            val pcm = PriorityAudioRouter.synthesizePcm(tones, 22_050)
+            assertTrue("Expected PCM samples for $cat", pcm.size > 1_000)
+            val peak = pcm.maxOf { abs(it.toInt()) }
+            assertTrue("Expected audible peak (> 4000) for $cat, got $peak", peak > 4_000)
+            assertTrue("Expected no hard clipping for $cat, got $peak", peak <= Short.MAX_VALUE)
+        }
+
+        // Verify band-specific dynamic beeper pitch hierarchy (Laser > Ka > MRCD > K > X)
+        val policy = AlertAudioPolicy()
+        val cfg = AudioSettings(dynamicBeeperEnabled = true, toneProfile = com.openradar.core.engine.settings.ToneProfile.TACTICAL)
+        val laser = policy.planDynamicBeep(5, RadarBeepBand.LASER, 1_000L, cfg)!!
+        val ka = policy.planDynamicBeep(5, RadarBeepBand.KA, 2_000L, cfg)!!
+        val mrcd = policy.planDynamicBeep(5, RadarBeepBand.MRCD, 3_000L, cfg)!!
+        val k = policy.planDynamicBeep(5, RadarBeepBand.K, 4_000L, cfg)!!
+        val x = policy.planDynamicBeep(5, RadarBeepBand.X, 5_000L, cfg)!!
+        assertTrue(laser.freqHz > ka.freqHz && ka.freqHz > mrcd.freqHz && mrcd.freqHz > k.freqHz && k.freqHz > x.freqHz)
+
+        // Verify suppressed threat cooldown rollback lets it alert once channel frees up
+        val pothole = MapThreat("ph_1", ThreatKind.POTHOLE, ThreatSeverity.MEDIUM, GeoPoint(40.0, -83.0), "Pothole Ahead", distanceMeters = 180.0)
+        val p1 = policy.planForThreat(pothole, muted = false, nowMs = 10_000L)
+        assertNotNull(p1)
+        assertEquals(AlertSoundCategory.POTHOLE, p1!!.category)
+        policy.revertAnnouncement(pothole.id, 10_000L)
+        assertNotNull(policy.planForThreat(pothole, muted = false, nowMs = 11_000L))
+    }
+
     private fun activeRms(samples: ShortArray): Double {
         var sumSq = 0.0
         var count = 0

@@ -105,6 +105,7 @@ import com.openradar.app.ui.obsidian.ObsidianSectionCard
 import com.openradar.app.ui.obsidian.ObsidianSliderRow
 import com.openradar.app.ui.obsidian.ObsidianStatusPill
 import com.openradar.app.ui.obsidian.ObsidianToggleRow
+import com.openradar.core.audio.AlertSoundCategory
 import com.openradar.core.audio.TtsEngineState
 import com.openradar.core.data.offline.OfflineRegionPackMeta
 import com.openradar.core.data.sabre.SabrePluginState
@@ -1884,6 +1885,68 @@ private fun AudioAndHapticsPane(
                 colors = ButtonDefaults.buttonColors(containerColor = Obsidian.Amber, contentColor = Color.Black),
                 modifier = Modifier.weight(1f),
             ) { Text("Test Co-Pilot", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, maxLines = 1) }
+        }
+    }
+
+    ObsidianCollapsibleCard(
+        "Alert Priority & Unique Tone Audition",
+        "Strict single-tone priority — only the highest-priority alert plays; tap any alert to preview its tone",
+        Obsidian.Cyan,
+    ) {
+        Text(
+            "Priority order (highest preempts lower): Collision → Cut-In → Laser → Emergency → Ka Radar → Ped/Animal → Incident → Police → Aircraft → K/X Radar → Pothole → Camera → Hazard → Nav → Green Light",
+            color = Obsidian.TextMuted,
+            fontSize = 10.5.sp,
+            lineHeight = 14.sp,
+        )
+        val auditionRows = listOf(
+            listOf(
+                AlertSoundCategory.COLLISION_CRITICAL to "Collision",
+                AlertSoundCategory.CUT_IN_CRITICAL to "Cut-In",
+                AlertSoundCategory.LASER to "Laser",
+            ),
+            listOf(
+                AlertSoundCategory.EMERGENCY_VEHICLE to "Emergency",
+                AlertSoundCategory.RADAR_KA to "Ka Radar",
+                AlertSoundCategory.VISION_HAZARD to "Ped/Animal",
+            ),
+            listOf(
+                AlertSoundCategory.ROAD_INCIDENT to "Accident",
+                AlertSoundCategory.POLICE to "Police",
+                AlertSoundCategory.AIRCRAFT to "Aircraft",
+            ),
+            listOf(
+                AlertSoundCategory.RADAR_KX to "K/X Radar",
+                AlertSoundCategory.POTHOLE to "Pothole",
+                AlertSoundCategory.CAMERA_ALPR to "Camera",
+            ),
+            listOf(
+                AlertSoundCategory.WORK_ZONE_HAZARD to "Hazard",
+                AlertSoundCategory.GREEN_LIGHT to "Green Go",
+                AlertSoundCategory.UI_FEEDBACK to "Voice Pip",
+            ),
+        )
+        auditionRows.forEach { rowItems ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                rowItems.forEach { (cat, label) ->
+                    OutlinedButton(
+                        onClick = { controller.previewAlertTone(cat) },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(
+                            label,
+                            color = Obsidian.TextPrimary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
         }
     }
 }

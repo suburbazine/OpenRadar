@@ -755,14 +755,13 @@ class RadarEngineController(private val appContext: Context) {
         val cfg = settings.value.commaAr
         val nowMs = snap.updatedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis()
         if (cfg.leadAssistAudioAlerts) {
-            if (snap.greenLightGoEvent) {
-                audioRouter.playGreenLightChime()
-            } else if (snap.emergencyVehicle && (nowMs - lastEmergencyAudioMs) >= 12_000L) {
+            if (snap.emergencyVehicle && (nowMs - lastEmergencyAudioMs) >= 12_000L) {
                 lastEmergencyAudioMs = nowMs
                 audioRouter.playVisionHazardChime(
                     spokenText = "Emergency vehicle ahead",
                     isEmergency = true,
                     speakVoice = cfg.leadAssistVoiceWarnings,
+                    nowMs = nowMs,
                 )
             } else if (snap.roadHazard && (nowMs - lastHazardAudioMs) >= 10_000L) {
                 lastHazardAudioMs = nowMs
@@ -776,7 +775,10 @@ class RadarEngineController(private val appContext: Context) {
                     spokenText = spoken,
                     isEmergency = false,
                     speakVoice = cfg.leadAssistVoiceWarnings,
+                    nowMs = nowMs,
                 )
+            } else if (snap.greenLightGoEvent) {
+                audioRouter.playGreenLightChime(nowMs = nowMs)
             }
         }
         // Override the main HUD Speed Limit plaque immediately whenever live camera OCR confirms a sign
@@ -1738,6 +1740,10 @@ class RadarEngineController(private val appContext: Context) {
         }
     }
 
+    fun previewAlertTone(category: com.openradar.core.audio.AlertSoundCategory) {
+        audioRouter.previewCategoryTone(category)
+    }
+
     fun testCopilotVoice(): Boolean {
         voiceListener.pauseForTts(4_000L)
         return audioRouter.playTestCopilotCallout()
@@ -2433,15 +2439,31 @@ class RadarEngineController(private val appContext: Context) {
             while (isActive) {
                 val bogeys = _detectorStatus.value.activeBogeys.filter { !it.muted }
                 if (bogeys.isNotEmpty() && settings.value.audio.dynamicBeeperEnabled && !settings.value.audio.masterMuted) {
-                    val top = bogeys.maxByOrNull { it.signalStrength }
+                    // Always prioritize highest-threat radar band first (Laser > Ka > MRCD > K > X),
+                    // then strongest signal within that band so a strong K-band false never masks Ka.
+                    val top = bogeys.maxWithOrNull(
+                        compareBy<com.openradar.core.radar.RadarBogey> { mapRadarBeepBand(it.band).bandPriority }
+                            .thenBy { it.signalStrength },
+                    )
                     if (top != null) {
-                        val crit = top.band == RadarBand.LASER || top.band == RadarBand.KA || top.band == RadarBand.KA_POP
-                        audioRouter.onRadarStrengthTick(top.signalStrength, crit, System.currentTimeMillis())
+                        audioRouter.onRadarStrengthTick(
+                            maxUnmutedStrength = top.signalStrength,
+                            band = mapRadarBeepBand(top.band),
+                            nowMs = System.currentTimeMillis(),
+                        )
                     }
                 }
                 delay(120L)
             }
         }
+    }
+
+    private fun mapRadarBeepBand(band: RadarBand): com.openradar.core.audio.RadarBeepBand = when (band) {
+        RadarBand.LASER -> com.openradar.core.audio.RadarBeepBand.LASER
+        RadarBand.KA, RadarBand.KA_POP -> com.openradar.core.audio.RadarBeepBand.KA
+        RadarBand.MRCD, RadarBand.MRCT, RadarBand.GATSO -> com.openradar.core.audio.RadarBeepBand.MRCD
+        RadarBand.K, RadarBand.K_POP -> com.openradar.core.audio.RadarBeepBand.K
+        RadarBand.X, RadarBand.UNKNOWN -> com.openradar.core.audio.RadarBeepBand.X
     }
 
     private fun startHealthWatchdog() {
