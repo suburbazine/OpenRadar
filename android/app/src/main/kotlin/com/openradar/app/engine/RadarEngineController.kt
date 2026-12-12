@@ -195,6 +195,7 @@ class RadarEngineController(private val appContext: Context) {
         onTelemetrySample = ::handleCommaTelemetrySample,
         onConnectionLost = ::handleCommaDisconnected,
         onVisionArgbFrame = ::handleHeadlessVisionArgbFrame,
+        onVisionSignOcrArgb = ::handleHeadlessSignOcrArgbFrame,
         onAssistAck = ::handleBridgeAssistAck,
     )
     private val arModeArbiter = ArModeArbiter()
@@ -207,6 +208,10 @@ class RadarEngineController(private val appContext: Context) {
     private var lastBridgeSig: String = ""
     private var lastEmergencyAudioMs: Long = 0L
     private var lastHazardAudioMs: Long = 0L
+    @Volatile private var lastOsmSpeedLimitMps: Double? = null
+    @Volatile private var activeOcrSpeedMph: Int = 0
+    @Volatile private var activeOcrSpeedAtMs: Long = 0L
+    @Volatile private var activeOcrStreetName: String? = null
 
     // Permanent IMU Pothole Auto-Mapping Engine (RaceBox 25 Hz IMU primary + Android accelerometer fallback)
     private val learnedPotholeStore = LearnedPotholeStore(appContext)
@@ -713,6 +718,31 @@ class RadarEngineController(private val appContext: Context) {
         )
     }
 
+    fun submitArSignOcrBitmap(bitmap: Bitmap) {
+        val cfg = settings.value.commaAr
+        if (!cfg.enabled || !cfg.tboxVisionEnabled || !cfg.visionSpeedSignOcrEnabled) return
+        if (commaArState.value.telemetry?.started != true) return
+        tboxVisionEngine.submitSignOcrBitmap(
+            bitmap = bitmap,
+            vEgoMps = currentEgoSpeedMps(),
+            settings = cfg,
+            nowMs = System.currentTimeMillis(),
+        )
+    }
+
+    private fun handleHeadlessSignOcrArgbFrame(argb: IntArray, width: Int, height: Int, nowMs: Long) {
+        val cfg = settings.value.commaAr
+        if (!cfg.enabled || !cfg.tboxVisionEnabled || !cfg.visionSpeedSignOcrEnabled) return
+        tboxVisionEngine.submitSignOcrArgb(
+            argb = argb,
+            width = width,
+            height = height,
+            vEgoMps = currentEgoSpeedMps(),
+            settings = cfg,
+            nowMs = nowMs,
+        )
+    }
+
     private fun currentEgoSpeedMps(): Double =
         commaArState.value.telemetry?.vEgoMps?.takeIf { it.isFinite() && it >= 0.0 }
             ?: _engineState.value.pose?.speedMps
@@ -746,6 +776,31 @@ class RadarEngineController(private val appContext: Context) {
                 )
             }
         }
+        // Override the main HUD Speed Limit plaque immediately whenever live camera OCR confirms a sign
+        if (cfg.visionSpeedSignOcrEnabled && snap.signSpeedLimitMph in 15..85) {
+            activeOcrSpeedMph = snap.signSpeedLimitMph
+            activeOcrSpeedAtMs = nowMs
+            activeOcrStreetName = _engineState.value.currentStreetName
+            val ocrMps = snap.signSpeedLimitMph * TboxTacticalSynthesizer.MPH_TO_MPS
+            _engineState.update { st ->
+                val prevPsl = st.postedSpeedLimitMps
+                if (st.speedLimitFromOcr && prevPsl != null && kotlin.math.abs(prevPsl - ocrMps) < 0.05) {
+                    st
+                } else {
+                    st.copy(postedSpeedLimitMps = ocrMps, speedLimitFromOcr = true)
+                }
+            }
+        } else if (activeOcrSpeedMph > 0 && (nowMs - activeOcrSpeedAtMs) > com.openradar.core.engine.ar.SpeedSignTemporalFilter.SIGN_HOLD_MS) {
+            activeOcrSpeedMph = 0
+            _engineState.update { st ->
+                if (st.speedLimitFromOcr) {
+                    st.copy(postedSpeedLimitMps = lastOsmSpeedLimitMps, speedLimitFromOcr = false)
+                } else {
+                    st
+                }
+            }
+        }
+
         val urgentVision = snap.greenLightGoEvent || snap.emergencyVehicle || snap.workZone || snap.signSpeedLimitMph > 0
         maybeSendTboxAssistUplink(nowMs, force = urgentVision)
     }
@@ -2422,10 +2477,28 @@ class RadarEngineController(private val appContext: Context) {
                                 val road = roadsAndCamerasProvider.queryRoadContext(pose.position)
                                 livePmTilesCameras = roadsAndCamerasProvider.queryNearbyCameras(pose.position)
                                 if (road != null) {
+                                    lastOsmSpeedLimitMps = road.postedSpeedLimitMps ?: lastOsmSpeedLimitMps
+                                    val nowMs = System.currentTimeMillis()
+                                    val newStreet = road.streetName
+                                    val roadChangedAfterOcr = !newStreet.isNullOrBlank() &&
+                                        !activeOcrStreetName.isNullOrBlank() &&
+                                        !newStreet.equals(activeOcrStreetName, ignoreCase = true)
+                                    val ocrFresh = settings.value.commaAr.visionSpeedSignOcrEnabled &&
+                                        activeOcrSpeedMph in 15..85 &&
+                                        (nowMs - activeOcrSpeedAtMs) <= com.openradar.core.engine.ar.SpeedSignTemporalFilter.SIGN_HOLD_MS &&
+                                        !roadChangedAfterOcr
+                                    if (roadChangedAfterOcr) {
+                                        activeOcrSpeedMph = 0
+                                    }
                                     _engineState.update {
                                         it.copy(
-                                            currentStreetName = road.streetName ?: it.currentStreetName,
-                                            postedSpeedLimitMps = road.postedSpeedLimitMps ?: it.postedSpeedLimitMps,
+                                            currentStreetName = newStreet ?: it.currentStreetName,
+                                            postedSpeedLimitMps = if (ocrFresh) {
+                                                activeOcrSpeedMph * TboxTacticalSynthesizer.MPH_TO_MPS
+                                            } else {
+                                                road.postedSpeedLimitMps ?: it.postedSpeedLimitMps
+                                            },
+                                            speedLimitFromOcr = ocrFresh,
                                         )
                                     }
                                 }

@@ -379,6 +379,7 @@ fun TacticalHudScreen(
                 leadAssistAlert = leadAssistState.activeAlert,
                 visionSnapshot = visionState,
                 onVisionBitmapSample = controller::submitArVisionBitmap,
+                onVisionSignOcrBitmap = controller::submitArSignOcrBitmap,
                 syncedTelemetryProvider = controller::syncedArTelemetry,
                 onAttachSurface = controller::attachArSurface,
                 onCycleLens = controller::cycleArCameraLens,
@@ -431,6 +432,7 @@ fun TacticalHudScreen(
                     leadAssistAlert = leadAssistState.activeAlert,
                     visionSnapshot = visionState,
                     onVisionBitmapSample = controller::submitArVisionBitmap,
+                    onVisionSignOcrBitmap = controller::submitArSignOcrBitmap,
                     syncedTelemetryProvider = controller::syncedArTelemetry,
                     onAttachSurface = controller::attachArSurface,
                     onCycleLens = controller::cycleArCameraLens,
@@ -1593,6 +1595,7 @@ private fun LeftTacticalSideRail(
                                 limitValue = psl,
                                 dense = dense,
                                 speedingTier = speedingTier,
+                                fromOcr = state.speedLimitFromOcr,
                             )
                         }
 
@@ -1930,6 +1933,7 @@ private fun CompactPslSign(
     limitValue: Int?,
     dense: Boolean,
     speedingTier: SpeedingTier,
+    fromOcr: Boolean = false,
 ) {
     val boxW = if (dense) 42.dp else 48.dp
     val boxH = if (dense) 36.dp else 42.dp
@@ -1954,10 +1958,11 @@ private fun CompactPslSign(
         return
     }
 
-    val outerRingColor = when (speedingTier) {
-        SpeedingTier.SEVERE_RED -> AccentRed
-        SpeedingTier.CAUTION_YELLOW -> AccentYellow
-        SpeedingTier.NONE -> Color(0xFF334155)
+    val outerRingColor = when {
+        speedingTier == SpeedingTier.SEVERE_RED -> AccentRed
+        speedingTier == SpeedingTier.CAUTION_YELLOW -> AccentYellow
+        fromOcr -> AccentCyan
+        else -> Color(0xFF334155)
     }
     Box(
         modifier = Modifier
@@ -1980,14 +1985,27 @@ private fun CompactPslSign(
                 .border(1.5.dp, Color(0xFF0F172A), RoundedCornerShape(5.dp)),
             contentAlignment = Alignment.Center,
         ) {
-            Text(
-                text = "$limitValue",
-                color = Color(0xFF020617),
-                fontSize = if (dense) 18.sp else 21.sp,
-                fontWeight = FontWeight.Black,
-                fontFamily = FontFamily.Monospace,
-                maxLines = 1,
-            )
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                if (fromOcr) {
+                    Text(
+                        text = "CAM",
+                        color = Color(0xFF0284C7),
+                        fontSize = 6.5.sp,
+                        fontWeight = FontWeight.Black,
+                        letterSpacing = 0.5.sp,
+                        lineHeight = 7.sp,
+                    )
+                }
+                Text(
+                    text = "$limitValue",
+                    color = Color(0xFF020617),
+                    fontSize = if (fromOcr) (if (dense) 15.sp else 18.sp) else (if (dense) 18.sp else 21.sp),
+                    fontWeight = FontWeight.Black,
+                    fontFamily = FontFamily.Monospace,
+                    lineHeight = if (fromOcr) (if (dense) 16.sp else 19.sp) else (if (dense) 19.sp else 22.sp),
+                    maxLines = 1,
+                )
+            }
         }
     }
 }
@@ -2755,7 +2773,7 @@ private fun BottomTacticalCard(
                     }
                 }
                 if (psl != null) {
-                    PslSignCard(limitValue = psl, dense = true, speedingTier = speedingTier)
+                    PslSignCard(limitValue = psl, dense = true, speedingTier = speedingTier, fromOcr = state.speedLimitFromOcr)
                 }
             }
 
@@ -3333,6 +3351,7 @@ private fun PslSignCard(
     limitValue: Int?,
     dense: Boolean,
     speedingTier: SpeedingTier,
+    fromOcr: Boolean = false,
 ) {
     if (limitValue == null) {
         Box(
@@ -3355,10 +3374,11 @@ private fun PslSignCard(
         return
     }
 
-    val outerRingColor = when (speedingTier) {
-        SpeedingTier.SEVERE_RED -> AccentRed
-        SpeedingTier.CAUTION_YELLOW -> AccentYellow
-        SpeedingTier.NONE -> Color(0xFF334155)
+    val outerRingColor = when {
+        speedingTier == SpeedingTier.SEVERE_RED -> AccentRed
+        speedingTier == SpeedingTier.CAUTION_YELLOW -> AccentYellow
+        fromOcr -> AccentCyan
+        else -> Color(0xFF334155)
     }
     Box(
         modifier = Modifier
@@ -3383,8 +3403,8 @@ private fun PslSignCard(
                 ),
         ) {
             Text(
-                text = "SPEED LIMIT",
-                color = Color(0xFF0F172A),
+                text = if (fromOcr) "CAM LIMIT" else "SPEED LIMIT",
+                color = if (fromOcr) Color(0xFF0284C7) else Color(0xFF0F172A),
                 fontSize = if (dense) 7.sp else 8.sp,
                 fontWeight = FontWeight.ExtraBold,
                 letterSpacing = 0.5.sp,

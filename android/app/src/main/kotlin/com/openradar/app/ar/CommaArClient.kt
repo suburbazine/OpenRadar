@@ -70,6 +70,7 @@ class CommaArClient(
     private val onTelemetrySample: ((CommaArTelemetry, Long) -> Unit)? = null,
     private val onConnectionLost: (() -> Unit)? = null,
     private val onVisionArgbFrame: ((IntArray, Int, Int, Long) -> Unit)? = null,
+    private val onVisionSignOcrArgb: ((IntArray, Int, Int, Long) -> Unit)? = null,
     private val onAssistAck: ((Long, String, Double) -> Unit)? = null,
 ) {
 
@@ -121,7 +122,10 @@ class CommaArClient(
     private var outputSurface: Surface? = null
     private var configuredHeadless: Boolean = false
     private var visionArgbScratch: IntArray = IntArray(VISION_SAMPLE_SIZE * VISION_SAMPLE_SIZE)
+    private var signOcrScratch: IntArray = IntArray(SIGN_OCR_MAX_W * SIGN_OCR_MAX_H)
     private var lastVisionEmitMs: Long = 0L
+    private var lastSignOcrEmitMs: Long = 0L
+    private var signOcrSlotIndex: Int = 0
     private var headlessFramesEmitted: Long = 0L
     private var loggedNullOutputImage: Boolean = false
     private var mediaCodec: MediaCodec? = null
@@ -684,22 +688,39 @@ class CommaArClient(
                 when {
                     outIdx >= 0 -> {
                         if (useHeadlessVision) {
-                            if ((nowMs - lastVisionEmitMs) >= VISION_MIN_INTERVAL_MS) {
-                                lastVisionEmitMs = nowMs
+                            val wantVision = (nowMs - lastVisionEmitMs) >= VISION_MIN_INTERVAL_MS
+                            val wantSignOcr = onVisionSignOcrArgb != null &&
+                                currentSettings.visionSpeedSignOcrEnabled &&
+                                (nowMs - lastSignOcrEmitMs) >= SIGN_OCR_MIN_INTERVAL_MS
+                            if (wantVision || wantSignOcr) {
                                 val outImg = runCatching { codec.getOutputImage(outIdx) }.getOrNull()
                                 if (outImg != null) {
+                                    val wallNow = System.currentTimeMillis()
                                     try {
-                                        if (subsampleYuv420ToArgb(outImg, visionArgbScratch, VISION_SAMPLE_SIZE, VISION_SAMPLE_SIZE)) {
-                                            headlessFramesEmitted++
-                                            if (headlessFramesEmitted == 1L) {
-                                                Log.i(TAG, "Headless vision decode active (${hdr.codecName} ${outImg.width}x${outImg.height}, crop=${outImg.cropRect})")
+                                        if (wantVision) {
+                                            lastVisionEmitMs = nowMs
+                                            if (subsampleYuv420ToArgb(outImg, visionArgbScratch, VISION_SAMPLE_SIZE, VISION_SAMPLE_SIZE)) {
+                                                headlessFramesEmitted++
+                                                if (headlessFramesEmitted == 1L) {
+                                                    Log.i(TAG, "Headless vision decode active (${hdr.codecName} ${outImg.width}x${outImg.height}, crop=${outImg.cropRect})")
+                                                }
+                                                onVisionArgbFrame?.invoke(
+                                                    visionArgbScratch,
+                                                    VISION_SAMPLE_SIZE,
+                                                    VISION_SAMPLE_SIZE,
+                                                    wallNow,
+                                                )
                                             }
-                                            onVisionArgbFrame?.invoke(
-                                                visionArgbScratch,
-                                                VISION_SAMPLE_SIZE,
-                                                VISION_SAMPLE_SIZE,
-                                                System.currentTimeMillis(),
-                                            )
+                                        }
+                                        if (wantSignOcr) {
+                                            lastSignOcrEmitMs = nowMs
+                                            val scanLeft = (signOcrSlotIndex % 3) == 2
+                                            signOcrSlotIndex++
+                                            val dims = extractNativeSignOcrLuma(outImg, signOcrScratch, scanLeft)
+                                            if (dims != null) {
+                                                val (rw, rh) = dims
+                                                onVisionSignOcrArgb?.invoke(signOcrScratch, rw, rh, wallNow)
+                                            }
                                         }
                                     } finally {
                                         runCatching { outImg.close() }
@@ -742,6 +763,63 @@ class CommaArClient(
                 setCamera(ArCameraLens.QCAM.wireName)
             }
         }
+    }
+
+    /**
+     * Extracts a 1:1 native-resolution monochrome (Y luma plane) sign ROI directly from the
+     * decoded 1344x760 HEVC frame with headlight-tuned contrast stretching (<0.6 ms, zero alloc).
+     * Alternates right-shoulder/overhead (primary) and left-median/overhead zones.
+     */
+    private fun extractNativeSignOcrLuma(
+        image: Image,
+        outArgb: IntArray,
+        scanLeftSide: Boolean,
+    ): Pair<Int, Int>? {
+        val planes = image.planes
+        if (planes.isEmpty()) return null
+        val crop = image.cropRect
+        val cropLeft = crop.left.coerceAtLeast(0)
+        val cropTop = crop.top.coerceAtLeast(0)
+        val srcW = crop.width().takeIf { it > 0 } ?: image.width
+        val srcH = crop.height().takeIf { it > 0 } ?: image.height
+        if (srcW < 64 || srcH < 64) return null
+
+        val xFrac0 = if (scanLeftSide) 0.01f else 0.40f
+        val xFrac1 = if (scanLeftSide) 0.52f else 0.99f
+        val yFrac0 = 0.12f
+        val yFrac1 = 0.66f
+
+        val rx0 = cropLeft + (srcW * xFrac0).toInt().coerceIn(0, srcW - 2)
+        val rx1 = cropLeft + (srcW * xFrac1).toInt().coerceIn(rx0 - cropLeft + 16, srcW)
+        val ry0 = cropTop + (srcH * yFrac0).toInt().coerceIn(0, srcH - 2)
+        val ry1 = cropTop + (srcH * yFrac1).toInt().coerceIn(ry0 - cropTop + 16, srcH)
+
+        val rawW = (rx1 - rx0).coerceAtLeast(16)
+        val rawH = (ry1 - ry0).coerceAtLeast(16)
+        val step = if (rawW > SIGN_OCR_MAX_W || rawH > SIGN_OCR_MAX_H) 2 else 1
+        val dstW = (rawW / step).coerceIn(16, SIGN_OCR_MAX_W)
+        val dstH = (rawH / step).coerceIn(16, SIGN_OCR_MAX_H)
+        if (outArgb.size < dstW * dstH) return null
+
+        val yPlane = planes[0]
+        val yBuf = yPlane.buffer
+        val yOffset = yBuf.position()
+        val yRowStride = yPlane.rowStride
+        val yPixStride = yPlane.pixelStride
+        val yLimit = yBuf.limit()
+
+        var outIdx = 0
+        for (dy in 0 until dstH) {
+            val sy = ry0 + dy * step
+            val rowBase = yOffset + sy * yRowStride
+            for (dx in 0 until dstW) {
+                val sx = rx0 + dx * step
+                val pos = rowBase + sx * yPixStride
+                val luma = if (pos < yLimit) (yBuf.get(pos).toInt() and 0xFF) else 0
+                outArgb[outIdx++] = SIGN_CONTRAST_LUT[luma]
+            }
+        }
+        return dstW to dstH
     }
 
     /** Fast subsampled YUV_420_888 -> 320x320 ARGB conversion (~1.2 ms, zero allocations). */
@@ -957,5 +1035,14 @@ class CommaArClient(
         private const val INPUT_DEQUEUE_TIMEOUT_US = 8_000L
         private const val VISION_SAMPLE_SIZE = 320
         private const val VISION_MIN_INTERVAL_MS = 200L // 5 FPS thermal-safe NPU budget
+        private const val SIGN_OCR_MIN_INTERVAL_MS = 320L // ~3.1 Hz native-res highway sign OCR
+        private const val SIGN_OCR_MAX_W = 800
+        private const val SIGN_OCR_MAX_H = 440
+
+        // Night-headlight & daylight contrast-stretch ARGB grayscale LUT for crisp retro-reflective sign OCR
+        private val SIGN_CONTRAST_LUT: IntArray = IntArray(256) { y ->
+            val v = (((y - 20) * 255) / 210).coerceIn(0, 255)
+            (0xFF shl 24) or (v shl 16) or (v shl 8) or v
+        }
     }
 }

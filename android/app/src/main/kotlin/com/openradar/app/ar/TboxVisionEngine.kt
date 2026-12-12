@@ -65,6 +65,9 @@ class TboxVisionEngine(
     @Volatile private var closed = false
     @Volatile private var activeDelegateName = "INIT"
     @Volatile private var lastOcrStartMs = 0L
+    @Volatile private var lastHighResOcrSubmitMs = 0L
+    @Volatile private var totalOcrRuns = 0L
+    @Volatile private var lastConfirmedSignLogMph = 0
 
     // Interpreter & delegates (ONLY touched on executor!)
     private var initialized = false
@@ -195,6 +198,113 @@ class TboxVisionEngine(
                 busy.set(false)
             }
         }
+    }
+
+    /**
+     * Submits a native-resolution high-contrast sign ROI (`~768x410` from the decoded 1344x760 HEVC
+     * frame) directly to offline ML Kit Latin OCR at ~3 Hz (4.2x sharper than the 320x320 NPU frame).
+     */
+    fun submitSignOcrArgb(
+        argb: IntArray,
+        width: Int,
+        height: Int,
+        vEgoMps: Double,
+        settings: CommaArSettings,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        if (closed || !settings.enabled || !settings.tboxVisionEnabled || !settings.visionSpeedSignOcrEnabled) return
+        if (vEgoMps < MIN_OCR_SPEED_MPS || width < 32 || height < 32 || argb.size < width * height) return
+        if ((nowMs - lastOcrStartMs) < OCR_INTERVAL_MS) return
+        val recognizer = textRecognizer ?: return
+        if (!ocrBusy.compareAndSet(false, true)) return
+        lastOcrStartMs = nowMs
+        lastHighResOcrSubmitMs = nowMs
+        totalOcrRuns++
+
+        val roiCopy = argb.copyOf(width * height)
+        val bmp = runCatching { Bitmap.createBitmap(roiCopy, width, height, Bitmap.Config.ARGB_8888) }.getOrNull()
+        if (bmp == null) {
+            ocrBusy.set(false)
+            return
+        }
+        runSignRecognizer(recognizer, bmp, nowMs)
+    }
+
+    /**
+     * Submits a high-resolution camera bitmap (when the AR TextureView is open) for native sign ROI OCR.
+     */
+    fun submitSignOcrBitmap(
+        bitmap: Bitmap,
+        vEgoMps: Double,
+        settings: CommaArSettings,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        if (closed || !settings.enabled || !settings.tboxVisionEnabled || !settings.visionSpeedSignOcrEnabled) return
+        if (vEgoMps < MIN_OCR_SPEED_MPS || bitmap.isRecycled || bitmap.width < 64 || bitmap.height < 64) return
+        if ((nowMs - lastOcrStartMs) < OCR_INTERVAL_MS) return
+        val recognizer = textRecognizer ?: return
+        if (!ocrBusy.compareAndSet(false, true)) return
+        lastOcrStartMs = nowMs
+        lastHighResOcrSubmitMs = nowMs
+        totalOcrRuns++
+
+        val w = bitmap.width
+        val h = bitmap.height
+        val scanLeft = (totalOcrRuns % 3L) == 2L
+        val rx0 = (w * (if (scanLeft) 0.02f else 0.38f)).toInt().coerceIn(0, w - 16)
+        val ry0 = (h * 0.10f).toInt().coerceIn(0, h - 16)
+        val rw = (w * (if (scanLeft) 0.50f else 0.60f)).toInt().coerceIn(16, w - rx0)
+        val rh = (h * 0.56f).toInt().coerceIn(16, h - ry0)
+        val cropped = runCatching { Bitmap.createBitmap(bitmap, rx0, ry0, rw, rh) }.getOrNull()
+        if (cropped == null) {
+            ocrBusy.set(false)
+            return
+        }
+        runSignRecognizer(recognizer, cropped, nowMs)
+    }
+
+    private fun runSignRecognizer(recognizer: TextRecognizer, bmp: Bitmap, submittedAtMs: Long) {
+        val img = InputImage.fromBitmap(bmp, 0)
+        recognizer.process(img)
+            .addOnSuccessListener { result ->
+                val blocks = result.textBlocks.mapNotNull { it.text?.trim()?.takeIf { s -> s.isNotEmpty() } }
+                latestRawOcrBlocks = blocks
+                latestRawOcrAtMs = System.currentTimeMillis()
+                if (blocks.isNotEmpty()) {
+                    val parsed = SpeedLimitSignOcrParser.parse(blocks)
+                    if (parsed != null) {
+                        executor.execute {
+                            val now = System.currentTimeMillis()
+                            val confirmed = speedSignFilter.update(parsed, now)
+                            if (confirmed != null) {
+                                if (confirmed.speedMph != lastConfirmedSignLogMph) {
+                                    lastConfirmedSignLogMph = confirmed.speedMph
+                                    Log.i(
+                                        TAG,
+                                        "Speed sign OCR confirmed: ${confirmed.speedMph} mph " +
+                                            "(wz=${confirmed.isWorkZone}, conf=${"%.2f".format(confirmed.confidence)}, raw=${blocks.take(3)})",
+                                    )
+                                }
+                                val prev = _snapshot.value
+                                val updated = prev.copy(
+                                    signSpeedLimitMph = confirmed.speedMph,
+                                    signWorkZone = confirmed.isWorkZone,
+                                    signConf = confirmed.confidence,
+                                    workZone = prev.workZone || confirmed.isWorkZone,
+                                    workZoneConf = max(prev.workZoneConf, if (confirmed.isWorkZone) confirmed.confidence else 0f),
+                                    updatedAtMs = now,
+                                )
+                                _snapshot.value = updated
+                                onSnapshotUpdated?.invoke(updated)
+                            }
+                        }
+                    }
+                }
+            }
+            .addOnCompleteListener {
+                if (!bmp.isRecycled) bmp.recycle()
+                ocrBusy.set(false)
+            }
     }
 
     fun shutdown() {
@@ -548,8 +658,12 @@ class TboxVisionEngine(
         strobe.emergencyBox?.let { boxes += it }
         strobe.workZoneBox?.let { boxes += it }
 
-        // 3. Throttled Offline ML Kit Speed Limit Sign OCR (~1.5 Hz on highway sign ROI while moving)
-        if (settings.visionSpeedSignOcrEnabled && vEgoMps >= 3.0 && (nowMs - lastOcrStartMs) >= OCR_INTERVAL_MS) {
+        // 3. Fallback Sign OCR on 320x320 frame ONLY when no native high-res sign ROI arrived recently
+        if (settings.visionSpeedSignOcrEnabled &&
+            vEgoMps >= MIN_OCR_SPEED_MPS &&
+            (nowMs - lastHighResOcrSubmitMs) > 1_500L &&
+            (nowMs - lastOcrStartMs) >= OCR_INTERVAL_MS
+        ) {
             triggerSignOcrAsync(argb, width, height, nowMs)
         }
         val freshOcrBlocks = if ((nowMs - latestRawOcrAtMs) <= 1_500L) latestRawOcrBlocks else null
@@ -575,7 +689,8 @@ class TboxVisionEngine(
             Log.i(
                 TAG,
                 "Vision heartbeat #$totalInferredFrames: delegate=$activeDelegateName infer=${inferMs}ms " +
-                    "fps=${"%.1f".format(currentFps)} tl=${tlFiltered.state} boxes=${boxes.size}",
+                    "fps=${"%.1f".format(currentFps)} tl=${tlFiltered.state} sign=${confirmedSign?.speedMph ?: 0} " +
+                    "ocr=$totalOcrRuns boxes=${boxes.size}",
             )
         }
 
@@ -620,17 +735,8 @@ class TboxVisionEngine(
             System.arraycopy(argb, (ry0 + row) * width + rx0, roiPixels, row * rw, rw)
         }
         val bmp = Bitmap.createBitmap(roiPixels, rw, rh, Bitmap.Config.ARGB_8888)
-        val img = InputImage.fromBitmap(bmp, 0)
-        recognizer.process(img)
-            .addOnSuccessListener { result ->
-                val blocks = result.textBlocks.mapNotNull { it.text?.trim()?.takeIf { s -> s.isNotEmpty() } }
-                latestRawOcrBlocks = blocks
-                latestRawOcrAtMs = System.currentTimeMillis()
-            }
-            .addOnCompleteListener {
-                bmp.recycle()
-                ocrBusy.set(false)
-            }
+        totalOcrRuns++
+        runSignRecognizer(recognizer, bmp, nowMs)
     }
 
     private fun fillInputBuffer(argb: IntArray, srcW: Int, srcH: Int, dst: ByteBuffer) {
@@ -686,7 +792,8 @@ class TboxVisionEngine(
         private const val MODEL_ASSET_PATH = "models/efficientdet_lite0.tflite"
         const val MODEL_INPUT_SIZE = 320
         private const val MIN_DET_SCORE = 0.34f
-        private const val OCR_INTERVAL_MS = 650L
+        private const val OCR_INTERVAL_MS = 300L
+        private const val MIN_OCR_SPEED_MPS = 2.2 // ~5 mph (catches city & school-zone signs too)
 
         // Verified 0-based indices against labels.txt embedded inside official efficientdet_lite0.tflite
         private const val COCO_PERSON = 0

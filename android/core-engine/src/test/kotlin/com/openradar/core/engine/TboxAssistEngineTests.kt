@@ -218,6 +218,27 @@ class TboxAssistEngineTests {
         val confirmed = filter.update(std, nowMs = 1_000L)
         assertNotNull(confirmed)
         assertEquals(55, confirmed!!.speedMph)
+
+        // Real-world Mississippi / Interstate combined pole ("SPEED LIMIT 70\nMINIMUM 40" and "TRUCKS 65" below!)
+        val interstateCombo = SpeedLimitSignOcrParser.parse(listOf("SPEED LIMIT\n70\nMINIMUM 40"))
+        assertNotNull("Interstate sign with MINIMUM 40 plaque below must parse 70", interstateCombo)
+        assertEquals(70, interstateCombo!!.speedMph)
+        assertTrue(interstateCombo.confidence >= 0.88f)
+
+        val truckBelowCombo = SpeedLimitSignOcrParser.parse(listOf("SPEED LIMIT 70\nTRUCKS 65"))
+        assertNotNull("Speed limit sign with TRUCKS 65 plaque below must parse 70", truckBelowCombo)
+        assertEquals(70, truckBelowCombo!!.speedMph)
+
+        // Split 3-line MUTCD R2-1 blocks + night headlight OCR substitutions ("5PEED", "L1MIT", "7O")
+        val nightSplit = SpeedLimitSignOcrParser.parse(listOf("5PEED", "L1MIT", "7O"))
+        assertNotNull("3-line night OCR sign must parse 70 cleanly", nightSplit)
+        assertEquals(70, nightSplit!!.speedMph)
+        assertTrue("Full 3-line SPEED/LIMIT/70 must confirm in a single crisp frame", nightSplit.confidence >= 0.88f)
+
+        // Verify 3-minute interstate sign hold
+        val held = filter.update(null, nowMs = 1_000L + 120_000L)
+        assertNotNull("Confirmed highway sign should hold for 2+ minutes", held)
+        assertEquals(55, held!!.speedMph)
     }
 
     @Test

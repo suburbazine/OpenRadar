@@ -622,55 +622,98 @@ class EmergencyStrobeDetector {
 
 /**
  * Parses US MUTCD Speed Limit / Work-Zone Speed Limit signs from raw OCR text blocks while
- * strictly rejecting interstate/highway route shields, exit numbers, minimum limits, and truck limits.
+ * strictly rejecting interstate/highway route shields, exit numbers, minimum-only limits, and truck limits.
+ *
+ * Handles real-world multi-plaque interstate poles (e.g., `"SPEED LIMIT 70\nMINIMUM 40"` or
+ * `"SPEED LIMIT 70\nTRUCKS 65"`), 3-line MUTCD R2-1 blocks (`SPEED / LIMIT / 70`), and common
+ * nighttime headlight OCR character substitutions (`7O -> 70`, `5S -> 55`, `SP3ED L1MIT`).
  */
 object SpeedLimitSignOcrParser {
 
-    private val NON_CAR_SIGN_REGEX = Regex("\\b(MINIMUM|MIN|TRUCK|TRUCKS|EXIT|MILE|ROUTE|HWY|INTERSTATE|BUS|WEIGHT|TONS)\\b")
-    private val SPEED_LIMIT_INLINE_REGEX = Regex("\\bSPEED\\s*LIMIT\\s*([1-8][05])\\b")
-    private val WORK_ZONE_REGEX = Regex("\\b(WORK\\s*ZONE|ROAD\\s*WORK|CONSTRUCTION|FINES\\s*DOUBLED)\\b")
-    private val STANDALONE_SPEED_REGEX = Regex("^\\s*([1-8][05])\\s*$")
+    private val NON_CAR_PREFIX_REGEX = Regex("\\b(MINIMUM|MIN|TRUCK|TRUCKS|EXIT|MILE|ROUTE|HWY|INTERSTATE|BUS|WEIGHT|TONS|NIGHT|ADVISORY|RAMP)\\b")
+    private val SPEED_WORD_REGEX = Regex("\\b(SPEED|5PEED|SPEEO|SP3ED|MAX|MAXIMUM)\\b")
+    private val LIMIT_WORD_REGEX = Regex("\\b(LIMIT|L1MIT|LIM1T|L1M1T|LIMI)\\b")
+    private val SPEED_LIMIT_INLINE_REGEX = Regex("\\b(?:SPEED|5PEED|SPEEO|SP3ED|MAX|MAXIMUM)\\s+(?:LIMIT|L1MIT|LIM1T|L1M1T|SPEED)\\s+([1-8S][05O])\\b")
+    private val WORK_ZONE_REGEX = Regex("\\b(WORK\\s*ZONE|ROAD\\s*WORK|CONSTRUCTION|FINES\\s*DOUBLED|WHEN\\s*WORKERS)\\b")
+    private val STANDALONE_SPEED_TOKEN_REGEX = Regex("^\\s*([1-8S][05O])\\s*(?:MPH)?\\s*$")
+
+    private fun parseSpeedToken(rawToken: String): Int? {
+        val cleaned = rawToken.trim()
+            .replace('O', '0')
+            .replace('S', '5')
+        val mph = cleaned.toIntOrNull() ?: return null
+        return if (mph in 15..85 && mph % 5 == 0) mph else null
+    }
 
     fun parse(blocks: List<String>): ParsedSpeedSign? {
         if (blocks.isEmpty()) return null
-        val normalizedBlocks = blocks.map { it.uppercase(java.util.Locale.US).replace(Regex("[^A-Z0-9\\s]"), " ").trim() }
+        val normalizedBlocks = blocks.map {
+            it.uppercase(java.util.Locale.US)
+                .replace(Regex("[^A-Z0-9\\s]"), " ")
+                .replace(Regex("[ \\t]+"), " ")
+                .trim()
+        }.filter { it.isNotEmpty() }
+        if (normalizedBlocks.isEmpty()) return null
+
         val fullText = normalizedBlocks.joinToString("\n")
         val hasWorkZone = WORK_ZONE_REGEX.containsMatchIn(fullText)
 
-        // 1. Check for explicit "SPEED LIMIT <N>" within a single text block (highest confidence!)
+        // 1. Explicit "SPEED LIMIT <N>" within a single text block (even when followed by "MINIMUM 40" / "TRUCKS 65" below!)
         for (block in normalizedBlocks) {
-            if (NON_CAR_SIGN_REGEX.containsMatchIn(block)) continue
-            val m = SPEED_LIMIT_INLINE_REGEX.find(block)
-            if (m != null) {
-                val mph = m.groupValues[1].toIntOrNull() ?: continue
-                if (mph in 15..85 && mph % 5 == 0) {
-                    return ParsedSpeedSign(
-                        speedMph = mph,
-                        isWorkZone = hasWorkZone || WORK_ZONE_REGEX.containsMatchIn(block),
-                        confidence = 0.90f,
-                    )
-                }
-            }
+            val m = SPEED_LIMIT_INLINE_REGEX.find(block) ?: continue
+            // Reject ONLY if a non-car qualifier (e.g. "TRUCKS SPEED LIMIT 55" or "MINIMUM SPEED 40") appears BEFORE the match!
+            val beforeMatch = block.substring(0, m.range.first)
+            if (NON_CAR_PREFIX_REGEX.containsMatchIn(beforeMatch)) continue
+            val mph = parseSpeedToken(m.groupValues[1]) ?: continue
+            return ParsedSpeedSign(
+                speedMph = mph,
+                isWorkZone = hasWorkZone || WORK_ZONE_REGEX.containsMatchIn(block),
+                confidence = 0.92f,
+            )
         }
 
-        // 2. Check multi-line sign where "SPEED" / "LIMIT" and "<N>" appear in adjacent OCR lines
+        // 2. Multi-line / split-block MUTCD R2-1 sign ("SPEED" / "LIMIT" / "70", or "LIMIT" / "70")
         val lines = fullText.lines().map { it.trim() }.filter { it.isNotEmpty() }
         for (i in lines.indices) {
             val line = lines[i]
-            if (NON_CAR_SIGN_REGEX.containsMatchIn(line)) continue
-            if (line.contains("SPEED") || line.contains("LIMIT")) {
-                val nextLine = lines.getOrNull(i + 1) ?: continue
-                if (NON_CAR_SIGN_REGEX.containsMatchIn(nextLine)) continue
-                val m = STANDALONE_SPEED_REGEX.find(nextLine)
-                if (m != null) {
-                    val mph = m.groupValues[1].toIntOrNull() ?: continue
-                    if (mph in 15..85 && mph % 5 == 0) {
-                        return ParsedSpeedSign(
-                            speedMph = mph,
-                            isWorkZone = hasWorkZone,
-                            confidence = 0.80f,
-                        )
-                    }
+            if (NON_CAR_PREFIX_REGEX.containsMatchIn(line)) continue
+            val hasSpeed = SPEED_WORD_REGEX.containsMatchIn(line)
+            val hasLimit = LIMIT_WORD_REGEX.containsMatchIn(line)
+            if (!hasSpeed && !hasLimit) continue
+
+            // Check if previous line was a non-car qualifier (e.g., "TRUCKS" above "SPEED LIMIT")
+            val prevLine = lines.getOrNull(i - 1)
+            val prevIsNonCar = prevLine != null && NON_CAR_PREFIX_REGEX.containsMatchIn(prevLine)
+            if (prevIsNonCar) continue
+
+            // Look 1 or 2 lines ahead for the standalone speed number (handles "SPEED" / "LIMIT" / "70")
+            val next1 = lines.getOrNull(i + 1)
+            val next2 = lines.getOrNull(i + 2)
+
+            if (hasSpeed && next1 != null && LIMIT_WORD_REGEX.containsMatchIn(next1) && !NON_CAR_PREFIX_REGEX.containsMatchIn(next1) && next2 != null) {
+                val m2 = STANDALONE_SPEED_TOKEN_REGEX.find(next2)
+                val mph = m2?.let { parseSpeedToken(it.groupValues[1]) }
+                if (mph != null) {
+                    return ParsedSpeedSign(
+                        speedMph = mph,
+                        isWorkZone = hasWorkZone,
+                        confidence = 0.91f, // Explicit full 3-line MUTCD "SPEED / LIMIT / <N>" confirms in 1 crisp frame!
+                    )
+                }
+            }
+
+            if (next1 != null && !NON_CAR_PREFIX_REGEX.containsMatchIn(next1)) {
+                val m1 = STANDALONE_SPEED_TOKEN_REGEX.find(next1)
+                val mph = m1?.let { parseSpeedToken(it.groupValues[1]) }
+                if (mph != null) {
+                    // Full "SPEED LIMIT" on line i (or "SPEED" on i-1 + "LIMIT" on i) gets immediate high confidence
+                    val fullHeader = (hasSpeed && hasLimit) ||
+                        (hasLimit && prevLine != null && SPEED_WORD_REGEX.containsMatchIn(prevLine))
+                    return ParsedSpeedSign(
+                        speedMph = mph,
+                        isWorkZone = hasWorkZone,
+                        confidence = if (fullHeader) 0.90f else 0.80f,
+                    )
                 }
             }
         }
@@ -681,7 +724,7 @@ object SpeedLimitSignOcrParser {
 
 /**
  * Temporal confirmation & hold filter for OCR speed-limit signs so single-frame OCR misreads
- * never overwrite posted speed limits, while verified signs remain active smoothly.
+ * never overwrite posted speed limits, while verified signs remain active smoothly along interstates.
  */
 class SpeedSignTemporalFilter {
     private var pendingMph: Int = 0
@@ -727,7 +770,7 @@ class SpeedSignTemporalFilter {
     }
 
     companion object {
-        private const val SIGN_HOLD_MS = 45_000L
+        const val SIGN_HOLD_MS = 180_000L // Hold confirmed highway sign for 3 minutes (until next sign or road change)
     }
 }
 

@@ -130,6 +130,7 @@ fun CommaArCameraSurface(
     leadAssistAlert: LeadAssistAlert? = null,
     visionSnapshot: TboxVisionSnapshot = TboxVisionSnapshot(),
     onVisionBitmapSample: ((Bitmap) -> Unit)? = null,
+    onVisionSignOcrBitmap: ((Bitmap) -> Unit)? = null,
     syncedTelemetryProvider: () -> com.openradar.core.engine.ar.CommaArTelemetry?,
     onAttachSurface: (Surface?) -> Unit,
     onCycleLens: () -> Unit,
@@ -143,8 +144,11 @@ fun CommaArCameraSurface(
 ) {
     val latestAttach by rememberUpdatedState(onAttachSurface)
     val latestVisionEnabled by rememberUpdatedState(arSettings.tboxVisionEnabled)
+    val latestSignOcrEnabled by rememberUpdatedState(arSettings.visionSpeedSignOcrEnabled)
     val latestVisionSampler by rememberUpdatedState(onVisionBitmapSample)
+    val latestSignOcrSampler by rememberUpdatedState(onVisionSignOcrBitmap)
     val lastVisionSampleMs = remember { longArrayOf(0L) }
+    val lastSignOcrSampleMs = remember { longArrayOf(0L) }
     val density = LocalDensity.current.density
 
     var boundSurface by remember { mutableIntStateOf(0) }
@@ -227,14 +231,28 @@ fun CommaArCameraSurface(
                         }
 
                         override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
-                            val sampler = latestVisionSampler ?: return
                             if (!latestVisionEnabled) return
                             val now = SystemClock.elapsedRealtime()
-                            if (now - lastVisionSampleMs[0] < 200L) return
-                            lastVisionSampleMs[0] = now
-                            val bmp = runCatching { this@apply.getBitmap(320, 320) }.getOrNull() ?: return
-                            sampler(bmp)
-                            if (!bmp.isRecycled) bmp.recycle()
+                            val sampler = latestVisionSampler
+                            if (sampler != null && now - lastVisionSampleMs[0] >= 200L) {
+                                lastVisionSampleMs[0] = now
+                                val bmp = runCatching { this@apply.getBitmap(320, 320) }.getOrNull()
+                                if (bmp != null) {
+                                    sampler(bmp)
+                                    if (!bmp.isRecycled) bmp.recycle()
+                                }
+                            }
+                            val ocrSampler = latestSignOcrSampler
+                            if (ocrSampler != null && latestSignOcrEnabled && now - lastSignOcrSampleMs[0] >= 320L) {
+                                lastSignOcrSampleMs[0] = now
+                                val w = this@apply.width.coerceIn(320, 800)
+                                val h = this@apply.height.coerceIn(240, 480)
+                                val hiBmp = runCatching { this@apply.getBitmap(w, h) }.getOrNull()
+                                if (hiBmp != null) {
+                                    ocrSampler(hiBmp)
+                                    if (!hiBmp.isRecycled) hiBmp.recycle()
+                                }
+                            }
                         }
                     }
                     textureViewHolder[0] = this

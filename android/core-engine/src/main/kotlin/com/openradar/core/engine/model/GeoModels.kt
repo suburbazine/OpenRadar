@@ -207,6 +207,7 @@ data class EngineState(
     val gpsRateHz: Double = 0.0,
     val activeThreats: List<MapThreat> = emptyList(),
     val postedSpeedLimitMps: Double? = null,
+    val speedLimitFromOcr: Boolean = false,
     val currentStreetName: String? = null,
     val detectorConnected: Boolean = false,
     val detectorLabel: String = "Standalone",
