@@ -154,6 +154,7 @@ import com.openradar.core.engine.model.GpsHealthState
 import com.openradar.core.engine.model.MPS_TO_KPH
 import com.openradar.core.engine.model.MPS_TO_MPH
 import com.openradar.core.engine.model.MapThreat
+import com.openradar.core.engine.model.SpeedLimitSource
 import com.openradar.core.engine.model.ThreatKind
 import com.openradar.core.engine.model.ThreatSeverity
 import com.openradar.core.engine.navigation.ActiveNavigationState
@@ -1606,8 +1607,7 @@ private fun LeftTacticalSideRail(
                             CompactPslSign(
                                 limitValue = psl,
                                 dense = dense,
-                                speedingTier = speedingTier,
-                                fromOcr = state.speedLimitFromOcr,
+                                speedLimitSource = state.speedLimitSource,
                             )
                         }
 
@@ -1944,11 +1944,10 @@ private fun RailDockIconTile(
 private fun CompactPslSign(
     limitValue: Int?,
     dense: Boolean,
-    speedingTier: SpeedingTier,
-    fromOcr: Boolean = false,
+    speedLimitSource: SpeedLimitSource = SpeedLimitSource.NONE,
 ) {
-    val boxW = if (dense) 42.dp else 48.dp
-    val boxH = if (dense) 36.dp else 42.dp
+    val boxW = if (dense) 44.dp else 50.dp
+    val boxH = if (dense) 38.dp else 44.dp
     if (limitValue == null) {
         Box(
             modifier = Modifier
@@ -1970,38 +1969,38 @@ private fun CompactPslSign(
         return
     }
 
-    val outerRingColor = when {
-        speedingTier == SpeedingTier.SEVERE_RED -> AccentRed
-        speedingTier == SpeedingTier.CAUTION_YELLOW -> AccentYellow
-        fromOcr -> AccentCyan
-        else -> Color(0xFF334155)
+    val (outerRingColor, sourceTag, sourceTagColor) = when (speedLimitSource) {
+        SpeedLimitSource.OCR_FRESH -> Triple(AccentGreen, "OCR", Color(0xFF15803D))
+        SpeedLimitSource.MAP_FRESH -> Triple(AccentYellow, "MAP", Color(0xFFA16207))
+        SpeedLimitSource.STALE -> Triple(AccentRed, "OLD", Color(0xFFB91C1C))
+        SpeedLimitSource.NONE -> Triple(Color(0xFF334155), null, Color(0xFF0F172A))
     }
     Box(
         modifier = Modifier
             .width(boxW)
             .height(boxH)
-            .clip(RoundedCornerShape(7.dp))
+            .clip(RoundedCornerShape(8.dp))
             .background(Color(0xFFF8FAFC))
             .border(
-                width = if (speedingTier == SpeedingTier.NONE) 1.2.dp else 2.dp,
+                width = if (speedLimitSource == SpeedLimitSource.NONE) 1.5.dp else 2.5.dp,
                 color = outerRingColor,
-                shape = RoundedCornerShape(7.dp),
+                shape = RoundedCornerShape(8.dp),
             )
-            .padding(2.dp),
+            .padding(2.5.dp),
         contentAlignment = Alignment.Center,
     ) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .clip(RoundedCornerShape(5.dp))
-                .border(1.5.dp, Color(0xFF0F172A), RoundedCornerShape(5.dp)),
+                .border(1.2.dp, Color(0xFF0F172A), RoundedCornerShape(5.dp)),
             contentAlignment = Alignment.Center,
         ) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                if (fromOcr) {
+                if (sourceTag != null) {
                     Text(
-                        text = "CAM",
-                        color = Color(0xFF0284C7),
+                        text = sourceTag,
+                        color = sourceTagColor,
                         fontSize = 6.5.sp,
                         fontWeight = FontWeight.Black,
                         letterSpacing = 0.5.sp,
@@ -2011,10 +2010,10 @@ private fun CompactPslSign(
                 Text(
                     text = "$limitValue",
                     color = Color(0xFF020617),
-                    fontSize = if (fromOcr) (if (dense) 15.sp else 18.sp) else (if (dense) 18.sp else 21.sp),
+                    fontSize = if (sourceTag != null) (if (dense) 15.sp else 18.sp) else (if (dense) 18.sp else 21.sp),
                     fontWeight = FontWeight.Black,
                     fontFamily = FontFamily.Monospace,
-                    lineHeight = if (fromOcr) (if (dense) 16.sp else 19.sp) else (if (dense) 19.sp else 22.sp),
+                    lineHeight = if (sourceTag != null) (if (dense) 16.sp else 19.sp) else (if (dense) 19.sp else 22.sp),
                     maxLines = 1,
                 )
             }
@@ -2798,7 +2797,7 @@ private fun BottomTacticalCard(
                     }
                 }
                 if (psl != null) {
-                    PslSignCard(limitValue = psl, dense = true, speedingTier = speedingTier, fromOcr = state.speedLimitFromOcr)
+                    PslSignCard(limitValue = psl, dense = true, speedLimitSource = state.speedLimitSource)
                 }
             }
 
@@ -3375,8 +3374,7 @@ private fun GpsHealthDot(health: GpsHealthState, sizeDp: Dp = 10.dp) {
 private fun PslSignCard(
     limitValue: Int?,
     dense: Boolean,
-    speedingTier: SpeedingTier,
-    fromOcr: Boolean = false,
+    speedLimitSource: SpeedLimitSource = SpeedLimitSource.NONE,
 ) {
     if (limitValue == null) {
         Box(
@@ -3399,22 +3397,22 @@ private fun PslSignCard(
         return
     }
 
-    val outerRingColor = when {
-        speedingTier == SpeedingTier.SEVERE_RED -> AccentRed
-        speedingTier == SpeedingTier.CAUTION_YELLOW -> AccentYellow
-        fromOcr -> AccentCyan
-        else -> Color(0xFF334155)
+    val (outerRingColor, headerLabel, headerColor) = when (speedLimitSource) {
+        SpeedLimitSource.OCR_FRESH -> Triple(AccentGreen, "OCR LIMIT", Color(0xFF15803D))
+        SpeedLimitSource.MAP_FRESH -> Triple(AccentYellow, "MAP LIMIT", Color(0xFFA16207))
+        SpeedLimitSource.STALE -> Triple(AccentRed, "STALE LIMIT", Color(0xFFB91C1C))
+        SpeedLimitSource.NONE -> Triple(Color(0xFF334155), "SPEED LIMIT", Color(0xFF0F172A))
     }
     Box(
         modifier = Modifier
             .clip(RoundedCornerShape(8.dp))
             .background(Color(0xFFF8FAFC))
             .border(
-                width = if (speedingTier == SpeedingTier.NONE) 1.5.dp else 2.dp,
+                width = if (speedLimitSource == SpeedLimitSource.NONE) 1.5.dp else 2.5.dp,
                 color = outerRingColor,
                 shape = RoundedCornerShape(8.dp),
             )
-            .padding(2.dp),
+            .padding(2.5.dp),
         contentAlignment = Alignment.Center,
     ) {
         Column(
@@ -3428,8 +3426,8 @@ private fun PslSignCard(
                 ),
         ) {
             Text(
-                text = if (fromOcr) "CAM LIMIT" else "SPEED LIMIT",
-                color = if (fromOcr) Color(0xFF0284C7) else Color(0xFF0F172A),
+                text = headerLabel,
+                color = headerColor,
                 fontSize = if (dense) 7.sp else 8.sp,
                 fontWeight = FontWeight.ExtraBold,
                 letterSpacing = 0.5.sp,

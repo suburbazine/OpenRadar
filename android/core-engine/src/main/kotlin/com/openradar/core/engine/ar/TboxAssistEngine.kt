@@ -49,6 +49,7 @@ data class TboxVisionSnapshot(
     val signSpeedLimitMph: Int = 0,
     val signWorkZone: Boolean = false,
     val signConf: Float = 0f,
+    val signConfirmedAtMs: Long = 0L,
     val nearbyVehicleCount: Int = 0,
     val closestVehicleArea: Float = 0f,
     val boxes: List<VisionDetectionBox> = emptyList(),
@@ -97,6 +98,7 @@ data class ParsedSpeedSign(
     val speedMph: Int,
     val isWorkZone: Boolean,
     val confidence: Float,
+    val confirmedAtMs: Long = 0L,
 )
 
 /**
@@ -766,7 +768,7 @@ class SpeedSignTemporalFilter {
         }
 
         if (confirmedMph > 0 && (nowMs - confirmedAtMs) <= SIGN_HOLD_MS) {
-            return ParsedSpeedSign(confirmedMph, confirmedWorkZone, confirmedConf)
+            return ParsedSpeedSign(confirmedMph, confirmedWorkZone, confirmedConf, confirmedAtMs)
         }
         return null
     }

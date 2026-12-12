@@ -236,6 +236,8 @@ class RadarEngineController(private val appContext: Context) {
     private var lastHazardAudioMs: Long = 0L
     @Volatile private var lastOsmSpeedLimitMps: Double? = null
     @Volatile private var lastOsmSpeedLimitExplicit: Boolean = false
+    @Volatile private var lastOsmSpeedLimitConfirmedAtMs: Long = 0L
+    @Volatile private var lastOsmSpeedLimitCarriedOver: Boolean = false
     @Volatile private var lastOsmStreetName: String? = null
     @Volatile private var lastLoggedRoadPslKey: String? = null
     @Volatile private var activeOcrSpeedMph: Int = 0
@@ -894,27 +896,58 @@ class RadarEngineController(private val appContext: Context) {
         }
         // Override the main HUD Speed Limit plaque immediately whenever live camera OCR confirms a sign
         if (cfg.visionSpeedSignOcrEnabled && snap.signSpeedLimitMph in 15..85) {
+            val confirmedAt = snap.signConfirmedAtMs.takeIf { it > 0L } ?: nowMs
+            val isNewRead = activeOcrSpeedMph != snap.signSpeedLimitMph || confirmedAt > activeOcrSpeedAtMs
             activeOcrSpeedMph = snap.signSpeedLimitMph
-            activeOcrSpeedAtMs = nowMs
-            activeOcrStreetName = _engineState.value.currentStreetName
+            if (isNewRead) {
+                activeOcrSpeedAtMs = confirmedAt
+                activeOcrStreetName = _engineState.value.currentStreetName
+            }
             val ocrMps = snap.signSpeedLimitMph * TboxTacticalSynthesizer.MPH_TO_MPS
+            val source = com.openradar.core.engine.model.SpeedLimitSourceEvaluator.resolve(
+                postedSpeedLimitMps = ocrMps,
+                fromOcr = true,
+                ocrConfirmedAtMs = activeOcrSpeedAtMs,
+                mapConfirmedAtMs = lastOsmSpeedLimitConfirmedAtMs,
+                mapCarriedOverWithoutMatch = lastOsmSpeedLimitCarriedOver,
+                nowMs = nowMs,
+            )
             _engineState.update { st ->
                 val prevPsl = st.postedSpeedLimitMps
-                if (st.speedLimitFromOcr && prevPsl != null && kotlin.math.abs(prevPsl - ocrMps) < 0.05) {
+                if (st.speedLimitFromOcr && st.speedLimitSource == source && prevPsl != null && kotlin.math.abs(prevPsl - ocrMps) < 0.05) {
                     st
                 } else {
-                    st.copy(postedSpeedLimitMps = ocrMps, speedLimitFromOcr = true)
+                    st.copy(
+                        postedSpeedLimitMps = ocrMps,
+                        speedLimitFromOcr = true,
+                        speedLimitSource = source,
+                    )
                 }
             }
         } else if (activeOcrSpeedMph > 0 && (nowMs - activeOcrSpeedAtMs) > com.openradar.core.engine.ar.SpeedSignTemporalFilter.SIGN_HOLD_MS) {
             activeOcrSpeedMph = 0
+            val fallbackPsl = lastOsmSpeedLimitMps
+            val fallbackSource = com.openradar.core.engine.model.SpeedLimitSourceEvaluator.resolve(
+                postedSpeedLimitMps = fallbackPsl,
+                fromOcr = false,
+                ocrConfirmedAtMs = 0L,
+                mapConfirmedAtMs = lastOsmSpeedLimitConfirmedAtMs,
+                mapCarriedOverWithoutMatch = lastOsmSpeedLimitCarriedOver,
+                nowMs = nowMs,
+            )
             _engineState.update { st ->
                 if (st.speedLimitFromOcr) {
-                    st.copy(postedSpeedLimitMps = lastOsmSpeedLimitMps, speedLimitFromOcr = false)
+                    st.copy(
+                        postedSpeedLimitMps = fallbackPsl,
+                        speedLimitFromOcr = false,
+                        speedLimitSource = fallbackSource,
+                    )
                 } else {
                     st
                 }
             }
+        } else {
+            refreshSpeedLimitFreshness(nowMs)
         }
 
         val urgentVision = snap.greenLightGoEvent || snap.emergencyVehicle || snap.workZone || snap.signSpeedLimitMph > 0
@@ -925,6 +958,37 @@ class RadarEngineController(private val appContext: Context) {
         if (lastRawDetectorStatus.activeBogeys.isNotEmpty() && !_simulationEnabled.value) {
             scope.launch {
                 applyDetectorStatus(lastRawDetectorStatus)
+            }
+        }
+    }
+
+    private fun refreshSpeedLimitFreshness(nowMs: Long) {
+        val st = _engineState.value
+        val curPsl = st.postedSpeedLimitMps ?: return
+        var fromOcr = st.speedLimitFromOcr
+        var effectivePsl: Double? = curPsl
+        if (fromOcr && activeOcrSpeedMph > 0 &&
+            (nowMs - activeOcrSpeedAtMs) > com.openradar.core.engine.ar.SpeedSignTemporalFilter.SIGN_HOLD_MS
+        ) {
+            activeOcrSpeedMph = 0
+            fromOcr = false
+            effectivePsl = lastOsmSpeedLimitMps
+        }
+        val nextSource = com.openradar.core.engine.model.SpeedLimitSourceEvaluator.resolve(
+            postedSpeedLimitMps = effectivePsl,
+            fromOcr = fromOcr,
+            ocrConfirmedAtMs = activeOcrSpeedAtMs,
+            mapConfirmedAtMs = lastOsmSpeedLimitConfirmedAtMs,
+            mapCarriedOverWithoutMatch = lastOsmSpeedLimitCarriedOver || (lastOsmSpeedLimitMps == null),
+            nowMs = nowMs,
+        )
+        if (st.speedLimitSource != nextSource || st.speedLimitFromOcr != fromOcr || st.postedSpeedLimitMps != effectivePsl) {
+            _engineState.update { cur ->
+                cur.copy(
+                    postedSpeedLimitMps = effectivePsl,
+                    speedLimitFromOcr = fromOcr,
+                    speedLimitSource = nextSource,
+                )
             }
         }
     }
@@ -1978,7 +2042,13 @@ class RadarEngineController(private val appContext: Context) {
             rebuildMergedCrowdsourced()
             applyDetectorStatus(activeDriver.status.value)
             _engineState.update {
-                it.copy(activeThreats = emptyList(), postedSpeedLimitMps = null, currentStreetName = null)
+                it.copy(
+                    activeThreats = emptyList(),
+                    postedSpeedLimitMps = null,
+                    speedLimitFromOcr = false,
+                    speedLimitSource = com.openradar.core.engine.model.SpeedLimitSource.NONE,
+                    currentStreetName = null,
+                )
             }
             return
         }
@@ -2076,7 +2146,12 @@ class RadarEngineController(private val appContext: Context) {
                     )
                     _liveAircraftTracks.value = liveAircraft
                     _engineState.update {
-                        it.copy(postedSpeedLimitMps = 29.06, currentStreetName = "I-71 N · Demo 25 Hz")
+                        it.copy(
+                            postedSpeedLimitMps = 29.06,
+                            speedLimitFromOcr = false,
+                            speedLimitSource = com.openradar.core.engine.model.SpeedLimitSource.MAP_FRESH,
+                            currentStreetName = "I-71 N · Demo 25 Hz",
+                        )
                     }
                     recomputeThreatFusion(pos, heading, force = true)
                 }
@@ -2836,6 +2911,11 @@ class RadarEngineController(private val appContext: Context) {
                                             lastOsmSpeedLimitMps = incomingPsl
                                             lastOsmSpeedLimitExplicit = !road.isEstimatedDefault
                                         }
+                                        lastOsmSpeedLimitConfirmedAtMs = nowMs
+                                        lastOsmSpeedLimitCarriedOver = false
+                                    } else if (!newStreet.isNullOrBlank() && !sameStreetAsLastOsm && lastOsmSpeedLimitMps != null) {
+                                        // Entered a different road with no mapped speed limit: mark held limit stale
+                                        lastOsmSpeedLimitCarriedOver = true
                                     }
                                     if (!newStreet.isNullOrBlank()) {
                                         lastOsmStreetName = newStreet
@@ -2851,30 +2931,44 @@ class RadarEngineController(private val appContext: Context) {
                                         activeOcrSpeedMph = 0
                                     }
                                     val effectiveDbPsl = lastOsmSpeedLimitMps ?: incomingPsl
+                                    val resolvedPsl = if (ocrFresh) {
+                                        activeOcrSpeedMph * TboxTacticalSynthesizer.MPH_TO_MPS
+                                    } else {
+                                        effectiveDbPsl ?: _engineState.value.postedSpeedLimitMps
+                                    }
+                                    val resolvedSource = com.openradar.core.engine.model.SpeedLimitSourceEvaluator.resolve(
+                                        postedSpeedLimitMps = resolvedPsl,
+                                        fromOcr = ocrFresh,
+                                        ocrConfirmedAtMs = activeOcrSpeedAtMs,
+                                        mapConfirmedAtMs = lastOsmSpeedLimitConfirmedAtMs,
+                                        mapCarriedOverWithoutMatch = lastOsmSpeedLimitCarriedOver || (effectiveDbPsl == null),
+                                        nowMs = nowMs,
+                                    )
                                     val dbMphLog = effectiveDbPsl?.times(com.openradar.core.engine.model.MPS_TO_MPH)?.toInt() ?: -1
-                                    val logKey = "${newStreet ?: "?"}|$dbMphLog|${road.isEstimatedDefault}|$ocrFresh"
+                                    val logKey = "${newStreet ?: "?"}|$dbMphLog|${road.isEstimatedDefault}|$ocrFresh|${resolvedSource.name}"
                                     if (logKey != lastLoggedRoadPslKey) {
                                         lastLoggedRoadPslKey = logKey
                                         Log.i(
                                             "RoadPsl",
                                             "street=${newStreet ?: "?"} dbMph=$dbMphLog " +
-                                                "est=${road.isEstimatedDefault} ocrFresh=$ocrFresh dist=${"%.1f".format(road.distanceMeters)}m",
+                                                "est=${road.isEstimatedDefault} ocrFresh=$ocrFresh src=${resolvedSource.name} dist=${"%.1f".format(road.distanceMeters)}m",
                                         )
                                     }
                                     _engineState.update {
                                         it.copy(
                                             currentStreetName = newStreet ?: it.currentStreetName,
-                                            postedSpeedLimitMps = if (ocrFresh) {
-                                                activeOcrSpeedMph * TboxTacticalSynthesizer.MPH_TO_MPS
-                                            } else {
-                                                effectiveDbPsl ?: it.postedSpeedLimitMps
-                                            },
+                                            postedSpeedLimitMps = resolvedPsl,
                                             speedLimitFromOcr = ocrFresh,
+                                            speedLimitSource = resolvedSource,
                                         )
                                     }
+                                } else {
+                                    refreshSpeedLimitFreshness(System.currentTimeMillis())
                                 }
                                 recomputeThreatFusion(pose.position, pose.bearingDeg, force = true)
                             }
+                        } else {
+                            refreshSpeedLimitFreshness(System.currentTimeMillis())
                         }
 
                         val adsbPeriodTicks = (manifest.aircraft.pollIntervalSec / 2).coerceAtLeast(2)

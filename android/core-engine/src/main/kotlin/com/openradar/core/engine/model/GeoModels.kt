@@ -200,6 +200,49 @@ data class MapThreat(
         get() = kind != ThreatKind.RADAR && kind != ThreatKind.LASER
 }
 
+enum class SpeedLimitSource {
+    NONE,
+    /** Live camera OCR confirmed a speed limit sign recently (green border). */
+    OCR_FRESH,
+    /** Live map / OSM road database confirmed the current road speed limit recently (yellow border). */
+    MAP_FRESH,
+    /** Speed limit is aged or carried over without recent OCR or map confirmation (red border). */
+    STALE,
+}
+
+object SpeedLimitSourceEvaluator {
+    const val OCR_FRESH_MS = 120_000L
+    const val MAP_FRESH_MS = 45_000L
+
+    fun resolve(
+        postedSpeedLimitMps: Double?,
+        fromOcr: Boolean,
+        ocrConfirmedAtMs: Long,
+        mapConfirmedAtMs: Long,
+        mapCarriedOverWithoutMatch: Boolean,
+        nowMs: Long,
+    ): SpeedLimitSource {
+        if (postedSpeedLimitMps == null || !postedSpeedLimitMps.isFinite() || postedSpeedLimitMps <= 0.0) {
+            return SpeedLimitSource.NONE
+        }
+        if (fromOcr) {
+            return if (ocrConfirmedAtMs > 0L && (nowMs - ocrConfirmedAtMs) <= OCR_FRESH_MS) {
+                SpeedLimitSource.OCR_FRESH
+            } else {
+                SpeedLimitSource.STALE
+            }
+        }
+        if (mapCarriedOverWithoutMatch) {
+            return SpeedLimitSource.STALE
+        }
+        return if (mapConfirmedAtMs > 0L && (nowMs - mapConfirmedAtMs) <= MAP_FRESH_MS) {
+            SpeedLimitSource.MAP_FRESH
+        } else {
+            SpeedLimitSource.STALE
+        }
+    }
+}
+
 data class EngineState(
     val pose: KinematicPose? = null,
     val health: GpsHealthState = GpsHealthState.NO_FIX,
@@ -208,6 +251,7 @@ data class EngineState(
     val activeThreats: List<MapThreat> = emptyList(),
     val postedSpeedLimitMps: Double? = null,
     val speedLimitFromOcr: Boolean = false,
+    val speedLimitSource: SpeedLimitSource = SpeedLimitSource.NONE,
     val currentStreetName: String? = null,
     val detectorConnected: Boolean = false,
     val detectorLabel: String = "Standalone",
