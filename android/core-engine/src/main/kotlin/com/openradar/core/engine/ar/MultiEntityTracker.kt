@@ -286,6 +286,7 @@ class MultiEntityTracker {
                 obs = obs,
                 camera = camera,
                 camHeightM = camHeightM,
+                vEgoMps = vEgoMps.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
                 leads = leads,
                 viewportForCroppedInput = viewportForCroppedInput,
             )?.let { projected.add(it) }
@@ -509,6 +510,7 @@ class MultiEntityTracker {
         obs: RawEntityObservation,
         camera: ArCameraModel,
         camHeightM: Double,
+        vEgoMps: Double,
         leads: List<CommaArLead>,
         viewportForCroppedInput: ArViewport?,
     ): ProjectedObservation? {
@@ -521,6 +523,15 @@ class MultiEntityTracker {
 
         val ray = camera.unprojectRay(uCenter, vBottom) ?: return null
         val groundPt = camera.unprojectToRoadPlane(uCenter, vBottom, camHeightM)
+
+        // Calibrated 3D physical-width sanity check: reject wide vehicles (cars/SUVs ~1.8-4.5 m)
+        // misclassified by the 2D detector as a pedestrian (~0.55 m human width).
+        if (obs.kind == TrackedEntityKind.PEDESTRIAN && groundPt != null) {
+            val physicalWidthM = (boxWidthCamPx * groundPt.xFwd) / camera.focalPx
+            if (physicalWidthM > MAX_PEDESTRIAN_PHYSICAL_WIDTH_M) {
+                return null
+            }
+        }
 
         // Width-based monocular depth prior stabilizes distance across road hills & crests
         val xWidthRaw = (camera.focalPx * obs.kind.nominalWidthM) / boxWidthCamPx
@@ -546,6 +557,19 @@ class MultiEntityTracker {
 
         val scaledX = (rawX * slopeScaleFactor).coerceIn(2.0, 120.0)
         val scaledY = (scaledX * (ray.yRight / ray.xFwd)).coerceIn(-35.0, 35.0)
+
+        // Reject pedestrian observations that coincide with a fast-moving millimeter-wave radar vehicle lead
+        if (obs.kind == TrackedEntityKind.PEDESTRIAN) {
+            for (lead in leads) {
+                if (!lead.radar) continue
+                val leadWorldSpeed = abs(vEgoMps + lead.vRel)
+                if (leadWorldSpeed < 4.5) continue
+                val leadYRight = -lead.yRel
+                if (abs(scaledY - leadYRight) <= 1.85 && abs(scaledX - lead.dRel) <= max(6.5, lead.dRel * 0.34)) {
+                    return null
+                }
+            }
+        }
 
         // Check if this vehicle aligns with a Comma millimeter-wave radar lead for gold-standard anchoring
         var matchedLead: CommaArLead? = null
@@ -706,7 +730,10 @@ class MultiEntityTracker {
         }
 
         // 1. Vulnerable road user (pedestrian / cyclist / animal) intersecting ego corridor
+        val pedSpeedPlausible = tr.kind != TrackedEntityKind.PEDESTRIAN ||
+            hypot(vEgoMps + tr.vx, tr.vy) <= MAX_PEDESTRIAN_WORLD_SPEED_MPS
         if (tr.kind.isVulnerable &&
+            pedSpeedPlausible &&
             vEgoMps >= 2.5 &&
             tr.x <= 40.0 &&
             (closingCollisionWindow || absLatNow <= corridorHalfWidth + 0.5)
@@ -900,6 +927,8 @@ class MultiEntityTracker {
         private const val MAX_MISSED_FRAMES_CONFIRMED = 2
         private const val MAX_COAST_MS = 900L
         private const val EGO_HALF_WIDTH_M = 1.05
+        private const val MAX_PEDESTRIAN_PHYSICAL_WIDTH_M = 1.45
+        private const val MAX_PEDESTRIAN_WORLD_SPEED_MPS = 6.5 // ~14.5 mph
         private const val PATH_STEP_SEC = 0.25
         private const val PATH_STEPS = 10 // 2.5 seconds horizon
     }

@@ -1160,4 +1160,59 @@ object EfficientDetRawDecoder {
         val denom = areaA + areaB - inter
         return if (denom > 1e-6f) inter / denom else 0f
     }
+
+    /**
+     * Geometry and cross-class plausibility filter for vulnerable road users (especially COCO `person`
+     * at night, where EfficientDet-Lite0 can misclassify dark parked SUVs/minivans or car silhouettes).
+     *
+     * Rejects:
+     * 1. `person` boxes whose real-world visual aspect ratio (`width / height`) exceeds [MAX_PERSON_VISUAL_ASPECT]
+     *    (cars/SUVs are wider than tall; real standing/walking pedestrians are taller than wide).
+     * 2. Any pedestrian/cyclist/animal box heavily overlapping a detected motor vehicle.
+     */
+    fun isPlausibleVulnerableUser(
+        isPerson: Boolean,
+        x1: Float,
+        y1: Float,
+        x2: Float,
+        y2: Float,
+        sourceAspectRatio: Float,
+        vehicleBoxes: List<DecodedDetection>,
+    ): Boolean {
+        val bw = (x2 - x1).coerceAtLeast(0f)
+        val bh = (y2 - y1).coerceAtLeast(0f)
+        if (bw <= 1e-4f || bh <= 1e-4f) return false
+
+        val safeAspect = if (sourceAspectRatio.isFinite() && sourceAspectRatio in 0.8f..3.0f) {
+            sourceAspectRatio
+        } else {
+            1344f / 760f
+        }
+        val visualAspect = (bw * safeAspect) / bh
+        if (isPerson && visualAspect > MAX_PERSON_VISUAL_ASPECT) {
+            return false
+        }
+
+        val myArea = bw * bh
+        for (veh in vehicleBoxes) {
+            val ix1 = max(x1, veh.x1)
+            val iy1 = max(y1, veh.y1)
+            val ix2 = min(x2, veh.x2)
+            val iy2 = min(y2, veh.y2)
+            val iw = (ix2 - ix1).coerceAtLeast(0f)
+            val ih = (iy2 - iy1).coerceAtLeast(0f)
+            val inter = iw * ih
+            if (inter <= 0f) continue
+            val vehArea = (veh.x2 - veh.x1).coerceAtLeast(0f) * (veh.y2 - veh.y1).coerceAtLeast(0f)
+            val union = myArea + vehArea - inter
+            val iouVal = if (union > 1e-6f) inter / union else 0f
+            val selfOverlap = if (myArea > 1e-6f) inter / myArea else 0f
+            if (iouVal >= 0.28f || selfOverlap >= 0.50f) {
+                return false
+            }
+        }
+        return true
+    }
+
+    const val MAX_PERSON_VISUAL_ASPECT = 0.92f
 }

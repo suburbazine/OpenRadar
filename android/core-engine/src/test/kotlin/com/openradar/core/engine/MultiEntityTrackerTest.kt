@@ -11,6 +11,7 @@ import com.openradar.core.engine.ar.RawEntityObservation
 import com.openradar.core.engine.ar.TrackThreatLevel
 import com.openradar.core.engine.ar.TrackedEntityKind
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -195,5 +196,68 @@ class MultiEntityTrackerTest {
         scores[8 * numClasses + 2] = Float.NaN
         val nanStats = EfficientDetRawDecoder.decodeAndNmsWithStats(scores, boxes, anchors, numAnchors, numClasses, targets)
         assertTrue(nanStats.nonFiniteCount >= 1)
+    }
+
+    @Test
+    fun wideVehicleMisclassifiedAsPedestrianIsRejectedWhileRealPedestrianTracks() {
+        // 1. 2D visual aspect ratio & cross-class vehicle overlap filter
+        val aspect16x10 = 800f / 480f
+        // Dark SUV/minivan silhouette: 62x44 px on 800x480 screen (visualAspect = 1.41 > 0.92) -> REJECTED
+        assertFalse(
+            "Wide SUV silhouette must be rejected as pedestrian",
+            EfficientDetRawDecoder.isPlausibleVulnerableUser(
+                isPerson = true,
+                x1 = 0.65f,
+                y1 = 0.47f,
+                x2 = 0.728f,
+                y2 = 0.562f,
+                sourceAspectRatio = aspect16x10,
+                vehicleBoxes = emptyList(),
+            ),
+        )
+        // Tall standing pedestrian: 26x76 px on 800x480 screen (visualAspect = 0.34) -> ACCEPTED
+        assertTrue(
+            "Tall standing pedestrian must pass aspect filter",
+            EfficientDetRawDecoder.isPlausibleVulnerableUser(
+                isPerson = true,
+                x1 = 0.40f,
+                y1 = 0.45f,
+                x2 = 0.432f,
+                y2 = 0.608f,
+                sourceAspectRatio = aspect16x10,
+                vehicleBoxes = emptyList(),
+            ),
+        )
+        // Person box overlapping a detected car (e.g. driver inside vehicle) -> REJECTED
+        val carBox = EfficientDetRawDecoder.DecodedDetection(classId = 2, score = 0.72f, x1 = 0.38f, y1 = 0.44f, x2 = 0.52f, y2 = 0.62f)
+        assertFalse(
+            "Person box inside/overlapping a car must be suppressed",
+            EfficientDetRawDecoder.isPlausibleVulnerableUser(
+                isPerson = true,
+                x1 = 0.40f,
+                y1 = 0.45f,
+                x2 = 0.432f,
+                y2 = 0.608f,
+                sourceAspectRatio = aspect16x10,
+                vehicleBoxes = listOf(carBox),
+            ),
+        )
+
+        // 2. 3D calibrated physical-width filter inside MultiEntityTracker
+        val tracker = MultiEntityTracker()
+        val settings = CommaArSettings()
+        val telemetry = CommaArTelemetry(camWidth = camWidth, camHeight = camHeight, focalPx = 567.0, camHeightM = camHeightM)
+
+        // Synthesize a 2.0 m wide car box at 18 m, mislabelled as PEDESTRIAN -> rejected (> 1.45 m physical width)
+        val carShapedObs = synthObs(TrackedEntityKind.CAR, xFwdM = 18.0, yRightM = 2.0, conf = 0.65f)
+            .copy(kind = TrackedEntityKind.PEDESTRIAN)
+        val snapRejected = tracker.update(listOf(carShapedObs), camera, telemetry, vEgoMps = 0.0, settings = settings, nowMs = 1_000L)
+        assertEquals("Car-width box labelled PEDESTRIAN must be rejected by 3D width filter", 0, snapRejected.entities.size)
+
+        // Real 0.55 m wide pedestrian at 18 m -> accepted and tracked cleanly
+        val realPedObs = synthObs(TrackedEntityKind.PEDESTRIAN, xFwdM = 18.0, yRightM = 2.0, conf = 0.65f)
+        val snapAccepted = tracker.update(listOf(realPedObs), camera, telemetry, vEgoMps = 0.0, settings = settings, nowMs = 1_200L)
+        assertEquals("Real human-width pedestrian must be tracked", 1, snapAccepted.entities.size)
+        assertEquals(TrackedEntityKind.PEDESTRIAN, snapAccepted.entities.single().kind)
     }
 }

@@ -685,6 +685,14 @@ class TboxVisionEngine(
                     }
                 }
 
+                val vehicleDetections = decodedList.filter { det ->
+                    det.classId == COCO_CAR || det.classId == COCO_TRUCK ||
+                        det.classId == COCO_BUS || det.classId == COCO_MOTORCYCLE
+                }
+                val sourceAspectRatio = sourceViewport?.takeIf { it.isValid }?.let {
+                    it.widthPx / it.heightPx
+                } ?: (1344f / 760f)
+
                 for (det in decodedList) {
                     val clsId = det.classId
                     val score = det.score
@@ -769,36 +777,50 @@ class TboxVisionEngine(
                             val cx = (x1 + x2) * 0.5f
                             val boxH = y2 - y1
                             val boxArea = ((x2 - x1).coerceAtLeast(0f) * boxH.coerceAtLeast(0f))
-                            // Feed vulnerable road users into multi-entity 3D path-intersect tracker across full frame
-                            if (settings.visionMultiEntityTrackingEnabled && score >= 0.38f && y2 >= 0.32f && boxArea >= 0.00045f) {
-                                val entKind = when (clsId) {
-                                    COCO_PERSON -> TrackedEntityKind.PEDESTRIAN
-                                    COCO_BICYCLE -> TrackedEntityKind.BICYCLE
-                                    else -> TrackedEntityKind.ANIMAL
+                            val isPerson = clsId == COCO_PERSON
+                            val minTrackScore = if (isPerson) 0.52f else 0.44f
+                            val minHazardScore = if (isPerson) 0.56f else 0.50f
+                            val plausible = EfficientDetRawDecoder.isPlausibleVulnerableUser(
+                                isPerson = isPerson,
+                                x1 = x1,
+                                y1 = y1,
+                                x2 = x2,
+                                y2 = y2,
+                                sourceAspectRatio = sourceAspectRatio,
+                                vehicleBoxes = vehicleDetections,
+                            )
+                            if (plausible) {
+                                // Feed vulnerable road users into multi-entity 3D path-intersect tracker across full frame
+                                if (settings.visionMultiEntityTrackingEnabled && score >= minTrackScore && y2 >= 0.32f && boxArea >= 0.00045f) {
+                                    val entKind = when (clsId) {
+                                        COCO_PERSON -> TrackedEntityKind.PEDESTRIAN
+                                        COCO_BICYCLE -> TrackedEntityKind.BICYCLE
+                                        else -> TrackedEntityKind.ANIMAL
+                                    }
+                                    rawEntities += RawEntityObservation(
+                                        kind = entKind,
+                                        conf = score,
+                                        x1 = x1,
+                                        y1 = y1,
+                                        x2 = x2,
+                                        y2 = y2,
+                                    )
                                 }
-                                rawEntities += RawEntityObservation(
-                                    kind = entKind,
-                                    conf = score,
-                                    x1 = x1,
-                                    y1 = y1,
-                                    x2 = x2,
-                                    y2 = y2,
-                                )
-                            }
-                            // Only flag direct corridor hazard audio/box near driving corridor (not distant sidewalks)
-                            val inRoadCorridor = cx in 0.18f..0.82f && y2 >= 0.42f && boxH >= 0.08f
-                            if (settings.visionHazardsEnabled && inRoadCorridor && score >= 0.46f) {
-                                val label = when (clsId) {
-                                    COCO_PERSON -> "PEDESTRIAN"
-                                    COCO_BICYCLE -> "CYCLIST"
-                                    else -> "ANIMAL"
+                                // Only flag direct corridor hazard audio/box near driving corridor (not distant sidewalks)
+                                val inRoadCorridor = cx in 0.18f..0.82f && y2 >= 0.42f && boxH >= 0.08f
+                                if (settings.visionHazardsEnabled && inRoadCorridor && score >= minHazardScore) {
+                                    val label = when (clsId) {
+                                        COCO_PERSON -> "PEDESTRIAN"
+                                        COCO_BICYCLE -> "CYCLIST"
+                                        else -> "ANIMAL"
+                                    }
+                                    if (score > hazardConf) {
+                                        roadHazard = true
+                                        hazardLabel = label
+                                        hazardConf = score
+                                    }
+                                    boxes += VisionDetectionBox("hazard", label, score, x1, y1, x2, y2)
                                 }
-                                if (score > hazardConf) {
-                                    roadHazard = true
-                                    hazardLabel = label
-                                    hazardConf = score
-                                }
-                                boxes += VisionDetectionBox("hazard", label, score, x1, y1, x2, y2)
                             }
                         }
                     }
