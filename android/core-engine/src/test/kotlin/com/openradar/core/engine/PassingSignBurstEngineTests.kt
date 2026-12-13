@@ -165,9 +165,84 @@ class PassingSignBurstEngineTests {
 
         // 4. Exit / Minimum / Trucks signs MUST NEVER confirm!
         val v4 = SignBurstConsensusVoter()
-        v4.recordPass(0, listOf("EXIT 55"))
-        v4.recordPass(1, listOf("MINIMUM 40"))
-        v4.recordPass(2, listOf("TRUCKS 65"))
+        v4.recordPass(0, listOf("EXIT 55"), isWhiteR21Plate = true)
+        v4.recordPass(1, listOf("MINIMUM 40"), isWhiteR21Plate = true)
+        v4.recordPass(2, listOf("TRUCKS 65"), isWhiteR21Plate = true)
         assertNull("EXIT / MINIMUM / TRUCKS signs must never confirm as car speed limit", v4.finalizeDecision())
+
+        // 5. Certified White R2-1 portrait plate reading [40] unanimously across >= 2 frames / >= 4 passes
+        //    (mirrors live 24"x30" 40 mph sign where 10" digits read cleanly while 4" header blurs at night) -> CONFIRMS 40!
+        val v5 = SignBurstConsensusVoter()
+        v5.recordPass(0, listOf("40"), isWhiteR21Plate = true)
+        v5.recordPass(0, listOf("40"), isWhiteR21Plate = true)
+        v5.recordPass(1, listOf("40"), isWhiteR21Plate = true)
+        v5.recordPass(2, listOf("40"), isWhiteR21Plate = true)
+        val confirmed40 = v5.finalizeDecision()
+        assertNotNull("Unanimous multi-frame [40] on certified White R2-1 plate must confirm 40 mph", confirmed40)
+        assertEquals(40, confirmed40!!.speedMph)
+        assertTrue(confirmed40.confidence >= 0.88f)
+
+        // 6. Yellow curve sign / blue shield (isWhiteR21Plate = false) reading [40] 6 times -> MUST NEVER confirm!
+        val v6 = SignBurstConsensusVoter()
+        for (f in 0..2) {
+            v6.recordPass(f, listOf("40"), isWhiteR21Plate = false)
+            v6.recordPass(f, listOf("40"), isWhiteR21Plate = false)
+        }
+        assertNull("Non-white sign (yellow advisory / blue shield) reading standalone [40] must NEVER confirm", v6.finalizeDecision())
+
+        // 7. White commercial sign containing non-speed words ("LOUDON") + "40" -> MUST NEVER confirm!
+        val v7 = SignBurstConsensusVoter()
+        v7.recordPass(0, listOf("LOUDON"), isWhiteR21Plate = true)
+        v7.recordPass(0, listOf("40"), isWhiteR21Plate = true)
+        v7.recordPass(1, listOf("40"), isWhiteR21Plate = true)
+        v7.recordPass(1, listOf("40"), isWhiteR21Plate = true)
+        v7.recordPass(2, listOf("40"), isWhiteR21Plate = true)
+        assertNull("White billboard with non-speed text + standalone 40 must NEVER confirm", v7.finalizeDecision())
+    }
+
+    @Test
+    fun whiteR21PlateVerifierCertifiesWhitePortraitSignAndRejectsYellowCurveAndGreenExitSigns() {
+        val w = 480
+        val h = 260
+        fun packRgb(r: Int, g: Int, b: Int): Int =
+            (0xFF shl 24) or ((r and 0xFF) shl 16) or ((g and 0xFF) shl 8) or (b and 0xFF)
+
+        fun makeColoredSignArgb(faceR: Int, faceG: Int, faceB: Int): IntArray {
+            val buf = IntArray(w * h) { packRgb(14, 14, 16) }
+            val x0 = 330; val y0 = 80; val sw = 26; val sh = 34 // 0.76 portrait MUTCD R2-1 ratio
+            for (y in y0 until (y0 + sh)) {
+                for (x in x0 until (x0 + sw)) {
+                    val rx = x - x0
+                    val ry = y - y0
+                    // Upper dark "SPEED / LIMIT" header bars + lower bold "40" bars
+                    val isUpperInk = (ry in 5..12) && (rx in 4..(sw - 5)) && ((rx % 3) == 0)
+                    val isLowerInk = (ry in 18..29) && (rx in 5..(sw - 6)) && ((rx % 4) in 1..2)
+                    buf[y * w + x] = if (isUpperInk || isLowerInk) packRgb(60, 60, 62) else packRgb(faceR, faceG, faceB)
+                }
+            }
+            return buf
+        }
+
+        val stats = SignOcrToneMapper.LumaStats(meanLuma = 24, p95Luma = 52, maxLuma = 225)
+        // 1. Neutral white 24"x30" R2-1 speed limit sign -> certified isWhiteR21Plate = true + tight crop works!
+        val whiteArgb = makeColoredSignArgb(215, 215, 212)
+        val whiteCand = PassingSignBurstDetector.extractCandidateFromArgb(whiteArgb, w, h, stats, scanLeftSide = false, nowMs = 1_000L)
+        assertNotNull(whiteCand)
+        assertTrue("Neutral white portrait R2-1 speed sign must certify isWhiteR21Plate=true", whiteCand!!.isWhiteR21Plate)
+        val tight = SignBurstEnhancer.renderTightBracket(whiteCand, SignEnhancementBracket.LOCAL_ADAPTIVE_SHARP)
+        assertTrue("Tight crop must zoom tightly around the sign (${tight.width}x${tight.height})", tight.width in 32..70 && tight.height in 38..80)
+
+        // 2. Yellow curve advisory sign (R=235, G=205, B=45) -> MUST NOT certify as White R2-1!
+        val yellowArgb = makeColoredSignArgb(235, 205, 45)
+        val yellowCand = PassingSignBurstDetector.extractCandidateFromArgb(yellowArgb, w, h, stats, scanLeftSide = false, nowMs = 1_200L)
+        assertNotNull(yellowCand)
+        assertTrue("Yellow advisory sign must NOT certify as White R2-1 plate", !yellowCand!!.isWhiteR21Plate)
+
+        // 3. Green highway/exit sign (R=45, G=195, B=95) -> MUST NOT certify as White R2-1!
+        val greenArgb = makeColoredSignArgb(45, 195, 95)
+        val greenCand = PassingSignBurstDetector.extractCandidateFromArgb(greenArgb, w, h, stats, scanLeftSide = false, nowMs = 1_400L)
+        if (greenCand != null) {
+            assertTrue("Green exit sign must NOT certify as White R2-1 plate", !greenCand.isWhiteR21Plate)
+        }
     }
 }

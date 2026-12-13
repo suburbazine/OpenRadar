@@ -949,6 +949,38 @@ class CommaArClient(
                     signRawLumaScratch[lumaIdx++] = if (pos < yLimit) yBuf.get(pos) else 0
                 }
             }
+            val uvChromaCheck: ((Int, Int) -> Boolean)? = if (planes.size >= 3) {
+                val uPlane = planes[1]
+                val vPlane = planes[2]
+                val uBuf = uPlane.buffer
+                val vBuf = vPlane.buffer
+                val uOff = uBuf.position()
+                val vOff = vBuf.position()
+                val uRowStride = uPlane.rowStride
+                val vRowStride = vPlane.rowStride
+                val uPixStride = uPlane.pixelStride
+                val vPixStride = vPlane.pixelStride
+                val uLim = uBuf.limit()
+                val vLim = vBuf.limit()
+                val checker: (Int, Int) -> Boolean = { roiX, roiY ->
+                    val sy = ry0 + roiY * step
+                    val sx = rx0 + roiX * step
+                    val uPos = uOff + (sy ushr 1) * uRowStride + (sx ushr 1) * uPixStride
+                    val vPos = vOff + (sy ushr 1) * vRowStride + (sx ushr 1) * vPixStride
+                    if (uPos in 0 until uLim && vPos in 0 until vLim) {
+                        val u = (uBuf.get(uPos).toInt() and 0xFF) - 128
+                        val v = (vBuf.get(vPos).toInt() and 0xFF) - 128
+                        // Neutral white sheeting stays near (0, 0) chroma; yellow advisory (u << -22),
+                        // green exit (u < -15, v < -15), and red/blue shields fall well outside!
+                        abs(u) <= 20 && abs(v) <= 20 && u >= -16
+                    } else {
+                        false
+                    }
+                }
+                checker
+            } else {
+                null
+            }
             val cand = PassingSignBurstDetector.extractCandidateFromLuma(
                 roiLuma = signRawLumaScratch,
                 width = dstW,
@@ -956,6 +988,7 @@ class CommaArClient(
                 stats = stats,
                 scanLeftSide = scanLeftSide,
                 nowMs = wallNowMs,
+                isNeutralWhiteChromaAt = uvChromaCheck,
             )
             burstJob = headlessSignBurstTracker.update(cand, wallNowMs)
             wantLiveOcr = !headlessSignBurstTracker.isBurstActive &&

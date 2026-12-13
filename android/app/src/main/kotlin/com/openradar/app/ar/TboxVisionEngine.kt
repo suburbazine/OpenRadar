@@ -438,11 +438,13 @@ class TboxVisionEngine(
             }
             signBurstQueue.addLast(job)
         }
+        val r21Count = job.frames.count { it.isWhiteR21Plate }
+        val first = job.frames.first()
         Log.i(
             "SignBurst",
-            "Queued job #${job.jobId}: side=${job.side} frames=${job.frames.size} " +
+            "Queued job #${job.jobId}: side=${job.side} frames=${job.frames.size} r21=$r21Count/${job.frames.size} " +
                 "peakArea=${job.peakAreaPx}px peakLuma=${job.peakLuma} " +
-                "bestCrop=${job.frames.first().width}x${job.frames.first().height}",
+                "sign=${first.signRelW}x${first.signRelH} crop=${first.width}x${first.height}",
         )
         if (signBurstDraining.compareAndSet(false, true)) {
             signBurstExecutor.execute { drainSignBurstQueue() }
@@ -483,15 +485,17 @@ class TboxVisionEngine(
             for (bracket in brackets) {
                 if (closed || !thermalStateProvider().signOcrAllowed) break@outer
                 passIndex++
-                val enhancedArgb = SignBurstEnhancer.renderBracketArgb(frame, bracket)
-                if (enhancedArgb.isEmpty()) continue
+                val tight = SignBurstEnhancer.renderTightBracket(frame, bracket)
+                if (tight.argb.isEmpty() || tight.width < 8 || tight.height < 8) continue
                 var cropBmp: Bitmap? = null
                 var upBmp: Bitmap? = null
                 try {
-                    cropBmp = Bitmap.createBitmap(enhancedArgb, frame.width, frame.height, Bitmap.Config.ARGB_8888)
-                    val targetW = (frame.width * 2.5f).toInt().coerceIn(360, 620)
-                    val scale = targetW.toFloat() / frame.width.toFloat()
-                    val targetH = (frame.height * scale).toInt().coerceIn(240, 540)
+                    cropBmp = Bitmap.createBitmap(tight.argb, tight.width, tight.height, Bitmap.Config.ARGB_8888)
+                    // Upscale tight sign crop so 4-inch "SPEED LIMIT" header letters reach ~24-32 px
+                    // and 10-inch speed digits reach ~60-80 px (ML Kit's peak accuracy sweet spot!)
+                    val targetW = (tight.width * 4.5f).toInt().coerceIn(300, 560)
+                    val scale = targetW.toFloat() / tight.width.toFloat()
+                    val targetH = (tight.height * scale).toInt().coerceIn(220, 560)
                     upBmp = Bitmap.createScaledBitmap(cropBmp, targetW, targetH, true)
                     val textResult = Tasks.await(
                         recognizer.process(InputImage.fromBitmap(upBmp, 0)),
@@ -503,10 +507,10 @@ class TboxVisionEngine(
                     if (blocks.isNotEmpty()) {
                         Log.i(
                             "SignBurst",
-                            "Job #${job.jobId} pass $passIndex/$totalPlanned [f$fIdx ${bracket.label}] blocks=${blocks.take(4)}",
+                            "Job #${job.jobId} pass $passIndex/$totalPlanned [f$fIdx ${bracket.label} r21=${frame.isWhiteR21Plate}] blocks=${blocks.take(4)}",
                         )
                     }
-                    val consensus = voter.recordPass(fIdx, blocks)
+                    val consensus = voter.recordPass(fIdx, blocks, frame.isWhiteR21Plate)
                     if (consensus != null) {
                         earlyConfirmed = consensus
                         break@outer
