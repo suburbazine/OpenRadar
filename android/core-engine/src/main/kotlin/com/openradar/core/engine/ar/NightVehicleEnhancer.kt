@@ -70,13 +70,13 @@ object VisionNightEnhancer {
     const val NIGHT_MAX_LUMA = 48
     const val DUSK_MAX_LUMA = 74
 
-    /** Strong night shadow-lift LUT (`gamma = 0.56`, suppresses HEVC black-floor noise `<= 8`). */
+    /** Night shadow-lift LUT (`gamma = 0.62`, lifts dark car bodies ~2x without over-boosting retroreflective signs). */
     val NIGHT_LIFT_LUT: IntArray = IntArray(256) { v ->
         if (v <= 8) {
             (v * 3) / 8
         } else {
             val t = ((v - 8).toDouble() / 247.0).coerceIn(0.0, 1.0)
-            (3.0 + 252.0 * t.pow(0.56)).roundToInt().coerceIn(0, 255)
+            (3.0 + 252.0 * t.pow(0.62)).roundToInt().coerceIn(0, 255)
         }
     }
 
@@ -153,13 +153,13 @@ object VisionNightEnhancer {
 object NightTaillightDetector {
 
     const val MAX_NIGHT_LUMA = 58
-    private const val SCAN_MIN_X_FULL = 0.05f
-    private const val SCAN_MAX_X_FULL = 0.95f
-    private const val SCAN_MIN_Y_FULL = 0.45f
-    private const val SCAN_MAX_Y_FULL = 0.83f
+    private const val SCAN_MIN_X_FULL = 0.08f
+    private const val SCAN_MAX_X_FULL = 0.92f
+    private const val SCAN_MIN_Y_FULL = 0.485f
+    private const val SCAN_MAX_Y_FULL = 0.74f
     private const val MAX_CANDIDATE_BLOBS = 48
     private const val MIN_PAIR_DX = 0.013f
-    private const val MAX_PAIR_DX = 0.34f
+    private const val MAX_PAIR_DX = 0.30f
 
     private data class RedBlob(
         val pixelCount: Int,
@@ -185,10 +185,10 @@ object NightTaillightDetector {
      * and amber/yellow streetlights or billboard highlights.
      */
     fun isTaillightRedPixel(r: Int, g: Int, b: Int): Boolean {
-        if (r < 100) return false
-        if (r - g < 52) return false
-        if (r - b < 65) return false
-        return r * 100 >= g * 172 && r * 100 >= b * 205
+        if (r < 115) return false
+        if (r - g < 58) return false
+        if (r - b < 72) return false
+        return r * 100 >= g * 180 && r * 100 >= b * 215
     }
 
     fun detect(
@@ -303,11 +303,19 @@ object NightTaillightDetector {
                 val bh = ny2 - ny1
 
                 // Reject large red signs/glare and thin horizontal billboard border streaks
-                if (bw > 0.09f || bh > 0.12f) continue
+                if (bw > 0.085f || bh > 0.10f) continue
                 if (bw > max(0.020f, bh * 3.8f)) continue
 
                 val ncx = roi.mapXToFullFrame(((sx0 + sumX.toFloat() / count.toFloat()) + 0.5f) / width.toFloat())
                 val ncy = roi.mapYToFullFrame(((sy0 + sumY.toFloat() / count.toFloat()) + 0.5f) / height.toFloat())
+
+                // Exclude crimson blobs that already belong to an EfficientDet vehicle box BEFORE pairing,
+                // preventing an already-tracked car's single taillight from pairing across lanes with a distant light.
+                val insideExistingVehicle = existingVehicleBoxes.any { veh ->
+                    ncx in (veh.x1 - 0.015f)..(veh.x2 + 0.015f) &&
+                        ncy in (veh.y1 - 0.015f)..(veh.y2 + 0.015f)
+                }
+                if (insideExistingVehicle) continue
 
                 blobs.add(
                     RedBlob(
@@ -351,24 +359,42 @@ object NightTaillightDetector {
                 // Must be two distinct horizontally separated lamps
                 if (b.nx1 <= a.nx2) continue
                 val dx = b.cx - a.cx
-                if (dx !in MIN_PAIR_DX..MAX_PAIR_DX) continue
+                val tailY = (a.cy + b.cy) * 0.5f
+                // Perspective-depth width ceiling: vehicles near the horizon cannot span huge screen width
+                val maxAllowedDx = (0.042f + (tailY - 0.50f).coerceAtLeast(0f) * 1.45f).coerceIn(0.042f, MAX_PAIR_DX)
+                if (dx !in MIN_PAIR_DX..maxAllowedDx) continue
 
                 val dy = abs(b.cy - a.cy)
-                if (dy > max(0.014f, dx * 0.24f)) continue
+                if (dy > max(0.012f, dx * 0.22f)) continue
 
                 // Symmetry in area and height (same vehicle's left & right lamps)
                 val minCnt = min(a.pixelCount, b.pixelCount).coerceAtLeast(1)
                 val maxCnt = max(a.pixelCount, b.pixelCount)
                 val areaRatio = maxCnt.toFloat() / minCnt.toFloat()
-                if (areaRatio > 4.5f) continue
+                if (areaRatio > 4.0f) continue
 
                 val minH = min(a.bh, b.bh).coerceAtLeast(0.002f)
                 val maxH = max(a.bh, b.bh)
-                if (maxH > max(0.016f, minH * 3.2f)) continue
+                if (maxH > max(0.016f, minH * 3.0f)) continue
 
                 // Reject oversized adjacent red neon signs barely separated by a gap
                 if (a.bw > dx * 0.65f || b.bw > dx * 0.65f) continue
-                if (maxH > max(0.028f, dx * 1.05f)) continue
+                if (maxH > max(0.026f, dx * 1.0f)) continue
+
+                // Reject cross-vehicle mismatches where a 3rd same-height crimson lamp sits right in the middle
+                val midMinX = a.cx + dx * 0.22f
+                val midMaxX = b.cx - dx * 0.22f
+                val maxSameRowDy = max(0.010f, dx * 0.16f)
+                var hasInteriorLamp = false
+                for (k in blobs.indices) {
+                    if (k == leftIdx || k == rightIdx) continue
+                    val mid = blobs[k]
+                    if (mid.cx in midMinX..midMaxX && abs(mid.cy - tailY) <= maxSameRowDy) {
+                        hasInteriorLamp = true
+                        break
+                    }
+                }
+                if (hasInteriorLamp) continue
 
                 // Reject continuous red horizontal banners by checking interior gap is mostly non-crimson
                 val gapStart = a.maxPxX + 1
@@ -387,10 +413,10 @@ object NightTaillightDetector {
                     if (gapRed * 10 >= samples * 6) continue
                 }
 
-                // Lower score = better symmetric match
-                val alignPenalty = (dy / dx) * 3.0f
-                val sizePenalty = (areaRatio - 1.0f) * 0.35f
-                val rednessBonus = -((a.peakRedDelta + b.peakRedDelta) / 400f)
+                // Prefer horizontally tight, same-scanline, area-matched pairs (never reward huge cross-lane dx)
+                val alignPenalty = dy * 40.0f + dx * 12.0f
+                val sizePenalty = (areaRatio - 1.0f) * 0.45f
+                val rednessBonus = -((a.peakRedDelta + b.peakRedDelta) / 450f)
                 candidates.add(CandidatePair(leftIdx, rightIdx, dx, alignPenalty + sizePenalty + rednessBonus))
             }
         }
@@ -440,14 +466,25 @@ object NightTaillightDetector {
             val alreadyCovered = existingVehicleBoxes.any { veh ->
                 val inside = midX in (veh.x1 - 0.02f)..(veh.x2 + 0.02f) &&
                     tailY in (veh.y1 - 0.02f)..(veh.y2 + 0.02f)
-                inside || boxIoU(boxX1, boxY1, boxX2, boxY2, veh.x1, veh.y1, veh.x2, veh.y2) >= 0.18f
+                inside || boxIoU(boxX1, boxY1, boxX2, boxY2, veh.x1, veh.y1, veh.x2, veh.y2) >= 0.16f
             }
             if (alreadyCovered) continue
+
+            // Deduplicate against previously accepted taillight pairs (suppresses lower bumper-reflector duplicates on the same car)
+            val duplicateTaillightBox = results.any { prev ->
+                val horizOverlap = (min(boxX2, prev.x2) - max(boxX1, prev.x1)).coerceAtLeast(0f)
+                val minW = min(boxX2 - boxX1, prev.x2 - prev.x1).coerceAtLeast(1e-4f)
+                val maxH = max(boxY2 - boxY1, prev.y2 - prev.y1)
+                val vCenterDist = abs(((boxY1 + boxY2) * 0.5f) - ((prev.y1 + prev.y2) * 0.5f))
+                boxIoU(boxX1, boxY1, boxX2, boxY2, prev.x1, prev.y1, prev.x2, prev.y2) >= 0.15f ||
+                    ((horizOverlap / minW) >= 0.50f && vCenterDist <= maxH * 1.25f)
+            }
+            if (duplicateTaillightBox) continue
 
             results.add(
                 RawEntityObservation(
                     kind = TrackedEntityKind.CAR,
-                    conf = if (hasThirdBrakeLight) 0.46f else 0.42f,
+                    conf = if (hasThirdBrakeLight) 0.44f else 0.38f,
                     x1 = boxX1,
                     y1 = boxY1,
                     x2 = boxX2,

@@ -43,9 +43,9 @@ class NightVehicleEnhancerTest {
             assertTrue("DUSK_LIFT_LUT must be monotonic at $i", duskLut[i] >= duskLut[i - 1])
         }
 
-        // Dark car silhouette pixels (RGB 25..45) receive ~2x+ shadow lift at night
-        assertTrue("Expected >=2x lift for dark body v=25", nightLut[25] >= 55)
-        assertTrue("Expected strong lift for mid-dark body v=40", nightLut[40] >= 80)
+        // Dark car silhouette pixels (RGB 25..45) receive ~2x shadow lift at night
+        assertTrue("Expected ~2x lift for dark body v=25", nightLut[25] >= 48)
+        assertTrue("Expected strong lift for mid-dark body v=40", nightLut[40] >= 72)
         // Noise floor (<= 8) stays quiet
         assertTrue("Expected dark noise floor suppressed at v=6", nightLut[6] <= 3)
 
@@ -101,7 +101,7 @@ class NightVehicleEnhancerTest {
         assertEquals("Expected exactly 1 synthesized CAR from taillight pair + CHMSL", 1, dets.size)
         val car = dets.single()
         assertEquals(TrackedEntityKind.CAR, car.kind)
-        assertEquals("3rd brake light should boost confidence to 0.46", 0.46f, car.conf, 1e-4f)
+        assertEquals("3rd brake light should boost confidence to 0.44", 0.44f, car.conf, 1e-4f)
         assertTrue("Box x1=${car.x1} should hug left taillight", car.x1 in 0.36f..0.40f)
         assertTrue("Box x2=${car.x2} should hug right taillight", car.x2 in 0.43f..0.47f)
         assertTrue("Box y2=${car.y2} should project below taillights to road tire contact", car.y2 in 0.53f..0.60f)
@@ -177,5 +177,51 @@ class NightVehicleEnhancerTest {
             existingVehicleBoxes = listOf(existingCar),
         )
         assertTrue("Taillight pair already covered by EfficientDet car must be deduplicated", deduped.isEmpty())
+    }
+
+    @Test
+    fun nightTaillightDetectorPreventsCrossLanePhantomsBumperDuplicatesAndHoodGlare() {
+        val w = 320
+        val h = 320
+        val frame = IntArray(w * h) { packRgb(10, 12, 14) }
+        val crimson = packRgb(190, 35, 14)
+
+        // 1. Cross-lane phantom test (mirrors or_fp6.png):
+        // Distant horizon car at x=154, y=167 AND Sprinter van in right lane (x=176..204, y=158..188)
+        // with left taillight at x=180, y=167 and right taillight at x=199, y=168.
+        drawRect(frame, w, h, 152, 166, 155, 168, crimson)
+        drawRect(frame, w, h, 179, 165, 182, 170, crimson)
+        drawRect(frame, w, h, 198, 166, 201, 171, crimson)
+        val existingVan = EfficientDetRawDecoder.DecodedDetection(
+            classId = 5,
+            score = 0.55f,
+            x1 = 0.54f,
+            y1 = 0.49f,
+            x2 = 0.64f,
+            y2 = 0.59f,
+        )
+        val noPhantom = NightTaillightDetector.detect(
+            argb = frame,
+            width = w,
+            height = h,
+            roi = VisionRoi.FULL,
+            existingVehicleBoxes = listOf(existingVan),
+        )
+        assertTrue("Distant light must NEVER pair with an already-detected van's taillight", noPhantom.isEmpty())
+
+        // 2. Bumper-reflector duplicate suppression + ego hood reflection rejection (mirrors or_fp2.png):
+        val frame2 = IntArray(w * h) { packRgb(10, 12, 14) }
+        // Main taillights at y=182 (y_norm=0.569)
+        drawRect(frame2, w, h, 210, 180, 218, 185, crimson)
+        drawRect(frame2, w, h, 238, 181, 246, 186, crimson)
+        // Lower bumper reflectors of the exact same car at y=198 (y_norm=0.619)
+        drawRect(frame2, w, h, 212, 197, 217, 200, crimson)
+        drawRect(frame2, w, h, 239, 198, 244, 201, crimson)
+        // Ego hood reflection at bottom y=260 (y_norm=0.812 > SCAN_MAX_Y_FULL=0.74)
+        drawRect(frame2, w, h, 210, 258, 222, 263, crimson)
+        drawRect(frame2, w, h, 238, 258, 250, 263, crimson)
+
+        val singleCar = NightTaillightDetector.detect(frame2, w, h, VisionRoi.FULL, sourceAspectRatio = 800f / 480f)
+        assertEquals("Main taillights + lower reflectors + hood glare must yield exactly 1 CAR", 1, singleCar.size)
     }
 }

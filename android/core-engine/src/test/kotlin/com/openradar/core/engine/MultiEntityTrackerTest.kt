@@ -1,6 +1,7 @@
 package com.openradar.core.engine
 
 import com.openradar.core.engine.ar.ArCameraModel
+import com.openradar.core.engine.ar.CommaArLane
 import com.openradar.core.engine.ar.CommaArLead
 import com.openradar.core.engine.ar.CommaArSettings
 import com.openradar.core.engine.ar.CommaArTelemetry
@@ -289,5 +290,70 @@ class MultiEntityTrackerTest {
 
         assertEquals("Both close and 72m distant highway vehicles should be confirmed", 2, s6.confirmedCount)
         assertTrue("Expected confirmed track near 72 m", s6.entities.any { it.confirmed && it.xFwdM in 60.0..85.0 })
+    }
+
+    @Test
+    fun elevatedAndOffRoadHighwaySignsAreRejectedAndDuplicateVehicleBoxesDeduplicate() {
+        val tracker = MultiEntityTracker()
+        val settings = CommaArSettings()
+        val leftEdge = CommaArLane(
+            prob = 0.90,
+            pts = listOf(listOf(5.0, -3.8), listOf(30.0, -3.8), listOf(80.0, -3.8)),
+        )
+        val rightEdge = CommaArLane(
+            prob = 0.90,
+            pts = listOf(listOf(5.0, 5.2), listOf(30.0, 5.2), listOf(80.0, 5.2)),
+        )
+        val telemetry = CommaArTelemetry(
+            camWidth = camWidth,
+            camHeight = camHeight,
+            focalPx = 567.0,
+            camHeightM = camHeightM,
+            edges = listOf(leftEdge, rightEdge),
+        )
+
+        // 1. Highway road sign mounted 2.6 m up on a pole at 24 m ahead, 8.5 m right (outside right road edge + elevated)
+        val signBottom = camera.projectToCameraPixel(24.0, 8.5, camHeightM - 2.2)!!
+        val signTop = camera.projectToCameraPixel(24.0, 8.5, camHeightM - 3.6)!!
+        val signLeft = camera.projectToCameraPixel(24.0, 7.8, camHeightM - 2.2)!!
+        val signRight = camera.projectToCameraPixel(24.0, 9.2, camHeightM - 2.2)!!
+        val elevatedSignObs = RawEntityObservation(
+            kind = TrackedEntityKind.CAR,
+            conf = 0.42f,
+            x1 = (minOf(signLeft.u, signRight.u) / camWidth).toFloat().coerceIn(0f, 1f),
+            y1 = (signTop.v / camHeight).toFloat().coerceIn(0f, 1f),
+            x2 = (maxOf(signLeft.u, signRight.u) / camWidth).toFloat().coerceIn(0f, 1f),
+            y2 = (signBottom.v / camHeight).toFloat().coerceIn(0f, 1f),
+        )
+
+        // 2. Ground-level sign/reflector at 30 m ahead, 8.2 m right (3.0 m outside rightEdge=5.2 -> outside shoulder!)
+        val offRoadSignObs = synthObs(TrackedEntityKind.CAR, xFwdM = 30.0, yRightM = 8.2, conf = 0.42f)
+
+        val rejectedSnap = tracker.update(
+            observations = listOf(elevatedSignObs, offRoadSignObs),
+            camera = camera,
+            telemetry = telemetry,
+            vEgoMps = 34.0,
+            settings = settings,
+            nowMs = 1_000L,
+        )
+        assertEquals("Elevated and off-road shoulder highway signs must be rejected", 0, rejectedSnap.entities.size)
+
+        // 3. Real highway car inside right lane (yRight = 3.5 m <= rightEdge 5.2 m) with two slightly shifted boxes
+        val realCarA = synthObs(TrackedEntityKind.CAR, xFwdM = 38.0, yRightM = 3.5, conf = 0.55f)
+        val realCarB = realCarA.copy(
+            conf = 0.38f,
+            y1 = (realCarA.y1 + 0.01f).coerceAtMost(0.95f),
+            y2 = (realCarA.y2 + 0.01f).coerceAtMost(0.98f),
+        )
+        val snapCar = tracker.update(
+            observations = listOf(realCarA, realCarB),
+            camera = camera,
+            telemetry = telemetry,
+            vEgoMps = 34.0,
+            settings = settings,
+            nowMs = 1_250L,
+        )
+        assertEquals("Overlapping boxes on the same real highway car must deduplicate to 1 track", 1, snapCar.entities.size)
     }
 }

@@ -741,10 +741,28 @@ class TboxVisionEngine(
                     decodedList.map { roi.mapDetectionToFullFrame(it) }
                 }
 
-                val vehicleDetections = mappedList.filter { det ->
-                    det.score >= MIN_VEHICLE_DET_SCORE &&
-                        (det.classId == COCO_CAR || det.classId == COCO_TRUCK ||
-                            det.classId == COCO_BUS || det.classId == COCO_MOTORCYCLE)
+                val vehicleScoreFloor = if (nightLiftLut != null) {
+                    MIN_VEHICLE_DET_SCORE_NIGHT
+                } else {
+                    MIN_VEHICLE_DET_SCORE_DAY
+                }
+                val rawVehiclesSorted = mappedList
+                    .filter { det ->
+                        det.score >= vehicleScoreFloor &&
+                            (det.classId == COCO_CAR || det.classId == COCO_TRUCK ||
+                                det.classId == COCO_BUS || det.classId == COCO_MOTORCYCLE)
+                    }
+                    .sortedByDescending { it.score }
+
+                // Cross-class motor-vehicle NMS (prevents a single SUV/van scored as both CAR and TRUCK/BUS from double-boxing)
+                val vehicleDetections = ArrayList<EfficientDetRawDecoder.DecodedDetection>(rawVehiclesSorted.size)
+                for (cand in rawVehiclesSorted) {
+                    val suppressed = vehicleDetections.any { prev ->
+                        detBoxIoU(prev, cand) >= 0.35f
+                    }
+                    if (!suppressed) {
+                        vehicleDetections.add(cand)
+                    }
                 }
                 detectedVehiclesForDedup = vehicleDetections
 
@@ -791,12 +809,18 @@ class TboxVisionEngine(
                         }
 
                         COCO_CAR, COCO_MOTORCYCLE, COCO_BUS, COCO_TRUCK -> {
-                            // Long-range multi-entity 3D tracking + Radar/Vision BSD correlation:
-                            // Accepts distant highway vehicles down to 0.25 score / 0.00020 area (multi-frame tracker
-                            // filters single-frame noise cleanly via 3-frame confirmation below 0.40).
-                            val boxArea = ((x2 - x1).coerceAtLeast(0f) * (y2 - y1).coerceAtLeast(0f))
-                            if (score >= MIN_VEHICLE_DET_SCORE && y2 >= 0.28f && y1 < 0.86f && boxArea >= 0.00020f) {
-                                if (score >= 0.30f && boxArea >= 0.0020f) {
+                            // Skip detections suppressed by cross-class motor-vehicle NMS
+                            if (det !in vehicleDetections) continue
+                            // Road-sign & overhead-gantry immunity:
+                            // - Real vehicles sit at/below the road horizon (y2 >= 0.46, y1 < 0.86)
+                            // - Reject narrow vertical speed/mile signs (visualAspect < 0.60) and ultra-wide gantry signs (> 3.2)
+                            val bw = (x2 - x1).coerceAtLeast(0f)
+                            val bh = (y2 - y1).coerceAtLeast(0f)
+                            val boxArea = bw * bh
+                            val visualAspect = if (bh > 1e-4f) (bw * sourceAspectRatio) / bh else 0f
+                            val plausibleAspect = clsId == COCO_MOTORCYCLE || visualAspect in 0.60f..3.2f
+                            if (score >= vehicleScoreFloor && y2 >= 0.46f && y1 < 0.86f && boxArea >= 0.00022f && plausibleAspect) {
+                                if (score >= 0.34f && boxArea >= 0.0020f) {
                                     nearbyVehicleCount++
                                     if (boxArea > closestVehicleArea) {
                                         closestVehicleArea = boxArea
@@ -1222,6 +1246,24 @@ class TboxVisionEngine(
         }
     }
 
+    private fun detBoxIoU(
+        a: EfficientDetRawDecoder.DecodedDetection,
+        b: EfficientDetRawDecoder.DecodedDetection,
+    ): Float {
+        val ix1 = max(a.x1, b.x1)
+        val iy1 = max(a.y1, b.y1)
+        val ix2 = min(a.x2, b.x2)
+        val iy2 = min(a.y2, b.y2)
+        val iw = (ix2 - ix1).coerceAtLeast(0f)
+        val ih = (iy2 - iy1).coerceAtLeast(0f)
+        val inter = iw * ih
+        if (inter <= 0f) return 0f
+        val areaA = (a.x2 - a.x1).coerceAtLeast(0f) * (a.y2 - a.y1).coerceAtLeast(0f)
+        val areaB = (b.x2 - b.x1).coerceAtLeast(0f) * (b.y2 - b.y1).coerceAtLeast(0f)
+        val union = areaA + areaB - inter
+        return if (union > 1e-6f) inter / union else 0f
+    }
+
     private fun estimateMeanLuma(argb: IntArray): Int {
         if (argb.isEmpty()) return 0
         val step = (argb.size / 64).coerceAtLeast(1)
@@ -1252,8 +1294,9 @@ class TboxVisionEngine(
         private const val TAG = "TboxVisionEngine"
         private const val MODEL_ASSET_PATH = "models/efficientdet_lite0.tflite"
         const val MODEL_INPUT_SIZE = 320
-        private const val MIN_DET_SCORE = 0.25f
-        private const val MIN_VEHICLE_DET_SCORE = 0.25f
+        private const val MIN_DET_SCORE = 0.30f
+        private const val MIN_VEHICLE_DET_SCORE_DAY = 0.31f
+        private const val MIN_VEHICLE_DET_SCORE_NIGHT = 0.34f
         private const val NNAPI_ZERO_FAILOVER_FRAMES = 8
         private const val NNAPI_LOW_CEILING_RECHECK_FRAMES = 15
         private const val NNAPI_PARITY_MAX_DIFF = 0.12f

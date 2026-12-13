@@ -274,6 +274,8 @@ class MultiEntityTracker {
         val camHeightM = telemetry?.camHeightM?.takeIf { it.isFinite() && it > 0.4 }
             ?: ArSceneBuilder.DEFAULT_CAM_HEIGHT_M
         val leads = telemetry?.leads.orEmpty().filter { it.prob >= 0.45 && it.dRel in 2.0..115.0 }
+        val (leftRoadEdgePts, rightRoadEdgePts) = extractRoadEdgeBounds(telemetry)
+        val safeVEgo = vEgoMps.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
 
         // 1. Predict all existing tracks forward by dtSec
         for (tr in tracks) {
@@ -287,8 +289,10 @@ class MultiEntityTracker {
                 obs = obs,
                 camera = camera,
                 camHeightM = camHeightM,
-                vEgoMps = vEgoMps.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
+                vEgoMps = safeVEgo,
                 leads = leads,
+                leftRoadEdgePts = leftRoadEdgePts,
+                rightRoadEdgePts = rightRoadEdgePts,
                 viewportForCroppedInput = viewportForCroppedInput,
             )?.let { projected.add(it) }
         }
@@ -388,20 +392,65 @@ class MultiEntityTracker {
             }
         }
 
+        // 5b. Deduplicate overlapping compatible motor-vehicle tracks (prevents double-boxing a single car
+        // when alternating full-frame EfficientDet and taillight-pair passes spawn slightly shifted tracks)
+        if (tracks.size >= 2) {
+            val dropIds = HashSet<Int>()
+            for (i in 0 until tracks.size) {
+                val a = tracks[i]
+                if (a.id in dropIds || !a.kind.isMotorVehicle) continue
+                for (j in (i + 1) until tracks.size) {
+                    val b = tracks[j]
+                    if (b.id in dropIds || !b.kind.isMotorVehicle || !a.kind.isCompatibleWith(b.kind)) continue
+                    val iou = boxIoU(a.x1, a.y1, a.x2, a.y2, b.x1, b.y1, b.x2, b.y2)
+                    val acx = (a.x1 + a.x2) * 0.5f; val acy = (a.y1 + a.y2) * 0.5f
+                    val bcx = (b.x1 + b.x2) * 0.5f; val bcy = (b.y1 + b.y2) * 0.5f
+                    val nested = (acx in b.x1..b.x2 && acy in b.y1..b.y2) ||
+                        (bcx in a.x1..a.x2 && bcy in a.y1..a.y2)
+                    val minX = min(a.x, b.x)
+                    val close3d = abs(a.x - b.x) <= max(4.5, minX * 0.20) && abs(a.y - b.y) <= 1.65
+                    if (iou >= 0.25 || nested || close3d) {
+                        val keepA = when {
+                            a.radarAnchored != b.radarAnchored -> a.radarAnchored
+                            a.ageFrames != b.ageFrames -> a.ageFrames > b.ageFrames
+                            else -> a.conf >= b.conf
+                        }
+                        dropIds.add(if (keepA) b.id else a.id)
+                        if (!keepA) break
+                    }
+                }
+            }
+            if (dropIds.isNotEmpty()) {
+                tracks.removeAll { it.id in dropIds }
+            }
+        }
+
         // 6. Build ego future path spline lookup yEgo(xFwd) from Comma Four telemetry
         val egoPathPts = extractEgoPathPoints(telemetry)
         val minAssistSpeedMps = settings.leadAssistMinSpeedMph.coerceIn(5, 60) * TboxTacticalSynthesizer.MPH_TO_MPS
-        val safeVEgo = vEgoMps.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
 
         // 7. Evaluate 2.5s predicted trajectory & ego-path intersection for every track
         val results = ArrayList<TrackedEntityState>(tracks.size)
         var bestAlert: PathIntersectAlert? = null
 
         for (tr in tracks) {
-            val confirmed = tr.ageFrames >= MIN_CONFIRMED_FRAMES ||
-                (tr.radarAnchored && tr.ageFrames >= 2) ||
-                (tr.kind.isMotorVehicle && tr.conf >= 0.40f && tr.ageFrames >= 2) ||
-                (tr.conf >= 0.48f && tr.ageFrames >= 2)
+            // Suppress highway-speed stationary off-lane road-sign clutter (never suppresses radar leads or in-lane stopped cars)
+            val yPathAtTrack = sampleEgoPathY(egoPathPts, tr.x)
+            val latFromEgoLane = abs(tr.y - yPathAtTrack)
+            val worldSpeedX = abs(safeVEgo + tr.vx)
+            val stationaryOffLaneClutter = safeVEgo >= 15.0 &&
+                !tr.radarAnchored &&
+                tr.kind.isMotorVehicle &&
+                tr.ageFrames >= 3 &&
+                tr.conf < 0.58f &&
+                latFromEgoLane >= 4.2 &&
+                worldSpeedX <= 3.5
+
+            val confirmed = !stationaryOffLaneClutter && (
+                tr.ageFrames >= MIN_CONFIRMED_FRAMES ||
+                    (tr.radarAnchored && tr.ageFrames >= 2) ||
+                    (tr.conf >= 0.46f && tr.ageFrames >= 2)
+                )
             val predictedPath = if (confirmed || tr.radarAnchored) {
                 buildPredictedWorldPath(
                     x0 = tr.x,
@@ -521,6 +570,8 @@ class MultiEntityTracker {
         camHeightM: Double,
         vEgoMps: Double,
         leads: List<CommaArLead>,
+        leftRoadEdgePts: List<Pair<Double, Double>>,
+        rightRoadEdgePts: List<Pair<Double, Double>>,
         viewportForCroppedInput: ArViewport?,
     ): ProjectedObservation? {
         val uCenterNorm = ((obs.x1 + obs.x2) * 0.5).coerceIn(0.01, 0.99)
@@ -546,12 +597,24 @@ class MultiEntityTracker {
         val xWidthRaw = (camera.focalPx * obs.kind.nominalWidthM) / boxWidthCamPx
         val xWidth = xWidthRaw.takeIf { it.isFinite() && it in 2.0..120.0 }
 
+        // Ground-plane elevation & perspective consistency check for motor vehicles:
+        // Pole-mounted road signs sit 2-3.5m above the asphalt (groundPt == null or g >> xWidth),
+        // and cross-lane phantom taillight pairs span huge width near the horizon (g >> xWidth).
+        if (obs.kind.isMotorVehicle) {
+            if (groundPt == null) return null
+            if (xWidth != null) {
+                val ratio = groundPt.xFwd / xWidth
+                if (ratio > MAX_GROUND_TO_WIDTH_RATIO || ratio < MIN_GROUND_TO_WIDTH_RATIO) {
+                    return null
+                }
+            }
+        }
+
         val rawX: Double = when {
             groundPt != null && xWidth != null -> {
                 val g = groundPt.xFwd
                 // Trust ground plane more up close (<=18m), blend width prior more at distance (>35m)
                 val wGround = (0.78 - ((g - 15.0) / 55.0).coerceIn(0.0, 0.36))
-                // Guard against extreme single-cue outliers (e.g., partial occlusion clipping width)
                 val ratio = g / xWidth
                 if (ratio in 0.45..2.20) {
                     wGround * g + (1.0 - wGround) * xWidth
@@ -596,6 +659,23 @@ class MultiEntityTracker {
                         bestLeadScore = sc
                         matchedLead = lead
                     }
+                }
+            }
+        }
+
+        // Comma 3D Road-Edge Corridor Filter (active while cruising >= 18 mph):
+        // Highway road signs sit 2.5-6m outside the paved road edges; real traffic & shoulder cars sit inside +1.85m.
+        if (matchedLead == null && obs.kind.isMotorVehicle && vEgoMps >= ROAD_EDGE_FILTER_MIN_SPEED_MPS) {
+            if (leftRoadEdgePts.size >= 2 && scaledX <= leftRoadEdgePts.last().first + 15.0) {
+                val yLeftEdge = sampleEgoPathY(leftRoadEdgePts, scaledX)
+                if (scaledY < yLeftEdge - ROAD_EDGE_SHOULDER_MARGIN_M) {
+                    return null
+                }
+            }
+            if (rightRoadEdgePts.size >= 2 && scaledX <= rightRoadEdgePts.last().first + 15.0) {
+                val yRightEdge = sampleEgoPathY(rightRoadEdgePts, scaledX)
+                if (scaledY > yRightEdge + ROAD_EDGE_SHOULDER_MARGIN_M) {
+                    return null
                 }
             }
         }
@@ -882,6 +962,32 @@ class MultiEntityTracker {
         )
     }
 
+    private fun extractRoadEdgeBounds(telemetry: CommaArTelemetry?): Pair<List<Pair<Double, Double>>, List<Pair<Double, Double>>> {
+        val edges = telemetry?.edges.orEmpty()
+        if (edges.isEmpty()) return emptyList<Pair<Double, Double>>() to emptyList()
+        var leftPts: List<Pair<Double, Double>> = emptyList()
+        var rightPts: List<Pair<Double, Double>> = emptyList()
+        for (edge in edges) {
+            if (!edge.prob.isFinite() || edge.prob < ROAD_EDGE_MIN_PROB || edge.pts.size < 2) continue
+            val parsed = ArrayList<Pair<Double, Double>>(edge.pts.size)
+            var ySum = 0.0
+            for (p in edge.pts) {
+                if (p.size >= 2 && p[0].isFinite() && p[1].isFinite() && p[0] >= 0.5) {
+                    parsed.add(p[0] to p[1])
+                    ySum += p[1]
+                }
+            }
+            if (parsed.size < 2) continue
+            val meanY = ySum / parsed.size
+            if (meanY < -0.5 && leftPts.isEmpty()) {
+                leftPts = parsed
+            } else if (meanY > 0.5 && rightPts.isEmpty()) {
+                rightPts = parsed
+            }
+        }
+        return leftPts to rightPts
+    }
+
     private fun extractEgoPathPoints(telemetry: CommaArTelemetry?): List<Pair<Double, Double>> {
         val raw = telemetry?.path.orEmpty()
         if (raw.size < 2) return emptyList()
@@ -938,6 +1044,11 @@ class MultiEntityTracker {
         private const val EGO_HALF_WIDTH_M = 1.05
         private const val MAX_PEDESTRIAN_PHYSICAL_WIDTH_M = 1.45
         private const val MAX_PEDESTRIAN_WORLD_SPEED_MPS = 6.5 // ~14.5 mph
+        private const val MAX_GROUND_TO_WIDTH_RATIO = 2.45
+        private const val MIN_GROUND_TO_WIDTH_RATIO = 0.34
+        private const val ROAD_EDGE_FILTER_MIN_SPEED_MPS = 8.0 // ~18 mph (preserves parking lots & driveways)
+        private const val ROAD_EDGE_MIN_PROB = 0.35
+        private const val ROAD_EDGE_SHOULDER_MARGIN_M = 1.85
         private const val PATH_STEP_SEC = 0.25
         private const val PATH_STEPS = 10 // 2.5 seconds horizon
     }
