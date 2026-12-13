@@ -34,6 +34,15 @@ object SignOcrToneMapper {
 
     const val NIGHT_MEAN_LUMA_THRESHOLD = 58
     const val GLARE_PASS_MIN_MAX_LUMA = 120
+    const val BRIGHT_HEADLIGHT_SIGN_MAX_LUMA = 185
+
+    data class BrightSignCrop(
+        val x0: Int,
+        val y0: Int,
+        val width: Int,
+        val height: Int,
+        val peakLuma: Int,
+    )
 
     /**
      * Daylight studio-range contrast stretch (`14..240 -> 0..255`).
@@ -77,12 +86,16 @@ object SignOcrToneMapper {
     /**
      * Selects the optimal tone-mapping pass for the current ROI slot:
      * - Daylight frames always use [ToneMode.DAYLIGHT].
-     * - Night frames alternate [ToneMode.NIGHT_SHADOW_LIFT] and [ToneMode.NIGHT_GLARE_RECOVERY]
-     *   (slots 1 and every other left-side scan run glare recovery ONLY when bright specular/sign
-     *   pixels `maxLuma >= 120` actually exist in the ROI; pitch-dark frames stay in shadow lift).
+     * - When headlights hit a bright retroreflective sign (`maxLuma >= 185`), alternate
+     *   [ToneMode.NIGHT_GLARE_RECOVERY] every other slot (50% cadence) so black numerals don't
+     *   get washed out by shadow lift during a brief 78 mph sign pass.
+     * - Moderate night frames (`120..184`) keep 25% glare recovery and 75% shadow lift.
      */
     fun selectMode(stats: LumaStats, slotIndex: Int): ToneMode {
         if (!stats.isNightScene) return ToneMode.DAYLIGHT
+        if (stats.maxLuma >= BRIGHT_HEADLIGHT_SIGN_MAX_LUMA) {
+            return if ((slotIndex and 1) == 1) ToneMode.NIGHT_GLARE_RECOVERY else ToneMode.NIGHT_SHADOW_LIFT
+        }
         val isGlareSlot = when (slotIndex and 3) {
             1 -> true
             3 -> ((slotIndex ushr 2) and 1) == 1
@@ -93,6 +106,94 @@ object SignOcrToneMapper {
         } else {
             ToneMode.NIGHT_SHADOW_LIFT
         }
+    }
+
+    /**
+     * Locates the strongest bright retroreflective sign candidate inside a night sign ROI so
+     * [TboxVisionEngine] can crop and 2x-upscale the sign into ML Kit's readable glyph height (>=16 px).
+     * Ignores center-lane oncoming headlights and bottom road reflections.
+     */
+    fun findBrightSignCrop(
+        argb: IntArray,
+        width: Int,
+        height: Int,
+        stats: LumaStats,
+        scanLeftSide: Boolean,
+        overrideBrightThresh: Int? = null,
+    ): BrightSignCrop? {
+        if (!stats.isNightScene || stats.maxLuma < 105 || width < 96 || height < 64) return null
+        val cellW = 16
+        val cellH = 16
+        val cols = width / cellW
+        val rows = height / cellH
+        if (cols < 4 || rows < 3) return null
+
+        val brightThresh = overrideBrightThresh ?: maxOf(95, (stats.p95Luma + 35).coerceAtMost(175))
+        // Skip inner lane headlights and very bottom bumper/road edge
+        val cMin = if (scanLeftSide) 0 else (cols * 0.18f).toInt().coerceAtLeast(1)
+        val cMax = if (scanLeftSide) (cols * 0.82f).toInt().coerceAtMost(cols - 1) else (cols - 1)
+        val rMin = 0
+        val rMax = (rows * 0.85f).toInt().coerceIn(1, rows - 1)
+
+        var bestScore = 0
+        var bestC = -1
+        var bestR = -1
+        var bestPeak = 0
+
+        for (r in rMin..rMax) {
+            for (c in cMin..cMax) {
+                var hits = 0
+                var peak = 0
+                val y0 = r * cellH
+                val x0 = c * cellW
+                var py = y0
+                while (py < y0 + cellH) {
+                    val rowOff = py * width
+                    var px = x0
+                    while (px < x0 + cellW) {
+                        val idx = rowOff + px
+                        if (idx < argb.size) {
+                            val rgb = argb[idx]
+                            val red = (rgb ushr 16) and 0xFF
+                            val grn = (rgb ushr 8) and 0xFF
+                            val blu = rgb and 0xFF
+                            val y = ((77 * red + 150 * grn + 29 * blu) ushr 8)
+                            if (y >= brightThresh) {
+                                hits++
+                                if (y > peak) peak = y
+                            }
+                        }
+                        px += 2
+                    }
+                    py += 2
+                }
+                if (hits >= 3) {
+                    val score = hits * peak
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestC = c
+                        bestR = r
+                        bestPeak = peak
+                    }
+                }
+            }
+        }
+        if (bestC < 0 || bestR < 0) return null
+
+        // Build a generous padded crop (~160x160 px around the bright sign) ready for 2x upscaling
+        val cx = bestC * cellW + cellW / 2
+        val cy = bestR * cellH + cellH / 2
+        val cropW = (width * 0.34f).toInt().coerceIn(128, minOf(260, width))
+        val cropH = (height * 0.52f).toInt().coerceIn(112, minOf(220, height))
+        val x0 = (cx - cropW / 2).coerceIn(0, (width - cropW).coerceAtLeast(0))
+        val y0 = (cy - cropH / 2).coerceIn(0, (height - cropH).coerceAtLeast(0))
+        return BrightSignCrop(
+            x0 = x0,
+            y0 = y0,
+            width = cropW.coerceAtMost(width - x0),
+            height = cropH.coerceAtMost(height - y0),
+            peakLuma = bestPeak,
+        )
     }
 
     fun lutFor(mode: ToneMode): IntArray = when (mode) {
@@ -138,6 +239,28 @@ object SignOcrToneMapper {
     }
 
     /**
+     * Applies the chosen [mode] grayscale LUT in-place to an ARGB pixel buffer when [LumaStats]
+     * has already been computed (avoids scanning the frame twice when combining with [findBrightSignCrop]).
+     */
+    fun applyLutInPlace(
+        argb: IntArray,
+        width: Int,
+        height: Int,
+        mode: ToneMode,
+    ) {
+        val lut = lutFor(mode)
+        val total = (width * height).coerceAtMost(argb.size)
+        for (i in 0 until total) {
+            val px = argb[i]
+            val r = (px ushr 16) and 0xFF
+            val g = (px ushr 8) and 0xFF
+            val b = px and 0xFF
+            val luma = ((77 * r + 150 * g + 29 * b) ushr 8).coerceIn(0, 255)
+            argb[i] = lut[luma]
+        }
+    }
+
+    /**
      * Applies the selected night/day grayscale LUT in-place to an ARGB pixel buffer.
      * Returns `(stats, mode)` for diagnostic telemetry.
      */
@@ -149,16 +272,7 @@ object SignOcrToneMapper {
     ): Pair<LumaStats, ToneMode> {
         val stats = analyzeArgbLuma(argb, width, height)
         val mode = selectMode(stats, slotIndex)
-        val lut = lutFor(mode)
-        val total = (width * height).coerceAtMost(argb.size)
-        for (i in 0 until total) {
-            val px = argb[i]
-            val r = (px ushr 16) and 0xFF
-            val g = (px ushr 8) and 0xFF
-            val b = px and 0xFF
-            val luma = ((77 * r + 150 * g + 29 * b) ushr 8).coerceIn(0, 255)
-            argb[i] = lut[luma]
-        }
+        applyLutInPlace(argb, width, height, mode)
         return stats to mode
     }
 

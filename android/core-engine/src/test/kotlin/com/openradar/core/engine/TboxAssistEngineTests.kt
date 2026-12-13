@@ -255,6 +255,53 @@ class TboxAssistEngineTests {
             }
         }
         assertTrue("Right-shoulder flashing blue cruiser at outer edge must trigger emergencyVehicle", shoulderBlueTriggered)
+
+        // 8. Overhead dark-sky / gantry sign top (above road horizon y < 0.42) flashing blue/cyan -> MUST NEVER trigger
+        val det8 = EmergencyStrobeDetector()
+        for (i in 0 until 10) {
+            val px = IntArray(w * h) { rgb(10, 12, 16) }
+            if (i % 2 == 0) {
+                for (y in 28..45) { // y/h = 0.23..0.375 (dark sky & overhead highway gantry sign tops)
+                    for (x in 80..98) {
+                        px[y * w + x] = rgb(30, 100, 255)
+                    }
+                }
+            }
+            val res = det8.analyzeArgb(px, w, h, nowMs = 1_000L + i * 100L)
+            assertFalse("Overhead dark-sky / gantry sign edge above horizon must never trigger emergency", res.emergencyVehicle)
+        }
+
+        // 9. Static blue windshield reflection vibrating +/-2 px across vertical grid cell boundary -> MUST NEVER trigger
+        val det9 = EmergencyStrobeDetector()
+        for (i in 0 until 12) {
+            val px = IntArray(w * h) { rgb(10, 12, 16) }
+            val yBase = if (i % 2 == 0) 64 else 68 // Oscillates across cell row boundary at y=67
+            for (y in yBase..(yBase + 2)) {
+                for (x in 133..135) { // Right-edge windshield LED reflection (~84% x)
+                    px[y * w + x] = rgb(25, 85, 255)
+                }
+            }
+            val res = det9.analyzeArgb(px, w, h, nowMs = 1_000L + i * 100L)
+            assertFalse("Static blue windshield reflection vibrating across cell boundary must never trigger emergency", res.emergencyVehicle)
+        }
+
+        // 10. Mixed-resolution alternating 320x320 and 160x90 frames on a static blue dot -> auto-resets, MUST NEVER trigger
+        val det10 = EmergencyStrobeDetector()
+        for (i in 0 until 12) {
+            val fw = if (i % 2 == 0) 320 else 160
+            val fh = if (i % 2 == 0) 320 else 90
+            val px = IntArray(fw * fh) { rgb(10, 12, 16) }
+            // Paint static blue dot only on 320x320 frames (simulating sub-pixel resolution aliasing)
+            if (i % 2 == 0) {
+                for (y in 180..198) {
+                    for (x in 260..278) {
+                        px[y * fw + x] = rgb(20, 80, 255)
+                    }
+                }
+            }
+            val res = det10.analyzeArgb(px, fw, fh, nowMs = 1_000L + i * 100L)
+            assertFalse("Mixed-resolution frames must auto-reset history and never synthesize false strobe", res.emergencyVehicle)
+        }
     }
 
     @Test
@@ -294,6 +341,21 @@ class TboxAssistEngineTests {
         assertNotNull("3-line night OCR sign must parse 70 cleanly", nightSplit)
         assertEquals(70, nightSplit!!.speedMph)
         assertTrue("Full 3-line SPEED/LIMIT/70 must confirm in a single crisp frame", nightSplit.confidence >= 0.88f)
+
+        // Glare-degraded single-header inline read ("LIMIT 70" / "SPEED 70") parses at 0.82f (2-frame confirm)
+        // while split-block non-car plaques ("MINIMUM" + "SPEED 40", "TRUCKS" + "LIMIT 65") stay rejected!
+        val partialLimit = SpeedLimitSignOcrParser.parse(listOf("LIMIT 70"))
+        assertNotNull("Glare-degraded 'LIMIT 70' must parse", partialLimit)
+        assertEquals(70, partialLimit!!.speedMph)
+        assertEquals(0.82f, partialLimit.confidence, 0.01f)
+        assertNull("Split-block MINIMUM + SPEED 40 must be rejected", SpeedLimitSignOcrParser.parse(listOf("MINIMUM", "SPEED 40")))
+        assertNull("Split-block TRUCKS + LIMIT 65 must be rejected", SpeedLimitSignOcrParser.parse(listOf("TRUCKS", "LIMIT 65")))
+
+        val partialFilter = SpeedSignTemporalFilter()
+        assertNull("1st partial-header frame requires confirmation", partialFilter.update(partialLimit, nowMs = 5_000L))
+        val confirmedPartial = partialFilter.update(partialLimit, nowMs = 5_400L)
+        assertNotNull("2nd matching partial-header frame must confirm", confirmedPartial)
+        assertEquals(70, confirmedPartial!!.speedMph)
 
         // Verify 3-minute interstate sign hold
         val held = filter.update(null, nowMs = 1_000L + 120_000L)

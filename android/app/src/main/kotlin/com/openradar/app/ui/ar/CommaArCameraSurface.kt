@@ -138,6 +138,7 @@ fun CommaArCameraSurface(
     multiEntityState: MultiEntityTrackingSnapshot = MultiEntityTrackingSnapshot(),
     thermalState: TboxThermalState = TboxThermalState(),
     onVisionBitmapSample: ((Bitmap, Float, Float, Boolean) -> Unit)? = null,
+    onVisionStrobeBitmap: ((Bitmap) -> Unit)? = null,
     onVisionSignOcrBitmap: ((Bitmap) -> Unit)? = null,
     syncedTelemetryProvider: () -> com.openradar.core.engine.ar.CommaArTelemetry?,
     onAttachSurface: (Surface?) -> Unit,
@@ -153,11 +154,14 @@ fun CommaArCameraSurface(
     val latestAttach by rememberUpdatedState(onAttachSurface)
     val latestVisionEnabled by rememberUpdatedState(arSettings.tboxVisionEnabled)
     val latestMultiEntityEnabled by rememberUpdatedState(arSettings.visionMultiEntityTrackingEnabled)
+    val latestEmergencyLightsEnabled by rememberUpdatedState(arSettings.visionEmergencyLightsEnabled)
     val latestSignOcrEnabled by rememberUpdatedState(arSettings.visionSpeedSignOcrEnabled)
     val latestThermalState by rememberUpdatedState(thermalState)
     val latestVisionSampler by rememberUpdatedState(onVisionBitmapSample)
+    val latestStrobeSampler by rememberUpdatedState(onVisionStrobeBitmap)
     val latestSignOcrSampler by rememberUpdatedState(onVisionSignOcrBitmap)
     val lastVisionSampleMs = remember { longArrayOf(0L) }
+    val lastStrobeSampleMs = remember { longArrayOf(0L) }
     val lastSignOcrSampleMs = remember { longArrayOf(0L) }
     val visionFrameSlot = remember { intArrayOf(0) }
     val density = LocalDensity.current.density
@@ -247,6 +251,20 @@ fun CommaArCameraSurface(
                             if (!latestVisionEnabled) return
                             val now = SystemClock.elapsedRealtime()
                             val thermal = latestThermalState
+                            // Dedicated ~10 FPS uniform 160x90 strobe feed (matches headless CommaArClient so
+                            // AR mode never interleaves 320x320 and 160x90 frames or aliases 2-4 Hz lightbars).
+                            val strobeSampler = latestStrobeSampler
+                            if (strobeSampler != null &&
+                                latestEmergencyLightsEnabled &&
+                                now - lastStrobeSampleMs[0] >= 100L
+                            ) {
+                                lastStrobeSampleMs[0] = now
+                                val sBmp = runCatching { this@apply.getBitmap(160, 90) }.getOrNull()
+                                if (sBmp != null) {
+                                    strobeSampler(sBmp)
+                                    if (!sBmp.isRecycled) sBmp.recycle()
+                                }
+                            }
                             val sampler = latestVisionSampler
                             if (sampler != null && now - lastVisionSampleMs[0] >= thermal.targetVisionIntervalMs) {
                                 lastVisionSampleMs[0] = now
@@ -271,8 +289,10 @@ fun CommaArCameraSurface(
                                 now - lastSignOcrSampleMs[0] >= thermal.targetOcrIntervalMs
                             ) {
                                 lastSignOcrSampleMs[0] = now
-                                val w = this@apply.width.coerceIn(320, 800)
-                                val h = this@apply.height.coerceIn(240, 480)
+                                // Capture at native stream resolution (1344x760) instead of downscaled 800x480 screen size
+                                // so distant highway speed-limit signs retain ~2.8x more pixels for night OCR.
+                                val w = videoW.coerceIn(640, 1344)
+                                val h = videoH.coerceIn(360, 760)
                                 val hiBmp = runCatching { this@apply.getBitmap(w, h) }.getOrNull()
                                 if (hiBmp != null) {
                                     ocrSampler(hiBmp)

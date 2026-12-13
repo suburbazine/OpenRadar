@@ -54,13 +54,55 @@ class SignOcrToneMapperTests {
             assertEquals(ToneMode.NIGHT_SHADOW_LIFT, SignOcrToneMapper.selectMode(pitchDark, slot))
         }
 
-        // Night highway with bright headlight-lit sign (max >= 120) alternates shadow-lift and glare-recovery
+        // Moderate night frame (120..184) keeps 25% glare recovery / 75% shadow lift
+        val moderateNight = LumaStats(meanLuma = 24, p95Luma = 65, maxLuma = 150)
+        assertEquals(ToneMode.NIGHT_SHADOW_LIFT, SignOcrToneMapper.selectMode(moderateNight, 0))
+        assertEquals(ToneMode.NIGHT_GLARE_RECOVERY, SignOcrToneMapper.selectMode(moderateNight, 1))
+        assertEquals(ToneMode.NIGHT_SHADOW_LIFT, SignOcrToneMapper.selectMode(moderateNight, 2))
+        assertEquals(ToneMode.NIGHT_SHADOW_LIFT, SignOcrToneMapper.selectMode(moderateNight, 3))
+        assertEquals(ToneMode.NIGHT_GLARE_RECOVERY, SignOcrToneMapper.selectMode(moderateNight, 7))
+
+        // Bright headlight-illuminated sign (max >= 185) alternates 50% glare recovery on every odd slot
         val nightWithBrightSign = LumaStats(meanLuma = 24, p95Luma = 70, maxLuma = 225)
         assertEquals(ToneMode.NIGHT_SHADOW_LIFT, SignOcrToneMapper.selectMode(nightWithBrightSign, 0))
         assertEquals(ToneMode.NIGHT_GLARE_RECOVERY, SignOcrToneMapper.selectMode(nightWithBrightSign, 1))
         assertEquals(ToneMode.NIGHT_SHADOW_LIFT, SignOcrToneMapper.selectMode(nightWithBrightSign, 2))
-        assertEquals(ToneMode.NIGHT_SHADOW_LIFT, SignOcrToneMapper.selectMode(nightWithBrightSign, 3))
+        assertEquals(ToneMode.NIGHT_GLARE_RECOVERY, SignOcrToneMapper.selectMode(nightWithBrightSign, 3))
         assertEquals(ToneMode.NIGHT_GLARE_RECOVERY, SignOcrToneMapper.selectMode(nightWithBrightSign, 7))
+    }
+
+    @Test
+    fun findBrightSignCropLocatesShoulderSignAndIgnoresInnerLaneHeadlights() {
+        val w = 400
+        val h = 240
+        val px = IntArray(w * h) { (0xFF shl 24) or (14 shl 16) or (14 shl 8) or 14 }
+        // Inner-lane oncoming headlight blob at left edge of right-side ROI (x = 8..28, y = 110..130) -> must be ignored
+        for (y in 110 until 130) {
+            for (x in 8 until 28) {
+                px[y * w + x] = (0xFF shl 24) or (255 shl 16) or (255 shl 8) or 255
+            }
+        }
+        // Compact bright retroreflective speed sign on right shoulder (x = 290..312, y = 80..112)
+        for (y in 80 until 112) {
+            for (x in 290 until 312) {
+                px[y * w + x] = (0xFF shl 24) or (220 shl 16) or (220 shl 8) or 220
+            }
+        }
+        val stats = SignOcrToneMapper.analyzeArgbLuma(px, w, h)
+        val crop = SignOcrToneMapper.findBrightSignCrop(px, w, h, stats, scanLeftSide = false)
+        assertTrue("Expected bright shoulder sign crop to be found", crop != null)
+        assertTrue("Crop must contain sign X=300 (got ${crop!!.x0}..${crop.x0 + crop.width})", 300 in crop.x0..(crop.x0 + crop.width))
+        assertTrue("Crop must contain sign Y=96 (got ${crop.y0}..${crop.y0 + crop.height})", 96 in crop.y0..(crop.y0 + crop.height))
+        assertTrue("Crop must NOT center on inner-lane headlight X=18", crop.x0 > 60)
+
+        // Post-LUT overrideBrightThresh produces the exact same region on mapped grayscale frames
+        val mode = ToneMode.NIGHT_GLARE_RECOVERY
+        SignOcrToneMapper.applyLutInPlace(px, w, h, mode)
+        val rawThresh = maxOf(95, (stats.p95Luma + 35).coerceAtMost(175))
+        val mappedThresh = SignOcrToneMapper.lutFor(mode)[rawThresh] and 0xFF
+        val mappedCrop = SignOcrToneMapper.findBrightSignCrop(px, w, h, stats, scanLeftSide = false, overrideBrightThresh = mappedThresh)
+        assertTrue("Expected post-LUT bright sign crop to match", mappedCrop != null)
+        assertTrue(300 in mappedCrop!!.x0..(mappedCrop.x0 + mappedCrop.width))
     }
 
     @Test

@@ -15,6 +15,7 @@ import com.openradar.core.engine.ar.EfficientDetRawDecoder
 import com.openradar.core.engine.ar.EmergencyStrobeDetector
 import com.openradar.core.engine.ar.NightTaillightDetector
 import com.openradar.core.engine.ar.RawEntityObservation
+import com.openradar.core.engine.ar.SignOcrToneMapper
 import com.openradar.core.engine.ar.SpeedLimitSignOcrParser
 import com.openradar.core.engine.ar.SpeedSignTemporalFilter
 import com.openradar.core.engine.ar.TboxThermalState
@@ -77,6 +78,8 @@ class TboxVisionEngine(
     @Volatile private var lastHighResOcrSubmitMs = 0L
     @Volatile private var totalOcrRuns = 0L
     @Volatile private var lastConfirmedSignLogMph = 0
+    @Volatile private var lastSignToneLogMs = 0L
+    @Volatile private var lastRawOcrLogMs = 0L
 
     // Interpreter & delegates (ONLY touched on executor!)
     private var initialized = false
@@ -193,7 +196,8 @@ class TboxVisionEngine(
                 Log.i(
                     TAG,
                     "EMERGENCY STROBE DETECTED: mode=${r.emergencyMode} conf=${"%.2f".format(r.emergencyConf)} " +
-                        "score=${"%.3f".format(r.bestEmergencyScore)} peakB=${"%.3f".format(r.peakBlue)} peakR=${"%.3f".format(r.peakRed)}",
+                        "score=${"%.3f".format(r.bestEmergencyScore)} peakB=${"%.3f".format(r.peakBlue)} " +
+                        "peakR=${"%.3f".format(r.peakRed)} cell=(${r.emergencyCellX},${r.emergencyCellY}) res=${width}x${height}",
                 )
             }
             lastLoggedEmergencyActive = r.emergencyVehicle
@@ -219,6 +223,34 @@ class TboxVisionEngine(
             if (emergChanged || wzChanged) {
                 onSnapshotUpdated?.invoke(updated)
             }
+        }
+    }
+
+    /**
+     * Submits a dedicated 160x90 TextureView bitmap (~10 FPS in AR mode) to the uniform-resolution
+     * emergency strobe pipeline so AR mode matches headless Map mode with zero mixed-resolution aliasing.
+     */
+    fun submitStrobeBitmap(
+        bitmap: Bitmap,
+        settings: CommaArSettings,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        if (closed || !settings.enabled || !settings.tboxVisionEnabled || !settings.visionEmergencyLightsEnabled) return
+        if (bitmap.isRecycled || bitmap.width < 32 || bitmap.height < 32) return
+        val scaled = if (bitmap.width == STROBE_W && bitmap.height == STROBE_H) {
+            bitmap
+        } else {
+            runCatching { Bitmap.createScaledBitmap(bitmap, STROBE_W, STROBE_H, true) }.getOrNull() ?: return
+        }
+        val pixels = IntArray(STROBE_W * STROBE_H)
+        val ok = runCatching {
+            scaled.getPixels(pixels, 0, STROBE_W, 0, 0, STROBE_W, STROBE_H)
+            true
+        }.getOrDefault(false)
+        if (scaled !== bitmap && !scaled.isRecycled) scaled.recycle()
+        if (!ok) return
+        executor.execute {
+            submitStrobeArgb(pixels, STROBE_W, STROBE_H, settings, nowMs)
         }
     }
 
@@ -285,17 +317,6 @@ class TboxVisionEngine(
             if (scaled !== bitmap) scaled.recycle()
             effectiveRoi = VisionRoi.FULL
         } else {
-            // Also feed lightweight 160x90 full-frame strobe pass on zoom turns so AR TextureView mode
-            // never drops strobe cadence to half FPS while alternating HORIZON_ZOOM!
-            if (settings.visionEmergencyLightsEnabled) {
-                val strobeScaled = runCatching { Bitmap.createScaledBitmap(bitmap, 160, 90, false) }.getOrNull()
-                if (strobeScaled != null) {
-                    val sPx = IntArray(160 * 90)
-                    runCatching { strobeScaled.getPixels(sPx, 0, 160, 0, 0, 160, 90) }
-                    if (strobeScaled !== bitmap) strobeScaled.recycle()
-                    submitStrobeArgb(sPx, 160, 90, settings, nowMs)
-                }
-            }
             // Horizon-band zoom crop extracted directly from higher-res TextureView bitmap with exact sub-pixel ROI mapping
             val bw = bitmap.width
             val bh = bitmap.height
@@ -343,6 +364,7 @@ class TboxVisionEngine(
         height: Int,
         vEgoMps: Double,
         settings: CommaArSettings,
+        brightCrop: SignOcrToneMapper.BrightSignCrop? = null,
         nowMs: Long = System.currentTimeMillis(),
     ) {
         if (closed || !settings.enabled || !settings.tboxVisionEnabled || !settings.visionSpeedSignOcrEnabled) return
@@ -357,12 +379,15 @@ class TboxVisionEngine(
         totalOcrRuns++
 
         val roiCopy = argb.copyOf(width * height)
-        val bmp = runCatching { Bitmap.createBitmap(roiCopy, width, height, Bitmap.Config.ARGB_8888) }.getOrNull()
-        if (bmp == null) {
-            ocrBusy.set(false)
-            return
+        executor.execute {
+            val bmp = buildSignOcrBitmap(roiCopy, width, height, brightCrop)
+            if (bmp == null) {
+                ocrBusy.set(false)
+                return@execute
+            }
+            val srcTag = if (brightCrop != null) "hevc_2x" else "hevc_full"
+            runSignRecognizer(recognizer, bmp, nowMs, srcTag)
         }
-        runSignRecognizer(recognizer, bmp, nowMs)
     }
 
     /**
@@ -388,7 +413,7 @@ class TboxVisionEngine(
         val w = bitmap.width
         val h = bitmap.height
         val slot = totalOcrRuns.toInt()
-        val scanLeft = (slot and 3) == 3
+        val scanLeft = (slot % 5) == 4
         val rx0 = (w * (if (scanLeft) 0.02f else 0.38f)).toInt().coerceIn(0, w - 16)
         val ry0 = (h * 0.10f).toInt().coerceIn(0, h - 16)
         val rw = (w * (if (scanLeft) 0.50f else 0.60f)).toInt().coerceIn(16, w - rx0)
@@ -403,24 +428,71 @@ class TboxVisionEngine(
             return
         }
         executor.execute {
-            val (stats, mode) = com.openradar.core.engine.ar.SignOcrToneMapper.applyToArgbInPlace(roiPixels, rw, rh, slot)
-            if ((nowMs - lastDiagLogMs) >= 14_500L) {
+            val stats = SignOcrToneMapper.analyzeArgbLuma(roiPixels, rw, rh)
+            val mode = SignOcrToneMapper.selectMode(stats, slot)
+            // On 50% of night slots (slots 2,3,6,7 -> covers both SHADOW_LIFT and GLARE_RECOVERY),
+            // crop and 2x-upscale the brightest retroreflective shoulder sign candidate for ML Kit.
+            val brightCrop = if (stats.isNightScene && ((slot ushr 1) and 1) == 1) {
+                SignOcrToneMapper.findBrightSignCrop(roiPixels, rw, rh, stats, scanLeft)
+            } else {
+                null
+            }
+            SignOcrToneMapper.applyLutInPlace(roiPixels, rw, rh, mode)
+            if (lastSignToneLogMs == 0L || (nowMs - lastSignToneLogMs) >= 15_000L) {
+                lastSignToneLogMs = nowMs
+                val cropLabel = brightCrop?.let { "${it.width}x${it.height}->2x" } ?: "full"
                 Log.i(
                     "SignOcrTone",
                     "mode=$mode mean=${stats.meanLuma} p95=${stats.p95Luma} max=${stats.maxLuma} " +
-                        "roi=${rw}x${rh} side=${if (scanLeft) "L" else "R"} src=ar_bmp",
+                        "roi=${rw}x${rh} crop=$cropLabel side=${if (scanLeft) "L" else "R"} src=ar_bmp",
                 )
             }
-            val enhanced = runCatching { Bitmap.createBitmap(roiPixels, rw, rh, Bitmap.Config.ARGB_8888) }.getOrNull()
+            val enhanced = buildSignOcrBitmap(roiPixels, rw, rh, brightCrop)
             if (enhanced == null) {
                 ocrBusy.set(false)
                 return@execute
             }
-            runSignRecognizer(recognizer, enhanced, nowMs)
+            val srcTag = if (brightCrop != null) "ar_2x" else "ar_full"
+            runSignRecognizer(recognizer, enhanced, nowMs, srcTag)
         }
     }
 
-    private fun runSignRecognizer(recognizer: TextRecognizer, bmp: Bitmap, submittedAtMs: Long) {
+    private fun buildSignOcrBitmap(
+        roiPixels: IntArray,
+        rw: Int,
+        rh: Int,
+        brightCrop: SignOcrToneMapper.BrightSignCrop?,
+    ): Bitmap? {
+        if (brightCrop != null && brightCrop.width >= 32 && brightCrop.height >= 32) {
+            val cw = brightCrop.width.coerceAtMost(rw - brightCrop.x0)
+            val ch = brightCrop.height.coerceAtMost(rh - brightCrop.y0)
+            if (cw >= 32 && ch >= 32) {
+                val cropPixels = IntArray(cw * ch)
+                for (row in 0 until ch) {
+                    System.arraycopy(roiPixels, (brightCrop.y0 + row) * rw + brightCrop.x0, cropPixels, row * cw, cw)
+                }
+                val cropBmp = runCatching { Bitmap.createBitmap(cropPixels, cw, ch, Bitmap.Config.ARGB_8888) }.getOrNull()
+                if (cropBmp != null) {
+                    val upW = (cw * 2).coerceAtMost(640)
+                    val upH = (ch * 2).coerceAtMost(480)
+                    val upBmp = runCatching { Bitmap.createScaledBitmap(cropBmp, upW, upH, true) }.getOrNull()
+                    if (upBmp != null) {
+                        if (upBmp !== cropBmp && !cropBmp.isRecycled) cropBmp.recycle()
+                        return upBmp
+                    }
+                    return cropBmp
+                }
+            }
+        }
+        return runCatching { Bitmap.createBitmap(roiPixels, rw, rh, Bitmap.Config.ARGB_8888) }.getOrNull()
+    }
+
+    private fun runSignRecognizer(
+        recognizer: TextRecognizer,
+        bmp: Bitmap,
+        submittedAtMs: Long,
+        sourceTag: String = "roi",
+    ) {
         val img = InputImage.fromBitmap(bmp, 0)
         recognizer.process(img)
             .addOnSuccessListener { result ->
@@ -429,6 +501,15 @@ class TboxVisionEngine(
                 latestRawOcrAtMs = System.currentTimeMillis()
                 if (blocks.isNotEmpty()) {
                     val parsed = SpeedLimitSignOcrParser.parse(blocks)
+                    val nowLog = System.currentTimeMillis()
+                    if (parsed != null || (nowLog - lastRawOcrLogMs) >= 3_000L) {
+                        lastRawOcrLogMs = nowLog
+                        Log.i(
+                            "SignOcrRaw",
+                            "src=$sourceTag parsed=${parsed?.speedMph ?: 0}" +
+                                "(conf=${"%.2f".format(parsed?.confidence ?: 0f)}) blocks=${blocks.take(4)}",
+                        )
+                    }
                     if (parsed != null) {
                         executor.execute {
                             val now = System.currentTimeMillis()
@@ -1061,10 +1142,11 @@ class TboxVisionEngine(
         }
 
         // 2. Multi-Frame Emergency Strobe & Work-Zone Detector (<0.5 ms):
-        // Reuse the dedicated ~10 FPS headless strobe result when fresh (<180 ms) to avoid double-feeding.
+        // ALWAYS reuse the dedicated ~10 FPS 160x90 strobe pipeline whenever active (<= 1.5 s)
+        // so 320x320 NPU frames NEVER interleave with 160x90 strobe frames and synthesize false oscillation.
         val strobe = if (settings.visionEmergencyLightsEnabled) {
             synchronized(strobeLock) {
-                if (latestStrobeAtMs > 0L && (nowMs - latestStrobeAtMs) <= 180L) {
+                if (latestStrobeAtMs > 0L && (nowMs - latestStrobeAtMs) <= 1_500L) {
                     latestStrobeResult
                 } else {
                     val r = strobeDetector.analyzeArgb(argb, width, height, nowMs)
@@ -1077,7 +1159,8 @@ class TboxVisionEngine(
                         Log.i(
                             TAG,
                             "EMERGENCY STROBE DETECTED: mode=${r.emergencyMode} conf=${"%.2f".format(r.emergencyConf)} " +
-                                "score=${"%.3f".format(r.bestEmergencyScore)} peakB=${"%.3f".format(r.peakBlue)} peakR=${"%.3f".format(r.peakRed)}",
+                                "score=${"%.3f".format(r.bestEmergencyScore)} peakB=${"%.3f".format(r.peakBlue)} " +
+                                "peakR=${"%.3f".format(r.peakRed)} cell=(${r.emergencyCellX},${r.emergencyCellY}) res=${width}x${height}",
                         )
                     }
                     lastLoggedEmergencyActive = r.emergencyVehicle
@@ -1403,6 +1486,8 @@ class TboxVisionEngine(
         private const val TAG = "TboxVisionEngine"
         private const val MODEL_ASSET_PATH = "models/efficientdet_lite0.tflite"
         const val MODEL_INPUT_SIZE = 320
+        private const val STROBE_W = 160
+        private const val STROBE_H = 90
         private const val MIN_DET_SCORE = 0.30f
         private const val MIN_VEHICLE_DET_SCORE_DAY = 0.31f
         private const val MIN_VEHICLE_DET_SCORE_NIGHT = 0.34f

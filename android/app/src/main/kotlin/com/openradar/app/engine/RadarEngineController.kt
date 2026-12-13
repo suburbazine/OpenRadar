@@ -859,6 +859,17 @@ class RadarEngineController(private val appContext: Context) {
         }
     }
 
+    fun submitArStrobeBitmap(bitmap: Bitmap) {
+        val cfg = settings.value.commaAr
+        if (!cfg.enabled || !cfg.tboxVisionEnabled || !cfg.visionEmergencyLightsEnabled) return
+        if (commaArState.value.telemetry?.started != true) return
+        tboxVisionEngine.submitStrobeBitmap(
+            bitmap = bitmap,
+            settings = cfg,
+            nowMs = System.currentTimeMillis(),
+        )
+    }
+
     fun submitArSignOcrBitmap(bitmap: Bitmap) {
         val cfg = settings.value.commaAr
         if (!cfg.enabled || !cfg.tboxVisionEnabled || !cfg.visionSpeedSignOcrEnabled) return
@@ -871,7 +882,13 @@ class RadarEngineController(private val appContext: Context) {
         )
     }
 
-    private fun handleHeadlessSignOcrArgbFrame(argb: IntArray, width: Int, height: Int, nowMs: Long) {
+    private fun handleHeadlessSignOcrArgbFrame(
+        argb: IntArray,
+        width: Int,
+        height: Int,
+        brightCrop: com.openradar.core.engine.ar.SignOcrToneMapper.BrightSignCrop?,
+        nowMs: Long,
+    ) {
         val cfg = settings.value.commaAr
         if (!cfg.enabled || !cfg.tboxVisionEnabled || !cfg.visionSpeedSignOcrEnabled) return
         tboxVisionEngine.submitSignOcrArgb(
@@ -880,6 +897,7 @@ class RadarEngineController(private val appContext: Context) {
             height = height,
             vEgoMps = currentEgoSpeedMps(),
             settings = cfg,
+            brightCrop = brightCrop,
             nowMs = nowMs,
         )
     }

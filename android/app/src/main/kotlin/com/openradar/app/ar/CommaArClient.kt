@@ -73,7 +73,7 @@ class CommaArClient(
     private val onConnectionLost: (() -> Unit)? = null,
     private val onVisionArgbFrame: ((IntArray, Int, Int, VisionRoi, Long) -> Unit)? = null,
     private val onStrobeArgbFrame: ((IntArray, Int, Int, Long) -> Unit)? = null,
-    private val onVisionSignOcrArgb: ((IntArray, Int, Int, Long) -> Unit)? = null,
+    private val onVisionSignOcrArgb: ((IntArray, Int, Int, SignOcrToneMapper.BrightSignCrop?, Long) -> Unit)? = null,
     private val onAssistAck: ((Long, String, Double) -> Unit)? = null,
 ) {
 
@@ -780,11 +780,16 @@ class CommaArClient(
                                         if (wantSignOcr) {
                                             lastSignOcrEmitMs = nowMs
                                             val slot = signOcrSlotIndex++
-                                            val scanLeft = (slot and 3) == 3
-                                            val dims = extractNativeSignOcrLuma(outImg, signOcrScratch, scanLeft, slot, nowMs)
-                                            if (dims != null) {
-                                                val (rw, rh) = dims
-                                                onVisionSignOcrArgb?.invoke(signOcrScratch, rw, rh, wallNow)
+                                            val scanLeft = (slot % 5) == 4
+                                            val frame = extractNativeSignOcrLuma(outImg, signOcrScratch, scanLeft, slot, nowMs)
+                                            if (frame != null) {
+                                                onVisionSignOcrArgb?.invoke(
+                                                    signOcrScratch,
+                                                    frame.width,
+                                                    frame.height,
+                                                    frame.brightCrop,
+                                                    wallNow,
+                                                )
                                             }
                                         }
                                     } finally {
@@ -834,11 +839,18 @@ class CommaArClient(
         }
     }
 
+    private data class NativeSignOcrFrame(
+        val width: Int,
+        val height: Int,
+        val brightCrop: SignOcrToneMapper.BrightSignCrop?,
+    )
+
     /**
      * Extracts a 1:1 native-resolution monochrome (Y luma plane) sign ROI directly from the
      * decoded 1344x760 HEVC frame with auto night shadow-lift / headlight glare-recovery LUTs
      * (<0.7 ms, zero per-frame allocations).
-     * Alternates right-shoulder/overhead (75%) and left-median/overhead (25%) zones.
+     * Alternates right-shoulder/overhead (80%) and left-median/overhead (20%) zones, plus 2x
+     * bright-sign crop detection on 50% of night slots.
      */
     private fun extractNativeSignOcrLuma(
         image: Image,
@@ -846,7 +858,7 @@ class CommaArClient(
         scanLeftSide: Boolean,
         slotIndex: Int,
         nowMs: Long,
-    ): Pair<Int, Int>? {
+    ): NativeSignOcrFrame? {
         val planes = image.planes
         if (planes.isEmpty()) return null
         val crop = image.cropRect
@@ -908,15 +920,6 @@ class CommaArClient(
         val mode = SignOcrToneMapper.selectMode(stats, slotIndex)
         val lut = SignOcrToneMapper.lutFor(mode)
 
-        if (lastSignToneLogMs == 0L || (nowMs - lastSignToneLogMs) >= 15_000L) {
-            lastSignToneLogMs = nowMs
-            Log.i(
-                "SignOcrTone",
-                "mode=$mode mean=${stats.meanLuma} p95=${stats.p95Luma} max=${stats.maxLuma} " +
-                    "roi=${dstW}x${dstH} side=${if (scanLeftSide) "L" else "R"} src=hevc_y",
-            )
-        }
-
         var outIdx = 0
         for (dy in 0 until dstH) {
             val sy = ry0 + dy * step
@@ -928,7 +931,30 @@ class CommaArClient(
                 outArgb[outIdx++] = lut[luma]
             }
         }
-        return dstW to dstH
+        val brightCrop = if (stats.isNightScene && ((slotIndex ushr 1) and 1) == 1) {
+            val rawThresh = maxOf(95, (stats.p95Luma + 35).coerceAtMost(175))
+            val mappedThresh = lut[rawThresh] and 0xFF
+            SignOcrToneMapper.findBrightSignCrop(
+                argb = outArgb,
+                width = dstW,
+                height = dstH,
+                stats = stats,
+                scanLeftSide = scanLeftSide,
+                overrideBrightThresh = mappedThresh,
+            )
+        } else {
+            null
+        }
+        if (lastSignToneLogMs == 0L || (nowMs - lastSignToneLogMs) >= 15_000L) {
+            lastSignToneLogMs = nowMs
+            val cropLabel = brightCrop?.let { "${it.width}x${it.height}->2x" } ?: "full"
+            Log.i(
+                "SignOcrTone",
+                "mode=$mode mean=${stats.meanLuma} p95=${stats.p95Luma} max=${stats.maxLuma} " +
+                    "roi=${dstW}x${dstH} crop=$cropLabel side=${if (scanLeftSide) "L" else "R"} src=hevc_y",
+            )
+        }
+        return NativeSignOcrFrame(dstW, dstH, brightCrop)
     }
 
     /** Fast subsampled YUV_420_888 -> 320x320 ARGB conversion with optional Horizon-Zoom ROI (~1.2 ms, zero allocations). */
