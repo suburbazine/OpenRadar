@@ -1,0 +1,181 @@
+package com.openradar.core.engine
+
+import com.openradar.core.engine.ar.EfficientDetRawDecoder
+import com.openradar.core.engine.ar.NightTaillightDetector
+import com.openradar.core.engine.ar.TrackedEntityKind
+import com.openradar.core.engine.ar.VisionNightEnhancer
+import com.openradar.core.engine.ar.VisionRoi
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class NightVehicleEnhancerTest {
+
+    private fun packRgb(r: Int, g: Int, b: Int): Int =
+        (0xFF shl 24) or ((r and 0xFF) shl 16) or ((g and 0xFF) shl 8) or (b and 0xFF)
+
+    private fun drawRect(buf: IntArray, w: Int, h: Int, x0: Int, y0: Int, x1: Int, y1: Int, color: Int) {
+        for (y in y0.coerceIn(0, h - 1)..y1.coerceIn(0, h - 1)) {
+            val row = y * w
+            for (x in x0.coerceIn(0, w - 1)..x1.coerceIn(0, w - 1)) {
+                buf[row + x] = color
+            }
+        }
+    }
+
+    @Test
+    fun nightAndDuskShadowLiftLutsAreMonotonicAndLiftDarkCarBodies() {
+        val nightLut = VisionNightEnhancer.NIGHT_LIFT_LUT
+        val duskLut = VisionNightEnhancer.DUSK_LIFT_LUT
+        assertEquals(256, nightLut.size)
+        assertEquals(256, duskLut.size)
+        assertEquals(0, nightLut[0])
+        assertEquals(255, nightLut[255])
+        assertEquals(0, duskLut[0])
+        assertEquals(255, duskLut[255])
+
+        for (i in 1..255) {
+            assertTrue("NIGHT_LIFT_LUT must be monotonic at $i", nightLut[i] >= nightLut[i - 1])
+            assertTrue("DUSK_LIFT_LUT must be monotonic at $i", duskLut[i] >= duskLut[i - 1])
+        }
+
+        // Dark car silhouette pixels (RGB 25..45) receive ~2x+ shadow lift at night
+        assertTrue("Expected >=2x lift for dark body v=25", nightLut[25] >= 55)
+        assertTrue("Expected strong lift for mid-dark body v=40", nightLut[40] >= 80)
+        // Noise floor (<= 8) stays quiet
+        assertTrue("Expected dark noise floor suppressed at v=6", nightLut[6] <= 3)
+
+        // Luma thresholds select appropriate LUT or daylight passthrough
+        assertSame(nightLut, VisionNightEnhancer.selectLutForLuma(22))
+        assertSame(duskLut, VisionNightEnhancer.selectLutForLuma(60))
+        assertNull(VisionNightEnhancer.selectLutForLuma(110))
+    }
+
+    @Test
+    fun horizonZoomRoiMapsDetectionsAccuratelyToFullFrame() {
+        val roi = VisionRoi.HORIZON_ZOOM // x0=0.22, y0=0.28, w=0.56, h=0.50
+        val raw = EfficientDetRawDecoder.DecodedDetection(
+            classId = 2,
+            score = 0.42f,
+            x1 = 0.25f,
+            y1 = 0.40f,
+            x2 = 0.50f,
+            y2 = 0.60f,
+        )
+        val mapped = roi.mapDetectionToFullFrame(raw)
+        assertEquals(0.22f + 0.25f * 0.56f, mapped.x1, 1e-5f)
+        assertEquals(0.28f + 0.40f * 0.50f, mapped.y1, 1e-5f)
+        assertEquals(0.22f + 0.50f * 0.56f, mapped.x2, 1e-5f)
+        assertEquals(0.28f + 0.60f * 0.50f, mapped.y2, 1e-5f)
+
+        assertTrue(roi.coversPoint(0.50f, 0.52f))
+        assertFalse(roi.coversPoint(0.10f, 0.55f))
+        assertFalse(roi.coversPoint(0.50f, 0.12f))
+    }
+
+    @Test
+    fun nightTaillightDetectorFindsDistantSymmetricPairAndConsumesThirdBrakeLight() {
+        val w = 320
+        val h = 320
+        val frame = IntArray(w * h) { packRgb(10, 12, 14) }
+        val crimsonHalo = packRgb(178, 42, 18)
+
+        // Distant highway SUV at ~60m: left taillight x=124..127, right taillight x=136..139, y=166..170
+        drawRect(frame, w, h, 124, 166, 127, 170, crimsonHalo)
+        drawRect(frame, w, h, 136, 166, 139, 170, crimsonHalo)
+        // 3rd high-mount center brake light (CHMSL) centered slightly above at x=131..132, y=158..159
+        drawRect(frame, w, h, 131, 158, 132, 159, packRgb(165, 45, 22))
+
+        val dets = NightTaillightDetector.detect(
+            argb = frame,
+            width = w,
+            height = h,
+            roi = VisionRoi.FULL,
+            sourceAspectRatio = 800f / 480f,
+        )
+
+        assertEquals("Expected exactly 1 synthesized CAR from taillight pair + CHMSL", 1, dets.size)
+        val car = dets.single()
+        assertEquals(TrackedEntityKind.CAR, car.kind)
+        assertEquals("3rd brake light should boost confidence to 0.46", 0.46f, car.conf, 1e-4f)
+        assertTrue("Box x1=${car.x1} should hug left taillight", car.x1 in 0.36f..0.40f)
+        assertTrue("Box x2=${car.x2} should hug right taillight", car.x2 in 0.43f..0.47f)
+        assertTrue("Box y2=${car.y2} should project below taillights to road tire contact", car.y2 in 0.53f..0.60f)
+    }
+
+    @Test
+    fun nightTaillightDetectorWorksOnHorizonZoomCropForVeryFarCar() {
+        val w = 358
+        val h = 192
+        val frame = IntArray(w * h) { packRgb(8, 10, 12) }
+        val dimCrimson = packRgb(138, 34, 16)
+
+        // Very distant car (~95-105m) inside HORIZON_ZOOM (x=0.22..0.78, y=0.28..0.78):
+        // Left & right taillights 10 px apart in zoom crop (~0.016 full-frame dx), at y_crop=92 (y_full=0.52)
+        drawRect(frame, w, h, 170, 91, 172, 93, dimCrimson)
+        drawRect(frame, w, h, 181, 91, 183, 93, dimCrimson)
+
+        val dets = NightTaillightDetector.detect(
+            argb = frame,
+            width = w,
+            height = h,
+            roi = VisionRoi.HORIZON_ZOOM,
+            sourceAspectRatio = 800f / 480f,
+        )
+
+        assertEquals("Expected distant zoom-crop taillight pair to be detected", 1, dets.size)
+        val car = dets.single()
+        val midX = (car.x1 + car.x2) * 0.5f
+        val midY = (car.y1 + car.y2) * 0.5f
+        assertTrue("Mapped full-frame midX=$midX should lie near center", midX in 0.47f..0.53f)
+        assertTrue("Mapped full-frame midY=$midY should lie near horizon road band", midY in 0.49f..0.56f)
+    }
+
+    @Test
+    fun nightTaillightDetectorRejectsHeadlightsBillboardsSingleDotsAndDedupesEfficientDetCars() {
+        val w = 320
+        val h = 320
+        val frame = IntArray(w * h) { packRgb(10, 10, 12) }
+
+        // 1. Oncoming bright white/warm headlights (must NOT trigger)
+        drawRect(frame, w, h, 80, 170, 84, 174, packRgb(255, 245, 220))
+        drawRect(frame, w, h, 96, 170, 100, 174, packRgb(235, 185, 95))
+
+        // 2. Overhead red billboard pair above horizon y=0.35 (must NOT trigger)
+        drawRect(frame, w, h, 220, 108, 226, 114, packRgb(200, 35, 20))
+        drawRect(frame, w, h, 244, 108, 250, 114, packRgb(200, 35, 20))
+
+        // 3. Single unpaired roadside crimson reflector (must NOT trigger)
+        drawRect(frame, w, h, 260, 180, 264, 184, packRgb(180, 32, 16))
+
+        // 4. Continuous horizontal red neon banner across gap (must NOT trigger)
+        drawRect(frame, w, h, 140, 200, 175, 204, packRgb(185, 30, 15))
+
+        val falseCheck = NightTaillightDetector.detect(frame, w, h, VisionRoi.FULL)
+        assertTrue("Expected zero false positives on headlights/billboards/single dots/banners", falseCheck.isEmpty())
+
+        // 5. Real taillight pair suppressed when EfficientDet already detected that vehicle
+        drawRect(frame, w, h, 124, 172, 128, 176, packRgb(185, 38, 16))
+        drawRect(frame, w, h, 140, 172, 144, 176, packRgb(185, 38, 16))
+        val existingCar = EfficientDetRawDecoder.DecodedDetection(
+            classId = 2,
+            score = 0.62f,
+            x1 = 0.37f,
+            y1 = 0.49f,
+            x2 = 0.47f,
+            y2 = 0.60f,
+        )
+        val deduped = NightTaillightDetector.detect(
+            argb = frame,
+            width = w,
+            height = h,
+            roi = VisionRoi.FULL,
+            existingVehicleBoxes = listOf(existingCar),
+        )
+        assertTrue("Taillight pair already covered by EfficientDet car must be deduplicated", deduped.isEmpty())
+    }
+}

@@ -68,6 +68,7 @@ import com.openradar.core.engine.ar.TboxBridgeLinkStatus
 import com.openradar.core.engine.ar.TboxTacticalSynthesizer
 import com.openradar.core.engine.ar.TboxThermalState
 import com.openradar.core.engine.ar.TboxVisionSnapshot
+import com.openradar.core.engine.ar.VisionRoi
 import com.openradar.core.engine.kinematics.KinematicInterpolator
 import com.openradar.core.engine.model.EngineState
 import com.openradar.core.engine.model.GeoPoint
@@ -734,7 +735,7 @@ class RadarEngineController(private val appContext: Context) {
         maybeSendTboxAssistUplink(nowMs, force = false)
     }
 
-    private fun handleHeadlessVisionArgbFrame(argb: IntArray, width: Int, height: Int, nowMs: Long) {
+    private fun handleHeadlessVisionArgbFrame(argb: IntArray, width: Int, height: Int, roi: VisionRoi, nowMs: Long) {
         val cfg = settings.value.commaAr
         if (!cfg.enabled || !cfg.tboxVisionEnabled) return
         tboxVisionEngine.submitArgbFrame(
@@ -743,11 +744,17 @@ class RadarEngineController(private val appContext: Context) {
             height = height,
             vEgoMps = currentEgoSpeedMps(),
             settings = cfg,
+            roi = roi,
             nowMs = nowMs,
         )
     }
 
-    fun submitArVisionBitmap(bitmap: Bitmap, viewportWidthPx: Float = 0f, viewportHeightPx: Float = 0f) {
+    fun submitArVisionBitmap(
+        bitmap: Bitmap,
+        viewportWidthPx: Float = 0f,
+        viewportHeightPx: Float = 0f,
+        horizonZoom: Boolean = false,
+    ) {
         val cfg = settings.value.commaAr
         if (!cfg.enabled || !cfg.tboxVisionEnabled) return
         if (commaArState.value.telemetry?.started != true) return
@@ -761,6 +768,7 @@ class RadarEngineController(private val appContext: Context) {
             vEgoMps = currentEgoSpeedMps(),
             settings = cfg,
             sourceViewport = vp,
+            roi = if (horizonZoom) VisionRoi.HORIZON_ZOOM else VisionRoi.FULL,
             nowMs = System.currentTimeMillis(),
         )
     }
@@ -768,6 +776,7 @@ class RadarEngineController(private val appContext: Context) {
     private fun handleEntityObservations(
         observations: List<RawEntityObservation>,
         sourceViewport: ArViewport?,
+        activeRoi: VisionRoi,
         nowMs: Long,
     ) {
         val cfg = settings.value.commaAr
@@ -797,6 +806,7 @@ class RadarEngineController(private val appContext: Context) {
             settings = cfg,
             maxEntities = thermal.maxTrackedEntities,
             viewportForCroppedInput = sourceViewport,
+            activeRoi = activeRoi,
             nowMs = nowMs,
         )
         _multiEntityState.value = snap

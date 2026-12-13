@@ -13,6 +13,7 @@ import com.openradar.core.engine.ar.ArViewport
 import com.openradar.core.engine.ar.CommaArSettings
 import com.openradar.core.engine.ar.EfficientDetRawDecoder
 import com.openradar.core.engine.ar.EmergencyStrobeDetector
+import com.openradar.core.engine.ar.NightTaillightDetector
 import com.openradar.core.engine.ar.RawEntityObservation
 import com.openradar.core.engine.ar.SpeedLimitSignOcrParser
 import com.openradar.core.engine.ar.SpeedSignTemporalFilter
@@ -23,6 +24,8 @@ import com.openradar.core.engine.ar.TrafficLightColorClassifier
 import com.openradar.core.engine.ar.TrafficLightState
 import com.openradar.core.engine.ar.TrafficLightTemporalFilter
 import com.openradar.core.engine.ar.VisionDetectionBox
+import com.openradar.core.engine.ar.VisionNightEnhancer
+import com.openradar.core.engine.ar.VisionRoi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -52,7 +55,7 @@ import kotlin.math.min
 class TboxVisionEngine(
     private val appContext: Context,
     private val onSnapshotUpdated: ((TboxVisionSnapshot) -> Unit)? = null,
-    private val onEntityObservations: ((List<RawEntityObservation>, ArViewport?, Long) -> Unit)? = null,
+    private val onEntityObservations: ((List<RawEntityObservation>, ArViewport?, VisionRoi, Long) -> Unit)? = null,
     private val thermalStateProvider: () -> TboxThermalState = { TboxThermalState() },
 ) {
     private val executor = Executors.newSingleThreadExecutor { r ->
@@ -116,6 +119,9 @@ class TboxVisionEngine(
     private var outCount: FloatArray = FloatArray(1)
     private var lastDiagLogMs: Long = 0L
     private var totalInferredFrames: Long = 0L
+    private var windowZoomFrames: Int = 0
+    private var windowZoomEntities: Int = 0
+    private var windowTaillightPairs: Int = 0
 
     // Temporal filters
     private val trafficLightFilter = TrafficLightTemporalFilter()
@@ -156,17 +162,18 @@ class TboxVisionEngine(
         height: Int,
         vEgoMps: Double,
         settings: CommaArSettings,
+        roi: VisionRoi = VisionRoi.FULL,
         nowMs: Long = System.currentTimeMillis(),
     ) {
         if (closed || !settings.enabled || !settings.tboxVisionEnabled) return
         if (width < 32 || height < 32 || argb.size < width * height) return
         if (!busy.compareAndSet(false, true)) return
 
-        // Copy lightweight 320x320 int array so caller can reuse its scratch buffer immediately
+        // Copy lightweight ARGB array so caller can reuse its scratch buffer immediately
         val frameCopy = argb.copyOf(width * height)
         executor.execute {
             try {
-                processFrameLocked(frameCopy, width, height, vEgoMps, settings, null, nowMs)
+                processFrameLocked(frameCopy, width, height, vEgoMps, settings, null, roi, nowMs)
             } catch (t: Throwable) {
                 Log.w(TAG, "Vision inference frame error: ${t.message}")
             } finally {
@@ -180,30 +187,63 @@ class TboxVisionEngine(
         vEgoMps: Double,
         settings: CommaArSettings,
         sourceViewport: ArViewport? = null,
+        roi: VisionRoi = VisionRoi.FULL,
         nowMs: Long = System.currentTimeMillis(),
     ) {
         if (closed || !settings.enabled || !settings.tboxVisionEnabled) return
         if (bitmap.isRecycled || bitmap.width < 32 || bitmap.height < 32) return
         if (!busy.compareAndSet(false, true)) return
 
-        val scaled = if (bitmap.width == MODEL_INPUT_SIZE && bitmap.height == MODEL_INPUT_SIZE) {
-            bitmap
+        val pixels: IntArray
+        val w: Int
+        val h: Int
+        val effectiveRoi: VisionRoi
+        if (roi.isFullFrame) {
+            val scaled = if (bitmap.width == MODEL_INPUT_SIZE && bitmap.height == MODEL_INPUT_SIZE) {
+                bitmap
+            } else {
+                runCatching { Bitmap.createScaledBitmap(bitmap, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE, false) }.getOrNull()
+            }
+            if (scaled == null) {
+                busy.set(false)
+                return
+            }
+            w = scaled.width
+            h = scaled.height
+            pixels = IntArray(w * h)
+            scaled.getPixels(pixels, 0, w, 0, 0, w, h)
+            if (scaled !== bitmap) scaled.recycle()
+            effectiveRoi = VisionRoi.FULL
         } else {
-            runCatching { Bitmap.createScaledBitmap(bitmap, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE, false) }.getOrNull()
+            // Horizon-band zoom crop extracted directly from higher-res TextureView bitmap with exact sub-pixel ROI mapping
+            val bw = bitmap.width
+            val bh = bitmap.height
+            val rx0 = (bw * roi.x0).toInt().coerceIn(0, bw - 16)
+            val ry0 = (bh * roi.y0).toInt().coerceIn(0, bh - 16)
+            val rw = (bw * roi.width).toInt().coerceIn(16, bw - rx0)
+            val rh = (bh * roi.height).toInt().coerceIn(16, bh - ry0)
+            pixels = IntArray(rw * rh)
+            val ok = runCatching {
+                bitmap.getPixels(pixels, 0, rw, rx0, ry0, rw, rh)
+                true
+            }.getOrDefault(false)
+            if (!ok) {
+                busy.set(false)
+                return
+            }
+            w = rw
+            h = rh
+            effectiveRoi = VisionRoi(
+                x0 = rx0.toFloat() / bw.toFloat(),
+                y0 = ry0.toFloat() / bh.toFloat(),
+                width = rw.toFloat() / bw.toFloat(),
+                height = rh.toFloat() / bh.toFloat(),
+            )
         }
-        if (scaled == null) {
-            busy.set(false)
-            return
-        }
-        val pixels = IntArray(scaled.width * scaled.height)
-        scaled.getPixels(pixels, 0, scaled.width, 0, 0, scaled.width, scaled.height)
-        val w = scaled.width
-        val h = scaled.height
-        if (scaled !== bitmap) scaled.recycle()
 
         executor.execute {
             try {
-                processFrameLocked(pixels, w, h, vEgoMps, settings, sourceViewport, nowMs)
+                processFrameLocked(pixels, w, h, vEgoMps, settings, sourceViewport, effectiveRoi, nowMs)
             } catch (t: Throwable) {
                 Log.w(TAG, "Vision bitmap inference error: ${t.message}")
             } finally {
@@ -519,11 +559,15 @@ class TboxVisionEngine(
         vEgoMps: Double,
         settings: CommaArSettings,
         sourceViewport: ArViewport?,
+        roi: VisionRoi,
         nowMs: Long,
     ) {
         ensureInitializedLocked()
         val t0 = SystemClock.elapsedRealtime()
         val thermal = thermalStateProvider()
+        val isFullFrame = roi.isFullFrame
+        val roadMeanLuma = VisionNightEnhancer.estimateRoadBandLuma(argb, width, height, roi)
+        val nightLiftLut = VisionNightEnhancer.selectLutForLuma(roadMeanLuma)
 
         val boxes = mutableListOf<VisionDetectionBox>()
         val rawEntities = mutableListOf<RawEntityObservation>()
@@ -540,6 +584,11 @@ class TboxVisionEngine(
         var peakTargetScore = 0f
         var peakTargetClass = -1
         var peakAnyScore = 0f
+        var taillightPairCount = 0
+        val sourceAspectRatio = sourceViewport?.takeIf { it.isValid }?.let {
+            it.widthPx / it.heightPx
+        } ?: (1344f / 760f)
+        var detectedVehiclesForDedup: List<EfficientDetRawDecoder.DecodedDetection> = emptyList()
 
         // 1. Run EfficientDet-Lite0 INT8 on Qualcomm Hexagon NNAPI / XNNPACK
         val interp = interpreter
@@ -547,7 +596,7 @@ class TboxVisionEngine(
         if (interp != null && inBuf != null &&
             (settings.visionTrafficLightsEnabled || settings.visionHazardsEnabled || settings.visionMultiEntityTrackingEnabled)
         ) {
-            fillInputBuffer(argb, width, height, inBuf)
+            fillInputBuffer(argb, width, height, inBuf, nightLiftLut)
             try {
                 var nonFiniteOutputs = 0
                 var decodedList: List<EfficientDetRawDecoder.DecodedDetection> = if (useRawSsdOutputs) {
@@ -573,7 +622,7 @@ class TboxVisionEngine(
                         targetClasses = TARGET_COCO_CLASSES,
                         scoreThreshold = MIN_DET_SCORE,
                         iouThreshold = 0.45f,
-                        maxResults = 20,
+                        maxResults = 24,
                     )
                     peakTargetScore = stats.maxTargetScore
                     peakTargetClass = stats.maxTargetClassId
@@ -685,15 +734,21 @@ class TboxVisionEngine(
                     }
                 }
 
-                val vehicleDetections = decodedList.filter { det ->
-                    det.classId == COCO_CAR || det.classId == COCO_TRUCK ||
-                        det.classId == COCO_BUS || det.classId == COCO_MOTORCYCLE
+                // Remap horizon-zoom detections back into full-frame [0..1] x [0..1] coordinates
+                val mappedList = if (isFullFrame) {
+                    decodedList
+                } else {
+                    decodedList.map { roi.mapDetectionToFullFrame(it) }
                 }
-                val sourceAspectRatio = sourceViewport?.takeIf { it.isValid }?.let {
-                    it.widthPx / it.heightPx
-                } ?: (1344f / 760f)
 
-                for (det in decodedList) {
+                val vehicleDetections = mappedList.filter { det ->
+                    det.score >= MIN_VEHICLE_DET_SCORE &&
+                        (det.classId == COCO_CAR || det.classId == COCO_TRUCK ||
+                            det.classId == COCO_BUS || det.classId == COCO_MOTORCYCLE)
+                }
+                detectedVehiclesForDedup = vehicleDetections
+
+                for (det in mappedList) {
                     val clsId = det.classId
                     val score = det.score
                     val x1 = det.x1
@@ -703,8 +758,8 @@ class TboxVisionEngine(
 
                     when (clsId) {
                         COCO_TRAFFIC_LIGHT -> {
-                            // Ignore bottom-dashboard reflections; real overhead traffic lights live in upper 70%
-                            if (settings.visionTrafficLightsEnabled && score >= 0.36f && y1 < 0.68f) {
+                            // Overhead signals are evaluated on full-frame passes (horizon zoom crops below overhead gantries)
+                            if (isFullFrame && settings.visionTrafficLightsEnabled && score >= 0.36f && y1 < 0.68f) {
                                 val (tlState, tlColorConf) = TrafficLightColorClassifier.classifyArgb(
                                     argbPixels = argb,
                                     imgWidth = width,
@@ -736,11 +791,12 @@ class TboxVisionEngine(
                         }
 
                         COCO_CAR, COCO_MOTORCYCLE, COCO_BUS, COCO_TRUCK -> {
-                            // Accuracy-first multi-entity 3D tracking + Radar/Vision BSD correlation
-                            // (ignore ego hood reflections below y1 >= 0.86 while preserving wide-lens & distant highway vehicles)
+                            // Long-range multi-entity 3D tracking + Radar/Vision BSD correlation:
+                            // Accepts distant highway vehicles down to 0.25 score / 0.00020 area (multi-frame tracker
+                            // filters single-frame noise cleanly via 3-frame confirmation below 0.40).
                             val boxArea = ((x2 - x1).coerceAtLeast(0f) * (y2 - y1).coerceAtLeast(0f))
-                            if (score >= 0.34f && y2 >= 0.28f && y1 < 0.86f && boxArea >= 0.00045f) {
-                                if (boxArea >= 0.0025f) {
+                            if (score >= MIN_VEHICLE_DET_SCORE && y2 >= 0.28f && y1 < 0.86f && boxArea >= 0.00020f) {
+                                if (score >= 0.30f && boxArea >= 0.0020f) {
                                     nearbyVehicleCount++
                                     if (boxArea > closestVehicleArea) {
                                         closestVehicleArea = boxArea
@@ -766,7 +822,7 @@ class TboxVisionEngine(
                         }
 
                         COCO_STOP_SIGN -> {
-                            if (settings.visionHazardsEnabled && score >= 0.48f) {
+                            if (isFullFrame && settings.visionHazardsEnabled && score >= 0.48f) {
                                 stopSign = true
                                 stopSignConf = max(stopSignConf, score)
                                 boxes += VisionDetectionBox("stop_sign", "STOP", score, x1, y1, x2, y2)
@@ -806,9 +862,9 @@ class TboxVisionEngine(
                                         y2 = y2,
                                     )
                                 }
-                                // Only flag direct corridor hazard audio/box near driving corridor (not distant sidewalks)
+                                // Only flag direct corridor hazard audio/box near driving corridor (full-frame passes)
                                 val inRoadCorridor = cx in 0.18f..0.82f && y2 >= 0.42f && boxH >= 0.08f
-                                if (settings.visionHazardsEnabled && inRoadCorridor && score >= minHazardScore) {
+                                if (isFullFrame && settings.visionHazardsEnabled && inRoadCorridor && score >= minHazardScore) {
                                     val label = when (clsId) {
                                         COCO_PERSON -> "PEDESTRIAN"
                                         COCO_BICYCLE -> "CYCLIST"
@@ -837,6 +893,60 @@ class TboxVisionEngine(
                     initialized = false
                 }
             }
+        }
+
+        // 1b. Dedicated Nighttime Symmetric Taillight-Pair Detector on raw un-lifted pixels (< 0.6 ms):
+        // Catches distant pitch-black highway vehicles (45–115 m) missed by daytime-trained EfficientDet-Lite0.
+        if (settings.visionMultiEntityTrackingEnabled && roadMeanLuma < NightTaillightDetector.MAX_NIGHT_LUMA) {
+            val tlVehicles = NightTaillightDetector.detect(
+                argb = argb,
+                width = width,
+                height = height,
+                roi = roi,
+                sourceAspectRatio = sourceAspectRatio,
+                existingVehicleBoxes = detectedVehiclesForDedup,
+            )
+            taillightPairCount = tlVehicles.size
+            if (tlVehicles.isNotEmpty()) {
+                rawEntities.addAll(tlVehicles)
+                windowTaillightPairs += tlVehicles.size
+            }
+        }
+        if (!isFullFrame) {
+            windowZoomFrames++
+            windowZoomEntities += rawEntities.size
+        }
+
+        val inferMs = (SystemClock.elapsedRealtime() - t0).toInt().coerceAtLeast(1)
+        totalInferredFrames++
+        if (fpsWindowStartMs == 0L) fpsWindowStartMs = nowMs
+        fpsCount++
+        val winElapsed = nowMs - fpsWindowStartMs
+        if (winElapsed >= 1_500L) {
+            currentFps = (fpsCount * 1000f) / winElapsed.toFloat()
+            fpsCount = 0
+            fpsWindowStartMs = nowMs
+        }
+
+        if (settings.visionMultiEntityTrackingEnabled) {
+            onEntityObservations?.invoke(rawEntities, sourceViewport, roi, nowMs)
+        }
+
+        // Horizon-zoom passes focus exclusively on long-range vehicle/entity tracking while preserving
+        // full-frame traffic lights, stop signs, strobes, and OCR state without flicker.
+        if (!isFullFrame) {
+            val prev = _snapshot.value
+            val updated = prev.copy(
+                fps = currentFps,
+                delegate = activeDelegateName,
+                inferenceMs = inferMs,
+                nearbyVehicleCount = max(prev.nearbyVehicleCount, nearbyVehicleCount),
+                closestVehicleArea = max(prev.closestVehicleArea, closestVehicleArea),
+                updatedAtMs = nowMs,
+            )
+            _snapshot.value = updated
+            onSnapshotUpdated?.invoke(updated)
+            return
         }
 
         val tlFiltered = if (settings.visionTrafficLightsEnabled) {
@@ -871,30 +981,24 @@ class TboxVisionEngine(
             null
         }
 
-        val inferMs = (SystemClock.elapsedRealtime() - t0).toInt().coerceAtLeast(1)
-        totalInferredFrames++
-        if (fpsWindowStartMs == 0L) fpsWindowStartMs = nowMs
-        fpsCount++
-        val winElapsed = nowMs - fpsWindowStartMs
-        if (winElapsed >= 1_500L) {
-            currentFps = (fpsCount * 1000f) / winElapsed.toFloat()
-            fpsCount = 0
-            fpsWindowStartMs = nowMs
-        }
         if (totalInferredFrames == 1L || (nowMs - lastDiagLogMs) >= 15_000L) {
             lastDiagLogMs = nowMs
+            val zFrames = windowZoomFrames
+            val zEnt = windowZoomEntities
+            val tlHits = windowTaillightPairs
+            windowZoomFrames = 0
+            windowZoomEntities = 0
+            windowTaillightPairs = 0
             Log.i(
                 TAG,
                 "Vision heartbeat #$totalInferredFrames: delegate=$activeDelegateName infer=${inferMs}ms " +
-                    "fps=${"%.1f".format(currentFps)} tl=${tlFiltered.state} sign=${confirmedSign?.speedMph ?: 0} " +
-                    "ocr=$totalOcrRuns raw=$rawDecodedCount peak=${"%.2f".format(peakTargetScore)}(c$peakTargetClass) " +
+                    "fps=${"%.1f".format(currentFps)} luma=$roadMeanLuma(${VisionNightEnhancer.modeLabel(roadMeanLuma)}) " +
+                    "tl=${tlFiltered.state} sign=${confirmedSign?.speedMph ?: 0} ocr=$totalOcrRuns " +
+                    "raw=$rawDecodedCount peak=${"%.2f".format(peakTargetScore)}(c$peakTargetClass) " +
                     "any=${"%.2f".format(peakAnyScore)} veh=$nearbyVehicleCount boxes=${boxes.size} " +
-                    "entities=${rawEntities.size} trackOn=${settings.visionMultiEntityTrackingEnabled} thermal=${thermal.tier.name}",
+                    "entities=${rawEntities.size} tlPairs=$taillightPairCount " +
+                    "winZoom=${zEnt}/${zFrames}f winTl=$tlHits thermal=${thermal.tier.name}",
             )
-        }
-
-        if (settings.visionMultiEntityTrackingEnabled) {
-            onEntityObservations?.invoke(rawEntities, sourceViewport, nowMs)
         }
 
         val snap = TboxVisionSnapshot(
@@ -946,22 +1050,44 @@ class TboxVisionEngine(
         runSignRecognizer(recognizer, bmp, nowMs)
     }
 
-    private fun fillInputBuffer(argb: IntArray, srcW: Int, srcH: Int, dst: ByteBuffer) {
+    private fun fillInputBuffer(
+        argb: IntArray,
+        srcW: Int,
+        srcH: Int,
+        dst: ByteBuffer,
+        rgbLut: IntArray? = null,
+    ) {
         dst.rewind()
         val dstW = inputWidth
         val dstH = inputHeight
         if (srcW == dstW && srcH == dstH) {
             if (inputIsUint8) {
-                for (px in argb) {
-                    dst.put(((px ushr 16) and 0xFF).toByte())
-                    dst.put(((px ushr 8) and 0xFF).toByte())
-                    dst.put((px and 0xFF).toByte())
+                if (rgbLut != null) {
+                    for (px in argb) {
+                        dst.put(rgbLut[(px ushr 16) and 0xFF].toByte())
+                        dst.put(rgbLut[(px ushr 8) and 0xFF].toByte())
+                        dst.put(rgbLut[px and 0xFF].toByte())
+                    }
+                } else {
+                    for (px in argb) {
+                        dst.put(((px ushr 16) and 0xFF).toByte())
+                        dst.put(((px ushr 8) and 0xFF).toByte())
+                        dst.put((px and 0xFF).toByte())
+                    }
                 }
             } else {
-                for (px in argb) {
-                    dst.putFloat((((px ushr 16) and 0xFF) - 127.5f) / 127.5f)
-                    dst.putFloat((((px ushr 8) and 0xFF) - 127.5f) / 127.5f)
-                    dst.putFloat(((px and 0xFF) - 127.5f) / 127.5f)
+                if (rgbLut != null) {
+                    for (px in argb) {
+                        dst.putFloat((rgbLut[(px ushr 16) and 0xFF] - 127.5f) / 127.5f)
+                        dst.putFloat((rgbLut[(px ushr 8) and 0xFF] - 127.5f) / 127.5f)
+                        dst.putFloat((rgbLut[px and 0xFF] - 127.5f) / 127.5f)
+                    }
+                } else {
+                    for (px in argb) {
+                        dst.putFloat((((px ushr 16) and 0xFF) - 127.5f) / 127.5f)
+                        dst.putFloat((((px ushr 8) and 0xFF) - 127.5f) / 127.5f)
+                        dst.putFloat(((px and 0xFF) - 127.5f) / 127.5f)
+                    }
                 }
             }
         } else {
@@ -971,14 +1097,20 @@ class TboxVisionEngine(
                 for (x in 0 until dstW) {
                     val sx = min((x * srcW) / dstW, srcW - 1)
                     val px = argb[rowOff + sx]
+                    val r0 = (px ushr 16) and 0xFF
+                    val g0 = (px ushr 8) and 0xFF
+                    val b0 = px and 0xFF
+                    val r = if (rgbLut != null) rgbLut[r0] else r0
+                    val g = if (rgbLut != null) rgbLut[g0] else g0
+                    val b = if (rgbLut != null) rgbLut[b0] else b0
                     if (inputIsUint8) {
-                        dst.put(((px ushr 16) and 0xFF).toByte())
-                        dst.put(((px ushr 8) and 0xFF).toByte())
-                        dst.put((px and 0xFF).toByte())
+                        dst.put(r.toByte())
+                        dst.put(g.toByte())
+                        dst.put(b.toByte())
                     } else {
-                        dst.putFloat((((px ushr 16) and 0xFF) - 127.5f) / 127.5f)
-                        dst.putFloat((((px ushr 8) and 0xFF) - 127.5f) / 127.5f)
-                        dst.putFloat(((px and 0xFF) - 127.5f) / 127.5f)
+                        dst.putFloat((r - 127.5f) / 127.5f)
+                        dst.putFloat((g - 127.5f) / 127.5f)
+                        dst.putFloat((b - 127.5f) / 127.5f)
                     }
                 }
             }
@@ -1120,7 +1252,8 @@ class TboxVisionEngine(
         private const val TAG = "TboxVisionEngine"
         private const val MODEL_ASSET_PATH = "models/efficientdet_lite0.tflite"
         const val MODEL_INPUT_SIZE = 320
-        private const val MIN_DET_SCORE = 0.34f
+        private const val MIN_DET_SCORE = 0.25f
+        private const val MIN_VEHICLE_DET_SCORE = 0.25f
         private const val NNAPI_ZERO_FAILOVER_FRAMES = 8
         private const val NNAPI_LOW_CEILING_RECHECK_FRAMES = 15
         private const val NNAPI_PARITY_MAX_DIFF = 0.12f

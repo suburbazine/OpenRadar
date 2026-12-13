@@ -18,6 +18,7 @@ import com.openradar.core.engine.ar.CommaArSettings
 import com.openradar.core.engine.ar.CommaArTelemetry
 import com.openradar.core.engine.ar.CommaArVideoFrameHeader
 import com.openradar.core.engine.ar.SignOcrToneMapper
+import com.openradar.core.engine.ar.VisionRoi
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -70,7 +71,7 @@ class CommaArClient(
     private val appContext: Context,
     private val onTelemetrySample: ((CommaArTelemetry, Long) -> Unit)? = null,
     private val onConnectionLost: (() -> Unit)? = null,
-    private val onVisionArgbFrame: ((IntArray, Int, Int, Long) -> Unit)? = null,
+    private val onVisionArgbFrame: ((IntArray, Int, Int, VisionRoi, Long) -> Unit)? = null,
     private val onVisionSignOcrArgb: ((IntArray, Int, Int, Long) -> Unit)? = null,
     private val onAssistAck: ((Long, String, Double) -> Unit)? = null,
 ) {
@@ -728,7 +729,17 @@ class CommaArClient(
                                     try {
                                         if (wantVision) {
                                             lastVisionEmitMs = nowMs
-                                            if (subsampleYuv420ToArgb(outImg, visionArgbScratch, VISION_SAMPLE_SIZE, VISION_SAMPLE_SIZE)) {
+                                            val wantZoom = currentSettings.visionMultiEntityTrackingEnabled &&
+                                                ((headlessFramesEmitted and 1L) == 1L)
+                                            val targetRoi = if (wantZoom) VisionRoi.HORIZON_ZOOM else VisionRoi.FULL
+                                            val actualRoi = subsampleYuv420ToArgb(
+                                                image = outImg,
+                                                outArgb = visionArgbScratch,
+                                                dstW = VISION_SAMPLE_SIZE,
+                                                dstH = VISION_SAMPLE_SIZE,
+                                                roi = targetRoi,
+                                            )
+                                            if (actualRoi != null) {
                                                 headlessFramesEmitted++
                                                 if (headlessFramesEmitted == 1L) {
                                                     Log.i(TAG, "Headless vision decode active (${hdr.codecName} ${outImg.width}x${outImg.height}, crop=${outImg.cropRect})")
@@ -737,6 +748,7 @@ class CommaArClient(
                                                     visionArgbScratch,
                                                     VISION_SAMPLE_SIZE,
                                                     VISION_SAMPLE_SIZE,
+                                                    actualRoi,
                                                     wallNow,
                                                 )
                                             }
@@ -895,16 +907,29 @@ class CommaArClient(
         return dstW to dstH
     }
 
-    /** Fast subsampled YUV_420_888 -> 320x320 ARGB conversion (~1.2 ms, zero allocations). */
-    private fun subsampleYuv420ToArgb(image: Image, outArgb: IntArray, dstW: Int, dstH: Int): Boolean {
+    /** Fast subsampled YUV_420_888 -> 320x320 ARGB conversion with optional Horizon-Zoom ROI (~1.2 ms, zero allocations). */
+    private fun subsampleYuv420ToArgb(
+        image: Image,
+        outArgb: IntArray,
+        dstW: Int,
+        dstH: Int,
+        roi: VisionRoi = VisionRoi.FULL,
+    ): VisionRoi? {
         val planes = image.planes
-        if (planes.size < 3) return false
+        if (planes.size < 3) return null
         val crop = image.cropRect
         val cropLeft = crop.left.coerceAtLeast(0)
         val cropTop = crop.top.coerceAtLeast(0)
         val srcW = crop.width().takeIf { it > 0 } ?: image.width
         val srcH = crop.height().takeIf { it > 0 } ?: image.height
-        if (srcW <= 0 || srcH <= 0 || outArgb.size < dstW * dstH) return false
+        if (srcW <= 0 || srcH <= 0 || outArgb.size < dstW * dstH) return null
+
+        val roiOffX = if (roi.isFullFrame) 0 else (srcW * roi.x0).toInt().coerceIn(0, (srcW - 16).coerceAtLeast(0))
+        val roiOffY = if (roi.isFullFrame) 0 else (srcH * roi.y0).toInt().coerceIn(0, (srcH - 16).coerceAtLeast(0))
+        val roiW = if (roi.isFullFrame) srcW else (srcW * roi.width).toInt().coerceIn(16, srcW - roiOffX)
+        val roiH = if (roi.isFullFrame) srcH else (srcH * roi.height).toInt().coerceIn(16, srcH - roiOffY)
+        val sampleLeft = cropLeft + roiOffX
+        val sampleTop = cropTop + roiOffY
 
         val yPlane = planes[0]
         val uPlane = planes[1]
@@ -927,13 +952,13 @@ class CommaArClient(
 
         var outIdx = 0
         for (dy in 0 until dstH) {
-            val sy = cropTop + (dy * srcH) / dstH
+            val sy = sampleTop + (dy * roiH) / dstH
             val yRowBase = yOffset + sy * yRowStride
             val uvRow = sy ushr 1
             val uRowBase = uOffset + uvRow * uRowStride
             val vRowBase = vOffset + uvRow * vRowStride
             for (dx in 0 until dstW) {
-                val sx = cropLeft + (dx * srcW) / dstW
+                val sx = sampleLeft + (dx * roiW) / dstW
                 val yPos = yRowBase + sx * yPixStride
                 val uvCol = sx ushr 1
                 val uPos = uRowBase + uvCol * uPixStride
@@ -947,7 +972,16 @@ class CommaArClient(
                 outArgb[outIdx++] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
             }
         }
-        return true
+        return if (roi.isFullFrame) {
+            VisionRoi.FULL
+        } else {
+            VisionRoi(
+                x0 = roiOffX.toFloat() / srcW.toFloat(),
+                y0 = roiOffY.toFloat() / srcH.toFloat(),
+                width = roiW.toFloat() / srcW.toFloat(),
+                height = roiH.toFloat() / srcH.toFloat(),
+            )
+        }
     }
 
     private fun reconfigureCodecLocked(mime: String, width: Int, height: Int, surface: Surface?): Boolean {

@@ -10,6 +10,7 @@ import com.openradar.core.engine.ar.PathIntersectKind
 import com.openradar.core.engine.ar.RawEntityObservation
 import com.openradar.core.engine.ar.TrackThreatLevel
 import com.openradar.core.engine.ar.TrackedEntityKind
+import com.openradar.core.engine.ar.VisionRoi
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -259,5 +260,34 @@ class MultiEntityTrackerTest {
         val snapAccepted = tracker.update(listOf(realPedObs), camera, telemetry, vEgoMps = 0.0, settings = settings, nowMs = 1_200L)
         assertEquals("Real human-width pedestrian must be tracked", 1, snapAccepted.entities.size)
         assertEquals(TrackedEntityKind.PEDESTRIAN, snapAccepted.entities.single().kind)
+    }
+
+    @Test
+    fun alternatingHorizonZoomConfirmsDistantVehicleAndPreservesOffCenterTrack() {
+        val tracker = MultiEntityTracker()
+        val settings = CommaArSettings()
+        val telemetry = CommaArTelemetry(camWidth = camWidth, camHeight = camHeight, focalPx = 567.0, camHeightM = camHeightM)
+
+        // Distant highway vehicle at 72 m ahead (low score 0.29, only detected on alternating HORIZON_ZOOM passes)
+        val farCarObs = synthObs(TrackedEntityKind.CAR, xFwdM = 72.0, yRightM = 0.4, conf = 0.29f)
+        // Close left-lane vehicle (cx ~0.18, genuinely outside HORIZON_ZOOM crop 0.22..0.78, only seen on FULL passes)
+        val closeLeftObs = synthObs(TrackedEntityKind.CAR, xFwdM = 6.0, yRightM = -4.5, conf = 0.68f)
+
+        // Frame 1 (FULL): sees close left car only
+        tracker.update(listOf(closeLeftObs), camera, telemetry, vEgoMps = 32.0, settings = settings, activeRoi = VisionRoi.FULL, nowMs = 1_000L)
+        // Frame 2 (ZOOM): sees distant 72 m car; close left car is outside zoom ROI so must not be penalized
+        tracker.update(listOf(farCarObs), camera, telemetry, vEgoMps = 32.0, settings = settings, activeRoi = VisionRoi.HORIZON_ZOOM, nowMs = 1_250L)
+        // Frame 3 (FULL): sees close left car (now confirmed!), misses distant car (coasts 1 frame)
+        val s3 = tracker.update(listOf(closeLeftObs), camera, telemetry, vEgoMps = 32.0, settings = settings, activeRoi = VisionRoi.FULL, nowMs = 1_500L)
+        assertEquals("Both close and distant tracks should stay alive across alternating passes", 2, s3.entities.size)
+        // Frame 4 (ZOOM): sees distant car (age=2)
+        tracker.update(listOf(farCarObs), camera, telemetry, vEgoMps = 32.0, settings = settings, activeRoi = VisionRoi.HORIZON_ZOOM, nowMs = 1_750L)
+        // Frame 5 (FULL): sees close left car
+        tracker.update(listOf(closeLeftObs), camera, telemetry, vEgoMps = 32.0, settings = settings, activeRoi = VisionRoi.FULL, nowMs = 2_000L)
+        // Frame 6 (ZOOM): sees distant car (age=3 -> CONFIRMED!)
+        val s6 = tracker.update(listOf(farCarObs), camera, telemetry, vEgoMps = 32.0, settings = settings, activeRoi = VisionRoi.HORIZON_ZOOM, nowMs = 2_250L)
+
+        assertEquals("Both close and 72m distant highway vehicles should be confirmed", 2, s6.confirmedCount)
+        assertTrue("Expected confirmed track near 72 m", s6.entities.any { it.confirmed && it.xFwdM in 60.0..85.0 })
     }
 }

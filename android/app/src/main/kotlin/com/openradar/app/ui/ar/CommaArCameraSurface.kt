@@ -137,7 +137,7 @@ fun CommaArCameraSurface(
     visionSnapshot: TboxVisionSnapshot = TboxVisionSnapshot(),
     multiEntityState: MultiEntityTrackingSnapshot = MultiEntityTrackingSnapshot(),
     thermalState: TboxThermalState = TboxThermalState(),
-    onVisionBitmapSample: ((Bitmap, Float, Float) -> Unit)? = null,
+    onVisionBitmapSample: ((Bitmap, Float, Float, Boolean) -> Unit)? = null,
     onVisionSignOcrBitmap: ((Bitmap) -> Unit)? = null,
     syncedTelemetryProvider: () -> com.openradar.core.engine.ar.CommaArTelemetry?,
     onAttachSurface: (Surface?) -> Unit,
@@ -152,12 +152,14 @@ fun CommaArCameraSurface(
 ) {
     val latestAttach by rememberUpdatedState(onAttachSurface)
     val latestVisionEnabled by rememberUpdatedState(arSettings.tboxVisionEnabled)
+    val latestMultiEntityEnabled by rememberUpdatedState(arSettings.visionMultiEntityTrackingEnabled)
     val latestSignOcrEnabled by rememberUpdatedState(arSettings.visionSpeedSignOcrEnabled)
     val latestThermalState by rememberUpdatedState(thermalState)
     val latestVisionSampler by rememberUpdatedState(onVisionBitmapSample)
     val latestSignOcrSampler by rememberUpdatedState(onVisionSignOcrBitmap)
     val lastVisionSampleMs = remember { longArrayOf(0L) }
     val lastSignOcrSampleMs = remember { longArrayOf(0L) }
+    val visionFrameSlot = remember { intArrayOf(0) }
     val density = LocalDensity.current.density
 
     var boundSurface by remember { mutableIntStateOf(0) }
@@ -248,9 +250,17 @@ fun CommaArCameraSurface(
                             val sampler = latestVisionSampler
                             if (sampler != null && now - lastVisionSampleMs[0] >= thermal.targetVisionIntervalMs) {
                                 lastVisionSampleMs[0] = now
-                                val bmp = runCatching { this@apply.getBitmap(320, 320) }.getOrNull()
+                                val useHorizonZoom = latestMultiEntityEnabled && ((visionFrameSlot[0] and 1) == 1)
+                                visionFrameSlot[0]++
+                                val bmp = if (useHorizonZoom) {
+                                    val zw = this@apply.width.coerceIn(320, 640)
+                                    val zh = this@apply.height.coerceIn(240, 384)
+                                    runCatching { this@apply.getBitmap(zw, zh) }.getOrNull()
+                                } else {
+                                    runCatching { this@apply.getBitmap(320, 320) }.getOrNull()
+                                }
                                 if (bmp != null) {
-                                    sampler(bmp, this@apply.width.toFloat(), this@apply.height.toFloat())
+                                    sampler(bmp, this@apply.width.toFloat(), this@apply.height.toFloat(), useHorizonZoom)
                                     if (!bmp.isRecycled) bmp.recycle()
                                 }
                             }
@@ -1432,7 +1442,7 @@ private fun DrawScope.drawTrackedEntityPathAndTag(
     } else {
         "${entity.kind.label} $distLabel"
     }
-    if (entity.threatLevel != TrackThreatLevel.CALM || entity.xFwdM <= 95.0) {
+    if (entity.threatLevel != TrackThreatLevel.CALM || entity.xFwdM <= 115.0) {
         drawTagPill(
             centerX = ((leftX + rightX) * 0.5f).safeCoerceIn(44f * scaleFactor, size.width - 44f * scaleFactor),
             bottomY = (topY - 4f * scaleFactor).coerceAtLeast(24f * scaleFactor),

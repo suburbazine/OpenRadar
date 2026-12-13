@@ -257,6 +257,7 @@ class MultiEntityTracker {
         settings: CommaArSettings,
         maxEntities: Int = 12,
         viewportForCroppedInput: ArViewport? = null,
+        activeRoi: VisionRoi = VisionRoi.FULL,
         nowMs: Long = System.currentTimeMillis(),
     ): MultiEntityTrackingSnapshot {
         val dtMs = if (lastUpdateMs > 0L) {
@@ -345,9 +346,11 @@ class MultiEntityTracker {
             if (oi in matchedObsIdx) continue
             val po = projected[oi]
             val initVx = po.radarVxRelMps?.takeIf { it.isFinite() } ?: 0.0
+            val newId = nextTrackId++
+            matchedTrackIds.add(newId)
             tracks.add(
                 TrackState(
-                    id = nextTrackId++,
+                    id = newId,
                     kind = po.raw.kind,
                     conf = po.raw.conf,
                     x = po.xFwdM,
@@ -365,13 +368,18 @@ class MultiEntityTracker {
         }
 
         // 5. Increment miss counter & prune stale/behind tracks
-        // Scale coast timeout to the active vision cadence so low-FPS thermal tiers (1-2 FPS) never starve tracks.
-        val effectiveMaxCoastMs = max(MAX_COAST_MS, (dtMs * 2.4).toLong()).coerceAtMost(3_200L)
+        // Scale coast timeout to the active vision cadence so alternating Full/Horizon-Zoom passes
+        // and low-FPS thermal tiers (1-2 FPS) never starve distant or off-center tracks.
+        val effectiveMaxCoastMs = max(MAX_COAST_MS, (dtMs * 3.0).toLong()).coerceAtMost(3_600L)
         val it = tracks.iterator()
         while (it.hasNext()) {
             val tr = it.next()
             if (tr.id !in matchedTrackIds) {
-                tr.missedFrames++
+                val cx = (tr.x1 + tr.x2) * 0.5f
+                val cy = (tr.y1 + tr.y2) * 0.5f
+                if (activeRoi.coversPoint(cx, cy)) {
+                    tr.missedFrames++
+                }
             }
             val staleMs = nowMs - tr.lastSeenMs
             val maxMisses = if (tr.ageFrames >= 2) MAX_MISSED_FRAMES_CONFIRMED else 1
@@ -392,6 +400,7 @@ class MultiEntityTracker {
         for (tr in tracks) {
             val confirmed = tr.ageFrames >= MIN_CONFIRMED_FRAMES ||
                 (tr.radarAnchored && tr.ageFrames >= 2) ||
+                (tr.kind.isMotorVehicle && tr.conf >= 0.40f && tr.ageFrames >= 2) ||
                 (tr.conf >= 0.48f && tr.ageFrames >= 2)
             val predictedPath = if (confirmed || tr.radarAnchored) {
                 buildPredictedWorldPath(
@@ -924,8 +933,8 @@ class MultiEntityTracker {
 
     companion object {
         private const val MIN_CONFIRMED_FRAMES = 3
-        private const val MAX_MISSED_FRAMES_CONFIRMED = 2
-        private const val MAX_COAST_MS = 900L
+        private const val MAX_MISSED_FRAMES_CONFIRMED = 3
+        private const val MAX_COAST_MS = 1_250L
         private const val EGO_HALF_WIDTH_M = 1.05
         private const val MAX_PEDESTRIAN_PHYSICAL_WIDTH_M = 1.45
         private const val MAX_PEDESTRIAN_WORLD_SPEED_MPS = 6.5 // ~14.5 mph
