@@ -225,6 +225,7 @@ class RadarEngineController(private val appContext: Context) {
         onVisionArgbFrame = ::handleHeadlessVisionArgbFrame,
         onStrobeArgbFrame = ::handleHeadlessStrobeArgbFrame,
         onVisionSignOcrArgb = ::handleHeadlessSignOcrArgbFrame,
+        onVisionSignBurstJob = ::handleHeadlessSignBurstJob,
         onAssistAck = ::handleBridgeAssistAck,
     )
     private val arModeArbiter = ArModeArbiter()
@@ -890,6 +891,13 @@ class RadarEngineController(private val appContext: Context) {
             settings = cfg,
             nowMs = System.currentTimeMillis(),
         )
+    }
+
+    private fun handleHeadlessSignBurstJob(job: com.openradar.core.engine.ar.SignBurstJob) {
+        val cfg = settings.value.commaAr
+        if (!cfg.enabled || !cfg.tboxVisionEnabled || !cfg.visionSpeedSignOcrEnabled) return
+        if (currentEgoSpeedMps() < 2.2) return
+        tboxVisionEngine.submitSignBurstJob(job = job, settings = cfg)
     }
 
     private fun handleHeadlessSignOcrArgbFrame(

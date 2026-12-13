@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.os.Build
 import android.os.SystemClock
 import android.util.Log
+import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.TextRecognizer
@@ -14,12 +15,20 @@ import com.openradar.core.engine.ar.CommaArSettings
 import com.openradar.core.engine.ar.EfficientDetRawDecoder
 import com.openradar.core.engine.ar.EmergencyStrobeDetector
 import com.openradar.core.engine.ar.NightTaillightDetector
+import com.openradar.core.engine.ar.ParsedSpeedSign
+import com.openradar.core.engine.ar.PassingSignBurstDetector
+import com.openradar.core.engine.ar.PassingSignBurstTracker
 import com.openradar.core.engine.ar.RawEntityObservation
+import com.openradar.core.engine.ar.SignBurstConsensusVoter
+import com.openradar.core.engine.ar.SignBurstEnhancer
+import com.openradar.core.engine.ar.SignBurstJob
+import com.openradar.core.engine.ar.SignEnhancementBracket
 import com.openradar.core.engine.ar.SignOcrToneMapper
 import com.openradar.core.engine.ar.SpeedLimitSignOcrParser
 import com.openradar.core.engine.ar.SpeedSignTemporalFilter
 import com.openradar.core.engine.ar.TboxThermalState
 import com.openradar.core.engine.ar.TboxVisionSnapshot
+import com.openradar.core.engine.ar.ThermalThrottleTier
 import com.openradar.core.engine.ar.TrackedEntityKind
 import com.openradar.core.engine.ar.TrafficLightColorClassifier
 import com.openradar.core.engine.ar.TrafficLightState
@@ -40,6 +49,7 @@ import java.nio.ByteOrder
 import java.nio.MappedByteBuffer
 import java.nio.channels.FileChannel
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
 import kotlin.math.min
@@ -67,8 +77,19 @@ class TboxVisionEngine(
         }
     }
 
+    // Dedicated low-priority background worker for 2–6 s multi-bracket post-processing of passing-sign
+    // burst snapshots (zero contention with 60 FPS UI, 10 FPS strobe, or NPU vehicle tracking).
+    private val signBurstExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "SignBurstPostProc").apply {
+            isDaemon = true
+            priority = Thread.MIN_PRIORITY + 1
+        }
+    }
+
     private val busy = AtomicBoolean(false)
     private val ocrBusy = AtomicBoolean(false)
+    private val signProbeBusy = AtomicBoolean(false)
+    private val signBurstDraining = AtomicBoolean(false)
 
     private val _snapshot = MutableStateFlow(TboxVisionSnapshot())
     val snapshot: StateFlow<TboxVisionSnapshot> = _snapshot.asStateFlow()
@@ -76,11 +97,19 @@ class TboxVisionEngine(
     @Volatile private var closed = false
     @Volatile private var activeDelegateName = "INIT"
     @Volatile private var lastOcrStartMs = 0L
+    @Volatile private var lastSignProbeMs = 0L
+    @Volatile private var lastNightBlindOcrMs = 0L
     @Volatile private var lastHighResOcrSubmitMs = 0L
     @Volatile private var totalOcrRuns = 0L
+    @Volatile private var totalSignProbes = 0L
+    @Volatile private var totalBurstJobsDone = 0L
     @Volatile private var lastConfirmedSignLogMph = 0
     @Volatile private var lastSignToneLogMs = 0L
     @Volatile private var lastRawOcrLogMs = 0L
+
+    private val arSignBurstTracker = PassingSignBurstTracker()
+    private val signBurstLock = Any()
+    private val signBurstQueue = ArrayDeque<SignBurstJob>(2)
 
     // Interpreter & delegates (ONLY touched on executor!)
     private var initialized = false
@@ -161,6 +190,8 @@ class TboxVisionEngine(
                 lastLoggedEmergencyActive = false
             }
             speedSignFilter.reset()
+            arSignBurstTracker.reset()
+            synchronized(signBurstLock) { signBurstQueue.clear() }
             latestRawOcrBlocks = null
             fpsWindowStartMs = 0L
             fpsCount = 0
@@ -392,7 +423,168 @@ class TboxVisionEngine(
     }
 
     /**
-     * Submits a high-resolution camera bitmap (when the AR TextureView is open) for native sign ROI OCR.
+     * Enqueues a finalized passing-sign burst (top-3 sharpest raw crops from native 1344x760 video)
+     * for asynchronous 2–6 s multi-exposure + unsharp-masked OCR post-processing on [signBurstExecutor].
+     */
+    fun submitSignBurstJob(
+        job: SignBurstJob,
+        settings: CommaArSettings,
+    ) {
+        if (closed || !settings.enabled || !settings.tboxVisionEnabled || !settings.visionSpeedSignOcrEnabled) return
+        if (!thermalStateProvider().signOcrAllowed || job.frames.isEmpty()) return
+        synchronized(signBurstLock) {
+            while (signBurstQueue.size >= MAX_PENDING_BURST_JOBS) {
+                signBurstQueue.removeFirst()
+            }
+            signBurstQueue.addLast(job)
+        }
+        Log.i(
+            "SignBurst",
+            "Queued job #${job.jobId}: side=${job.side} frames=${job.frames.size} " +
+                "peakArea=${job.peakAreaPx}px peakLuma=${job.peakLuma} " +
+                "bestCrop=${job.frames.first().width}x${job.frames.first().height}",
+        )
+        if (signBurstDraining.compareAndSet(false, true)) {
+            signBurstExecutor.execute { drainSignBurstQueue() }
+        }
+    }
+
+    private fun drainSignBurstQueue() {
+        try {
+            while (!closed) {
+                val job = synchronized(signBurstLock) {
+                    if (signBurstQueue.isEmpty()) null else signBurstQueue.removeFirst()
+                } ?: break
+                val recognizer = textRecognizer ?: continue
+                if (!thermalStateProvider().signOcrAllowed) continue
+                processSignBurstJob(job, recognizer)
+            }
+        } catch (t: Throwable) {
+            Log.w("SignBurst", "Burst post-processor error: ${t.message}")
+        } finally {
+            signBurstDraining.set(false)
+            val hasMore = synchronized(signBurstLock) { signBurstQueue.isNotEmpty() }
+            if (hasMore && !closed && signBurstDraining.compareAndSet(false, true)) {
+                signBurstExecutor.execute { drainSignBurstQueue() }
+            }
+        }
+    }
+
+    private fun processSignBurstJob(job: SignBurstJob, recognizer: TextRecognizer) {
+        val t0 = SystemClock.elapsedRealtime()
+        val brackets = SignEnhancementBracket.entries
+        val totalPlanned = job.frames.size * brackets.size
+        val voter = SignBurstConsensusVoter()
+        var earlyConfirmed: ParsedSpeedSign? = null
+        var passIndex = 0
+
+        outer@ for (fIdx in job.frames.indices) {
+            val frame = job.frames[fIdx]
+            for (bracket in brackets) {
+                if (closed || !thermalStateProvider().signOcrAllowed) break@outer
+                passIndex++
+                val enhancedArgb = SignBurstEnhancer.renderBracketArgb(frame, bracket)
+                if (enhancedArgb.isEmpty()) continue
+                var cropBmp: Bitmap? = null
+                var upBmp: Bitmap? = null
+                try {
+                    cropBmp = Bitmap.createBitmap(enhancedArgb, frame.width, frame.height, Bitmap.Config.ARGB_8888)
+                    val targetW = (frame.width * 2.5f).toInt().coerceIn(360, 620)
+                    val scale = targetW.toFloat() / frame.width.toFloat()
+                    val targetH = (frame.height * scale).toInt().coerceIn(240, 540)
+                    upBmp = Bitmap.createScaledBitmap(cropBmp, targetW, targetH, true)
+                    val textResult = Tasks.await(
+                        recognizer.process(InputImage.fromBitmap(upBmp, 0)),
+                        2_000L,
+                        TimeUnit.MILLISECONDS,
+                    )
+                    totalOcrRuns++
+                    val blocks = textResult.textBlocks.mapNotNull { it.text?.trim()?.takeIf { s -> s.isNotEmpty() } }
+                    if (blocks.isNotEmpty()) {
+                        Log.i(
+                            "SignBurst",
+                            "Job #${job.jobId} pass $passIndex/$totalPlanned [f$fIdx ${bracket.label}] blocks=${blocks.take(4)}",
+                        )
+                    }
+                    val consensus = voter.recordPass(fIdx, blocks)
+                    if (consensus != null) {
+                        earlyConfirmed = consensus
+                        break@outer
+                    }
+                } catch (t: Throwable) {
+                    Log.w("SignBurst", "Job #${job.jobId} pass $passIndex error: ${t.message}")
+                } finally {
+                    if (upBmp != null && upBmp !== cropBmp && !upBmp.isRecycled) upBmp.recycle()
+                    if (cropBmp != null && !cropBmp.isRecycled) cropBmp.recycle()
+                }
+
+                // Gentle thermal-aware yield between passes so post-processing glides smoothly over 2–6 s
+                val paceMs = when (thermalStateProvider().tier) {
+                    ThermalThrottleTier.NOMINAL -> 45L
+                    ThermalThrottleTier.WARM -> 100L
+                    ThermalThrottleTier.THROTTLED -> 165L
+                    ThermalThrottleTier.CRITICAL -> 250L
+                }
+                try {
+                    Thread.sleep(paceMs)
+                } catch (_: InterruptedException) {
+                    break@outer
+                }
+            }
+        }
+
+        totalBurstJobsDone++
+        val elapsedMs = (SystemClock.elapsedRealtime() - t0).coerceAtLeast(1L)
+        val decision = earlyConfirmed ?: voter.finalizeDecision()
+        if (decision != null) {
+            Log.i(
+                "SignBurst",
+                "Job #${job.jobId} CONFIRMED ${decision.speedMph} mph " +
+                    "(wz=${decision.isWorkZone}, conf=${"%.2f".format(decision.confidence)}, " +
+                    "passes=${voter.totalPassesRun}/$totalPlanned, elapsed=${elapsedMs}ms)",
+            )
+            publishParsedSpeedSign(decision, listOf("BURST#${job.jobId}"))
+        } else {
+            Log.i(
+                "SignBurst",
+                "Job #${job.jobId} finished (${voter.totalPassesRun}/$totalPlanned passes, ${elapsedMs}ms) -> no speed limit",
+            )
+        }
+    }
+
+    private fun publishParsedSpeedSign(parsed: ParsedSpeedSign, rawBlocks: List<String>) {
+        executor.execute {
+            val now = System.currentTimeMillis()
+            val confirmed = speedSignFilter.update(parsed, now)
+            if (confirmed != null) {
+                if (confirmed.speedMph != lastConfirmedSignLogMph) {
+                    lastConfirmedSignLogMph = confirmed.speedMph
+                    Log.i(
+                        TAG,
+                        "Speed sign OCR confirmed: ${confirmed.speedMph} mph " +
+                            "(wz=${confirmed.isWorkZone}, conf=${"%.2f".format(confirmed.confidence)}, raw=${rawBlocks.take(3)})",
+                    )
+                }
+                val prev = _snapshot.value
+                val updated = prev.copy(
+                    signSpeedLimitMph = confirmed.speedMph,
+                    signWorkZone = confirmed.isWorkZone,
+                    signConf = confirmed.confidence,
+                    signConfirmedAtMs = confirmed.confirmedAtMs,
+                    workZone = prev.workZone || confirmed.isWorkZone,
+                    workZoneConf = max(prev.workZoneConf, if (confirmed.isWorkZone) confirmed.confidence else 0f),
+                    updatedAtMs = now,
+                )
+                _snapshot.value = updated
+                onSnapshotUpdated?.invoke(updated)
+            }
+        }
+    }
+
+    /**
+     * Submits a high-resolution camera bitmap (when the AR TextureView is open) for native sign ROI
+     * burst probing (~5.5 FPS at night -> captures top-3 golden crops for async 2–6 s multi-bracket
+     * post-processing while keeping blind night ML Kit idle ~85% of the time) + live daylight OCR.
      */
     fun submitSignOcrBitmap(
         bitmap: Bitmap,
@@ -404,17 +596,20 @@ class TboxVisionEngine(
         val thermal = thermalStateProvider()
         if (!thermal.signOcrAllowed) return
         if (vEgoMps < MIN_OCR_SPEED_MPS || bitmap.isRecycled || bitmap.width < 64 || bitmap.height < 64) return
-        if ((nowMs - lastOcrStartMs) < thermal.targetOcrIntervalMs.coerceAtLeast(OCR_INTERVAL_MS)) return
+        val probeIntervalMs = if (thermal.tier == ThermalThrottleTier.THROTTLED) 300L else SIGN_PROBE_INTERVAL_MS
+        if ((nowMs - lastSignProbeMs) < probeIntervalMs) return
         val recognizer = textRecognizer ?: return
-        if (!ocrBusy.compareAndSet(false, true)) return
-        lastOcrStartMs = nowMs
+        if (!signProbeBusy.compareAndSet(false, true)) return
+        lastSignProbeMs = nowMs
         lastHighResOcrSubmitMs = nowMs
-        totalOcrRuns++
+        totalSignProbes++
 
         val w = bitmap.width
         val h = bitmap.height
-        val slot = totalOcrRuns.toInt()
-        val scanLeft = (slot % 5) == 4
+        val slot = totalSignProbes.toInt()
+        // Keep locked on right shoulder while a passing-sign burst is actively growing;
+        // check left median in 2-frame pairs (slots 8,9 of every 10) so real median signs get >= 2 frames!
+        val scanLeft = !arSignBurstTracker.isBurstActive && (slot % 10) >= 8
         val rx0 = (w * (if (scanLeft) 0.02f else 0.38f)).toInt().coerceIn(0, w - 16)
         val ry0 = (h * 0.10f).toInt().coerceIn(0, h - 16)
         val rw = (w * (if (scanLeft) 0.50f else 0.60f)).toInt().coerceIn(16, w - rx0)
@@ -425,36 +620,85 @@ class TboxVisionEngine(
             true
         }.getOrDefault(false)
         if (!ok) {
-            ocrBusy.set(false)
+            signProbeBusy.set(false)
             return
         }
         executor.execute {
-            val stats = SignOcrToneMapper.analyzeArgbLuma(roiPixels, rw, rh)
-            val mode = SignOcrToneMapper.selectMode(stats, slot)
-            // On 50% of night slots (slots 2,3,6,7 -> covers both SHADOW_LIFT and GLARE_RECOVERY),
-            // crop and 2x-upscale the brightest retroreflective shoulder sign candidate for ML Kit.
-            val brightCrop = if (stats.isNightScene && ((slot ushr 1) and 1) == 1) {
-                SignOcrToneMapper.findBrightSignCrop(roiPixels, rw, rh, stats, scanLeft)
-            } else {
-                null
+            try {
+                val stats = SignOcrToneMapper.analyzeArgbLuma(roiPixels, rw, rh)
+                val mode = SignOcrToneMapper.selectMode(stats, slot)
+
+                if (stats.isNightScene) {
+                    // 1. Ultra-fast passing-sign burst probe on RAW pixels (< 1 ms, zero ML Kit load!)
+                    val candidate = PassingSignBurstDetector.extractCandidateFromArgb(
+                        roiArgb = roiPixels,
+                        width = rw,
+                        height = rh,
+                        stats = stats,
+                        scanLeftSide = scanLeft,
+                        nowMs = nowMs,
+                    )
+                    val burstJob = arSignBurstTracker.update(candidate, nowMs)
+                    if (burstJob != null) {
+                        submitSignBurstJob(burstJob, settings)
+                    }
+
+                    if (lastSignToneLogMs == 0L || (nowMs - lastSignToneLogMs) >= 15_000L) {
+                        lastSignToneLogMs = nowMs
+                        val burstTag = if (arSignBurstTracker.isBurstActive) "CAPTURING" else "idle(jobs=$totalBurstJobsDone)"
+                        Log.i(
+                            "SignOcrTone",
+                            "mode=$mode mean=${stats.meanLuma} p95=${stats.p95Luma} max=${stats.maxLuma} " +
+                                "roi=${rw}x${rh} burst=$burstTag side=${if (scanLeft) "L" else "R"} src=ar_bmp",
+                        )
+                    }
+
+                    // 2. Skip blind live ML Kit OCR on dark empty night highway except a light 2.5 s safety-net scan
+                    if (arSignBurstTracker.isBurstActive ||
+                        (nowMs - lastNightBlindOcrMs) < NIGHT_BLIND_OCR_INTERVAL_MS
+                    ) {
+                        return@execute
+                    }
+                    if (!ocrBusy.compareAndSet(false, true)) return@execute
+                    lastOcrStartMs = nowMs
+                    lastNightBlindOcrMs = nowMs
+                    totalOcrRuns++
+                    val brightCrop = SignOcrToneMapper.findBrightSignCrop(roiPixels, rw, rh, stats, scanLeft)
+                    SignOcrToneMapper.applyLutInPlace(roiPixels, rw, rh, mode)
+                    val enhanced = buildSignOcrBitmap(roiPixels, rw, rh, brightCrop)
+                    if (enhanced == null) {
+                        ocrBusy.set(false)
+                        return@execute
+                    }
+                    runSignRecognizer(recognizer, enhanced, nowMs, if (brightCrop != null) "ar_2x" else "ar_full")
+                } else {
+                    // Daylight: flush any trailing night burst and run full live native-res daylight OCR
+                    arSignBurstTracker.update(null, nowMs)?.let { submitSignBurstJob(it, settings) }
+                    if ((nowMs - lastOcrStartMs) < thermal.targetOcrIntervalMs.coerceAtLeast(OCR_INTERVAL_MS)) {
+                        return@execute
+                    }
+                    if (!ocrBusy.compareAndSet(false, true)) return@execute
+                    lastOcrStartMs = nowMs
+                    totalOcrRuns++
+                    SignOcrToneMapper.applyLutInPlace(roiPixels, rw, rh, mode)
+                    if (lastSignToneLogMs == 0L || (nowMs - lastSignToneLogMs) >= 15_000L) {
+                        lastSignToneLogMs = nowMs
+                        Log.i(
+                            "SignOcrTone",
+                            "mode=$mode mean=${stats.meanLuma} p95=${stats.p95Luma} max=${stats.maxLuma} " +
+                                "roi=${rw}x${rh} crop=full side=${if (scanLeft) "L" else "R"} src=ar_bmp",
+                        )
+                    }
+                    val enhanced = buildSignOcrBitmap(roiPixels, rw, rh, null)
+                    if (enhanced == null) {
+                        ocrBusy.set(false)
+                        return@execute
+                    }
+                    runSignRecognizer(recognizer, enhanced, nowMs, "ar_day")
+                }
+            } finally {
+                signProbeBusy.set(false)
             }
-            SignOcrToneMapper.applyLutInPlace(roiPixels, rw, rh, mode)
-            if (lastSignToneLogMs == 0L || (nowMs - lastSignToneLogMs) >= 15_000L) {
-                lastSignToneLogMs = nowMs
-                val cropLabel = brightCrop?.let { "${it.width}x${it.height}->2x" } ?: "full"
-                Log.i(
-                    "SignOcrTone",
-                    "mode=$mode mean=${stats.meanLuma} p95=${stats.p95Luma} max=${stats.maxLuma} " +
-                        "roi=${rw}x${rh} crop=$cropLabel side=${if (scanLeft) "L" else "R"} src=ar_bmp",
-                )
-            }
-            val enhanced = buildSignOcrBitmap(roiPixels, rw, rh, brightCrop)
-            if (enhanced == null) {
-                ocrBusy.set(false)
-                return@execute
-            }
-            val srcTag = if (brightCrop != null) "ar_2x" else "ar_full"
-            runSignRecognizer(recognizer, enhanced, nowMs, srcTag)
         }
     }
 
@@ -512,32 +756,7 @@ class TboxVisionEngine(
                         )
                     }
                     if (parsed != null) {
-                        executor.execute {
-                            val now = System.currentTimeMillis()
-                            val confirmed = speedSignFilter.update(parsed, now)
-                            if (confirmed != null) {
-                                if (confirmed.speedMph != lastConfirmedSignLogMph) {
-                                    lastConfirmedSignLogMph = confirmed.speedMph
-                                    Log.i(
-                                        TAG,
-                                        "Speed sign OCR confirmed: ${confirmed.speedMph} mph " +
-                                            "(wz=${confirmed.isWorkZone}, conf=${"%.2f".format(confirmed.confidence)}, raw=${blocks.take(3)})",
-                                    )
-                                }
-                                val prev = _snapshot.value
-                                val updated = prev.copy(
-                                    signSpeedLimitMph = confirmed.speedMph,
-                                    signWorkZone = confirmed.isWorkZone,
-                                    signConf = confirmed.confidence,
-                                    signConfirmedAtMs = confirmed.confirmedAtMs,
-                                    workZone = prev.workZone || confirmed.isWorkZone,
-                                    workZoneConf = max(prev.workZoneConf, if (confirmed.isWorkZone) confirmed.confidence else 0f),
-                                    updatedAtMs = now,
-                                )
-                                _snapshot.value = updated
-                                onSnapshotUpdated?.invoke(updated)
-                            }
-                        }
+                        publishParsedSpeedSign(parsed, blocks)
                     }
                 }
             }
@@ -549,6 +768,8 @@ class TboxVisionEngine(
 
     fun shutdown() {
         closed = true
+        synchronized(signBurstLock) { signBurstQueue.clear() }
+        signBurstExecutor.shutdownNow()
         executor.execute {
             runCatching { interpreter?.close() }
             runCatching { nnApiDelegate?.close() }
@@ -1488,6 +1709,9 @@ class TboxVisionEngine(
         private const val NNAPI_LOW_CEILING_RECHECK_FRAMES = 15
         private const val NNAPI_PARITY_MAX_DIFF = 0.12f
         private const val OCR_INTERVAL_MS = 300L
+        private const val SIGN_PROBE_INTERVAL_MS = 175L // ~5.7 FPS lightweight passing-sign burst trigger
+        private const val NIGHT_BLIND_OCR_INTERVAL_MS = 2_500L // Light night fallback when no sign burst is active
+        private const val MAX_PENDING_BURST_JOBS = 3
         private const val MIN_OCR_SPEED_MPS = 2.2 // ~5 mph (catches city & school-zone signs too)
 
         // Verified 0-based indices against labels.txt embedded inside official efficientdet_lite0.tflite

@@ -17,6 +17,9 @@ import com.openradar.core.engine.ar.CommaArLinkState
 import com.openradar.core.engine.ar.CommaArSettings
 import com.openradar.core.engine.ar.CommaArTelemetry
 import com.openradar.core.engine.ar.CommaArVideoFrameHeader
+import com.openradar.core.engine.ar.PassingSignBurstDetector
+import com.openradar.core.engine.ar.PassingSignBurstTracker
+import com.openradar.core.engine.ar.SignBurstJob
 import com.openradar.core.engine.ar.SignOcrToneMapper
 import com.openradar.core.engine.ar.VisionRoi
 import kotlinx.coroutines.CoroutineScope
@@ -74,6 +77,7 @@ class CommaArClient(
     private val onVisionArgbFrame: ((IntArray, Int, Int, VisionRoi, Long) -> Unit)? = null,
     private val onStrobeArgbFrame: ((IntArray, Int, Int, Long) -> Unit)? = null,
     private val onVisionSignOcrArgb: ((IntArray, Int, Int, SignOcrToneMapper.BrightSignCrop?, Long) -> Unit)? = null,
+    private val onVisionSignBurstJob: ((SignBurstJob) -> Unit)? = null,
     private val onAssistAck: ((Long, String, Double) -> Unit)? = null,
 ) {
 
@@ -140,8 +144,12 @@ class CommaArClient(
     private var lastVisionEmitMs: Long = 0L
     private var lastStrobeEmitMs: Long = 0L
     private var lastSignOcrEmitMs: Long = 0L
+    private var lastSignProbeEmitMs: Long = 0L
+    private var lastNightBlindOcrMs: Long = 0L
     private var signOcrSlotIndex: Int = 0
     private val signLumaHistScratch: IntArray = IntArray(256)
+    private val signRawLumaScratch: ByteArray = ByteArray(SIGN_OCR_MAX_W * SIGN_OCR_MAX_H)
+    private val headlessSignBurstTracker = PassingSignBurstTracker()
     private var lastSignToneLogMs: Long = 0L
     private var headlessFramesEmitted: Long = 0L
     private var loggedNullOutputImage: Boolean = false
@@ -724,11 +732,11 @@ class CommaArClient(
                             val wantStrobe = onStrobeArgbFrame != null &&
                                 currentSettings.visionEmergencyLightsEnabled &&
                                 (nowMs - lastStrobeEmitMs) >= STROBE_MIN_INTERVAL_MS
-                            val wantSignOcr = onVisionSignOcrArgb != null &&
+                            val wantSignProbe = (onVisionSignOcrArgb != null || onVisionSignBurstJob != null) &&
                                 currentSettings.visionSpeedSignOcrEnabled &&
                                 dynamicSignOcrAllowed &&
-                                (nowMs - lastSignOcrEmitMs) >= dynamicSignOcrIntervalMs
-                            if (wantVision || wantStrobe || wantSignOcr) {
+                                (nowMs - lastSignProbeEmitMs) >= SIGN_PROBE_MIN_INTERVAL_MS
+                            if (wantVision || wantStrobe || wantSignProbe) {
                                 val outImg = runCatching { codec.getOutputImage(outIdx) }.getOrNull()
                                 if (outImg != null) {
                                     val wallNow = System.currentTimeMillis()
@@ -777,19 +785,23 @@ class CommaArClient(
                                                 )
                                             }
                                         }
-                                        if (wantSignOcr) {
-                                            lastSignOcrEmitMs = nowMs
+                                        if (wantSignProbe) {
+                                            lastSignProbeEmitMs = nowMs
                                             val slot = signOcrSlotIndex++
-                                            val scanLeft = (slot % 5) == 4
-                                            val frame = extractNativeSignOcrLuma(outImg, signOcrScratch, scanLeft, slot, nowMs)
+                                            val scanLeft = !headlessSignBurstTracker.isBurstActive && (slot % 10) >= 8
+                                            val frame = extractNativeSignOcrLuma(outImg, signOcrScratch, scanLeft, slot, nowMs, wallNow)
                                             if (frame != null) {
-                                                onVisionSignOcrArgb?.invoke(
-                                                    signOcrScratch,
-                                                    frame.width,
-                                                    frame.height,
-                                                    frame.brightCrop,
-                                                    wallNow,
-                                                )
+                                                frame.burstJob?.let { onVisionSignBurstJob?.invoke(it) }
+                                                if (frame.emitLiveOcr) {
+                                                    lastSignOcrEmitMs = nowMs
+                                                    onVisionSignOcrArgb?.invoke(
+                                                        signOcrScratch,
+                                                        frame.width,
+                                                        frame.height,
+                                                        frame.brightCrop,
+                                                        wallNow,
+                                                    )
+                                                }
                                             }
                                         }
                                     } finally {
@@ -843,14 +855,15 @@ class CommaArClient(
         val width: Int,
         val height: Int,
         val brightCrop: SignOcrToneMapper.BrightSignCrop?,
+        val burstJob: SignBurstJob?,
+        val emitLiveOcr: Boolean,
     )
 
     /**
-     * Extracts a 1:1 native-resolution monochrome (Y luma plane) sign ROI directly from the
-     * decoded 1344x760 HEVC frame with auto night shadow-lift / headlight glare-recovery LUTs
-     * (<0.7 ms, zero per-frame allocations).
-     * Alternates right-shoulder/overhead (80%) and left-median/overhead (20%) zones, plus 2x
-     * bright-sign crop detection on 50% of night slots.
+     * Probes the native 1344x760 HEVC Y-luma plane at ~6.6 FPS for passing retroreflective signs:
+     * - At night: captures raw 50 KB golden crops into [headlessSignBurstTracker] for 2–6 s async
+     *   multi-exposure post-processing while throttling blind live OCR to 2.5 s (~85% CPU savings!).
+     * - In daylight: runs full live native-res OCR at `dynamicSignOcrIntervalMs`.
      */
     private fun extractNativeSignOcrLuma(
         image: Image,
@@ -858,6 +871,7 @@ class CommaArClient(
         scanLeftSide: Boolean,
         slotIndex: Int,
         nowMs: Long,
+        wallNowMs: Long,
     ): NativeSignOcrFrame? {
         val planes = image.planes
         if (planes.isEmpty()) return null
@@ -920,18 +934,57 @@ class CommaArClient(
         val mode = SignOcrToneMapper.selectMode(stats, slotIndex)
         val lut = SignOcrToneMapper.lutFor(mode)
 
-        var outIdx = 0
-        for (dy in 0 until dstH) {
-            val sy = ry0 + dy * step
-            val rowBase = yOffset + sy * yRowStride
-            for (dx in 0 until dstW) {
-                val sx = rx0 + dx * step
-                val pos = rowBase + sx * yPixStride
-                val luma = if (pos < yLimit) (yBuf.get(pos).toInt() and 0xFF) else 0
-                outArgb[outIdx++] = lut[luma]
+        var burstJob: SignBurstJob? = null
+        val wantLiveOcr: Boolean
+
+        if (stats.isNightScene) {
+            // Copy raw Y-luma directly into scratch bytes (< 0.3 ms) for crisp un-clipped burst snapshots
+            var lumaIdx = 0
+            for (dy in 0 until dstH) {
+                val sy = ry0 + dy * step
+                val rowBase = yOffset + sy * yRowStride
+                for (dx in 0 until dstW) {
+                    val sx = rx0 + dx * step
+                    val pos = rowBase + sx * yPixStride
+                    signRawLumaScratch[lumaIdx++] = if (pos < yLimit) yBuf.get(pos) else 0
+                }
+            }
+            val cand = PassingSignBurstDetector.extractCandidateFromLuma(
+                roiLuma = signRawLumaScratch,
+                width = dstW,
+                height = dstH,
+                stats = stats,
+                scanLeftSide = scanLeftSide,
+                nowMs = wallNowMs,
+            )
+            burstJob = headlessSignBurstTracker.update(cand, wallNowMs)
+            wantLiveOcr = !headlessSignBurstTracker.isBurstActive &&
+                (nowMs - lastNightBlindOcrMs) >= NIGHT_BLIND_OCR_INTERVAL_MS
+            if (wantLiveOcr) {
+                lastNightBlindOcrMs = nowMs
+                for (i in 0 until (dstW * dstH)) {
+                    outArgb[i] = lut[signRawLumaScratch[i].toInt() and 0xFF]
+                }
+            }
+        } else {
+            burstJob = headlessSignBurstTracker.update(null, wallNowMs)
+            wantLiveOcr = (nowMs - lastSignOcrEmitMs) >= dynamicSignOcrIntervalMs
+            if (wantLiveOcr) {
+                var outIdx = 0
+                for (dy in 0 until dstH) {
+                    val sy = ry0 + dy * step
+                    val rowBase = yOffset + sy * yRowStride
+                    for (dx in 0 until dstW) {
+                        val sx = rx0 + dx * step
+                        val pos = rowBase + sx * yPixStride
+                        val luma = if (pos < yLimit) (yBuf.get(pos).toInt() and 0xFF) else 0
+                        outArgb[outIdx++] = lut[luma]
+                    }
+                }
             }
         }
-        val brightCrop = if (stats.isNightScene && ((slotIndex ushr 1) and 1) == 1) {
+
+        val brightCrop = if (wantLiveOcr && stats.isNightScene) {
             val rawThresh = maxOf(95, (stats.p95Luma + 35).coerceAtMost(175))
             val mappedThresh = lut[rawThresh] and 0xFF
             SignOcrToneMapper.findBrightSignCrop(
@@ -947,14 +1000,15 @@ class CommaArClient(
         }
         if (lastSignToneLogMs == 0L || (nowMs - lastSignToneLogMs) >= 15_000L) {
             lastSignToneLogMs = nowMs
+            val burstLabel = if (headlessSignBurstTracker.isBurstActive) "CAPTURING" else "idle"
             val cropLabel = brightCrop?.let { "${it.width}x${it.height}->2x" } ?: "full"
             Log.i(
                 "SignOcrTone",
                 "mode=$mode mean=${stats.meanLuma} p95=${stats.p95Luma} max=${stats.maxLuma} " +
-                    "roi=${dstW}x${dstH} crop=$cropLabel side=${if (scanLeftSide) "L" else "R"} src=hevc_y",
+                    "roi=${dstW}x${dstH} burst=$burstLabel crop=$cropLabel side=${if (scanLeftSide) "L" else "R"} src=hevc_y",
             )
         }
-        return NativeSignOcrFrame(dstW, dstH, brightCrop)
+        return NativeSignOcrFrame(dstW, dstH, brightCrop, burstJob, wantLiveOcr)
     }
 
     /** Fast subsampled YUV_420_888 -> 320x320 ARGB conversion with optional Horizon-Zoom ROI (~1.2 ms, zero allocations). */
@@ -1207,7 +1261,9 @@ class CommaArClient(
         private const val STROBE_SAMPLE_W = 160
         private const val STROBE_SAMPLE_H = 90
         private const val STROBE_MIN_INTERVAL_MS = 100L // ~10 FPS dedicated emergency strobe pass (<0.4 ms)
-        private const val SIGN_OCR_MIN_INTERVAL_MS = 320L // ~3.1 Hz native-res highway sign OCR
+        private const val SIGN_OCR_MIN_INTERVAL_MS = 320L // ~3.1 Hz native-res highway sign OCR (daylight)
+        private const val SIGN_PROBE_MIN_INTERVAL_MS = 150L // ~6.6 Hz lightweight passing-sign burst probe (<0.4 ms)
+        private const val NIGHT_BLIND_OCR_INTERVAL_MS = 2_500L // Light night fallback when no sign burst is active
         private const val SIGN_OCR_MAX_W = 800
         private const val SIGN_OCR_MAX_H = 440
     }

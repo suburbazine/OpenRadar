@@ -283,10 +283,11 @@ fun CommaArCameraSurface(
                                 }
                             }
                             val ocrSampler = latestSignOcrSampler
+                            val ocrProbeIntervalMs = if (thermal.tier == ThermalThrottleTier.THROTTLED) 300L else 180L
                             if (ocrSampler != null &&
                                 latestSignOcrEnabled &&
                                 thermal.signOcrAllowed &&
-                                now - lastSignOcrSampleMs[0] >= thermal.targetOcrIntervalMs
+                                now - lastSignOcrSampleMs[0] >= ocrProbeIntervalMs
                             ) {
                                 lastSignOcrSampleMs[0] = now
                                 // Capture at native stream resolution (1344x760) instead of downscaled 800x480 screen size
