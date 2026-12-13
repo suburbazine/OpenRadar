@@ -302,6 +302,91 @@ class TboxAssistEngineTests {
             val res = det10.analyzeArgb(px, fw, fh, nowMs = 1_000L + i * 100L)
             assertFalse("Mixed-resolution frames must auto-reset history and never synthesize false strobe", res.emergencyVehicle)
         }
+
+        // 11. Dull red/blue highway reflectors flashing periodically at 78 mph -> MUST NEVER trigger
+        val det11 = EmergencyStrobeDetector()
+        for (i in 0 until 12) {
+            val px = IntArray(w * h) { rgb(12, 14, 18) }
+            if (i % 2 == 0) {
+                for (y in 54..62) {
+                    for (x in 72..82) {
+                        px[y * w + x] = rgb(208, 32, 30) // Dull red reflector (r < 232)
+                    }
+                }
+                for (y in 54..62) {
+                    for (x in 94..104) {
+                        px[y * w + x] = rgb(30, 80, 210) // Dull blue reflector (b < 225)
+                    }
+                }
+            }
+            val res = det11.analyzeArgb(px, w, h, nowMs = 1_000L + i * 100L)
+            assertFalse("Dull retroreflective red/blue highway markers must never trigger emergency", res.emergencyVehicle)
+        }
+
+        // 12. Small bright 2x2 px red guardrail reflectors passing outer edge (gx=0, gx=15) & small taillight+headlight -> MUST NEVER trigger
+        val det12 = EmergencyStrobeDetector()
+        for (i in 0 until 12) {
+            val px = IntArray(w * h) { rgb(12, 14, 18) }
+            if (i % 2 == 0) {
+                // Far-left & far-right guardrail reflectors
+                for (y in 58..61) {
+                    for (x in 1..4) px[y * w + x] = rgb(248, 20, 20)
+                    for (x in 154..157) px[y * w + x] = rgb(248, 20, 20)
+                }
+                // Small red taillight at center horizon
+                for (y in 60..61) {
+                    for (x in 78..80) px[y * w + x] = rgb(245, 22, 22)
+                }
+            } else {
+                // Oncoming white headlight in neighboring cell
+                for (y in 58..62) {
+                    for (x in 86..91) px[y * w + x] = rgb(252, 252, 250)
+                }
+            }
+            val res = det12.analyzeArgb(px, w, h, nowMs = 1_000L + i * 100L)
+            assertFalse("Edge guardrail reflectors and taillight+headlight must never trigger emergency", res.emergencyVehicle)
+        }
+
+        // 13. Genuine blinding Fire-Truck Red<->White alternating lightbar -> MUST trigger
+        val det13 = EmergencyStrobeDetector()
+        var fireRwTriggered = false
+        for (i in 0 until 10) {
+            val px = IntArray(w * h) { rgb(14, 16, 22) }
+            val col = if (i % 2 == 0) rgb(252, 18, 20) else rgb(252, 252, 248)
+            for (y in 52..60) {
+                for (x in 72..86) {
+                    px[y * w + x] = col
+                }
+            }
+            val res = det13.analyzeArgb(px, w, h, nowMs = 1_000L + i * 100L)
+            if (res.emergencyVehicle) {
+                fireRwTriggered = true
+                assertEquals("RW", res.emergencyMode)
+                break
+            }
+        }
+        assertTrue("Blinding fire-truck Red<->White strobe must trigger emergencyVehicle", fireRwTriggered)
+
+        // 14. Genuine blinding Fire-Truck Red-only high-intensity roof lightbar -> MUST trigger
+        val det14 = EmergencyStrobeDetector()
+        var fireRedTriggered = false
+        for (i in 0 until 10) {
+            val px = IntArray(w * h) { rgb(14, 16, 22) }
+            if (i % 2 == 0) {
+                for (y in 52..60) {
+                    for (x in 72..86) {
+                        px[y * w + x] = rgb(252, 18, 20)
+                    }
+                }
+            }
+            val res = det14.analyzeArgb(px, w, h, nowMs = 1_000L + i * 100L)
+            if (res.emergencyVehicle) {
+                fireRedTriggered = true
+                assertEquals("RED", res.emergencyMode)
+                break
+            }
+        }
+        assertTrue("Blinding fire-truck Red-only strobe must trigger emergencyVehicle", fireRedTriggered)
     }
 
     @Test
