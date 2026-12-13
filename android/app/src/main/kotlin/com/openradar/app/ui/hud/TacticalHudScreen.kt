@@ -300,7 +300,12 @@ fun TacticalHudScreen(
         }
         val navBannerVisible = navigationState.isActive || navigationState.isRouting || navigationState.errorMessage != null
         val landscapeBottomInsetDp = if (layoutSpec.mode == HudLayoutMode.SIDE_RAIL_LEFT) {
-            layoutSpec.bottomInsetDp + if (navBannerVisible) 84f else 0f
+            layoutSpec.bottomInsetDp + if (navBannerVisible) 36f else 0f
+        } else {
+            layoutSpec.bottomInsetDp
+        }
+        val landscapeBottomOverlayClearanceDp = if (layoutSpec.mode == HudLayoutMode.SIDE_RAIL_LEFT) {
+            layoutSpec.bottomCardHeightDp + 10f + if (navBannerVisible) 66f else 0f
         } else {
             layoutSpec.bottomInsetDp
         }
@@ -430,7 +435,7 @@ fun TacticalHudScreen(
                         top = if (settings.display.topLeftOverlayClearanceDp > 0) {
                             (settings.display.topLeftOverlayClearanceDp + 2).dp
                         } else 4.dp,
-                        bottom = (landscapeBottomInsetDp + 4f).dp,
+                        bottom = (landscapeBottomOverlayClearanceDp + 4f).dp,
                     )
                     .width(arSplitWidthDp.dp)
                     .fillMaxHeight()
@@ -583,9 +588,7 @@ fun TacticalHudScreen(
                             unitMetric = engineState.unitMetric,
                             dense = layoutSpec.denseTypography,
                             onCancel = controller::cancelNavigation,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .widthIn(max = 640.dp),
+                            modifier = Modifier.widthIn(min = 240.dp, max = 430.dp),
                         )
                     }
 
@@ -599,6 +602,7 @@ fun TacticalHudScreen(
                         voiceState = voiceState,
                         updateState = updateState,
                         dense = layoutSpec.denseTypography,
+                        alertFilters = settings.alerts,
                         cautionOffset = settings.display.speedingCautionOffsetMph,
                         severeOffset = settings.display.speedingAlertOffsetMph,
                         speedLimitPosition = settings.display.speedLimitPosition,

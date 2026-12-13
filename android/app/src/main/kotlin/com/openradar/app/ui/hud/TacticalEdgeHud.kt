@@ -2,17 +2,19 @@ package com.openradar.app.ui.hud
 
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -21,7 +23,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -35,13 +36,12 @@ import androidx.compose.material.icons.filled.CarCrash
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Flag
+import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.LightMode
-import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Merge
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Navigation
 import androidx.compose.material.icons.filled.Radar
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Route
 import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material.icons.filled.Settings
@@ -65,9 +65,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -100,6 +103,7 @@ import com.openradar.core.engine.model.ThreatSeverity
 import com.openradar.core.engine.navigation.ActiveNavigationState
 import com.openradar.core.engine.navigation.NavigationGuidanceEngine
 import com.openradar.core.engine.rally.RallyCopilotState
+import com.openradar.core.engine.settings.AlertFilterSettings
 import com.openradar.core.engine.settings.SpeedLimitPosition
 import com.openradar.core.engine.settings.SpeedingEvaluator
 import com.openradar.core.radar.DetectorConnectionState
@@ -326,32 +330,30 @@ internal fun BottomNavigationBanner(
         else -> AccentGreen
     }
     val delaySuffix = if (delayMin >= 2) " +${delayMin}m" else ""
-    val arrowBoxSize = if (dense) 42.dp else 48.dp
-    val arrowIconSize = if (dense) 28.dp else 34.dp
+    val arrowBoxSize = if (dense) 34.dp else 38.dp
+    val arrowIconSize = if (dense) 22.dp else 26.dp
 
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(13.dp),
+        shape = RoundedCornerShape(11.dp),
         color = Color(0xEB071422),
-        border = BorderStroke(1.5.dp, if (nav.offRoute) AccentAmber else AccentCyan),
+        border = BorderStroke(1.3.dp, if (nav.offRoute) AccentAmber else AccentCyan),
     ) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 7.dp),
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            // Large, unmistakable primary Direction Control Arrow tile
+            // Crisp primary Direction Control Arrow tile
             Box(
                 modifier = Modifier
                     .size(arrowBoxSize)
-                    .clip(RoundedCornerShape(10.dp))
+                    .clip(RoundedCornerShape(8.dp))
                     .background((if (nav.offRoute) AccentAmber else AccentCyan).copy(alpha = 0.20f))
                     .border(
-                        width = 1.4.dp,
+                        width = 1.2.dp,
                         color = (if (nav.offRoute) AccentAmber else AccentCyan).copy(alpha = 0.80f),
-                        shape = RoundedCornerShape(10.dp),
+                        shape = RoundedCornerShape(8.dp),
                     ),
                 contentAlignment = Alignment.Center,
             ) {
@@ -363,10 +365,10 @@ internal fun BottomNavigationBanner(
                 )
             }
 
-            // Full-width, completely readable, untruncated navigation text + next-turn direction arrow
+            // Compact, cleanly wrapped 2-line navigation text + next-turn direction arrow
             Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(3.dp),
+                modifier = Modifier.weight(1f, fill = false),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 Text(
                     text = buildAnnotatedString {
@@ -374,7 +376,7 @@ internal fun BottomNavigationBanner(
                             SpanStyle(
                                 color = if (nav.offRoute) AccentAmber else AccentCyan,
                                 fontFamily = FontFamily.Monospace,
-                                fontSize = if (dense) 16.sp else 18.sp,
+                                fontSize = if (dense) 14.5.sp else 16.sp,
                                 fontWeight = FontWeight.Black,
                             ),
                         ) {
@@ -384,19 +386,19 @@ internal fun BottomNavigationBanner(
                             withStyle(
                                 SpanStyle(
                                     color = AccentAmber,
-                                    fontSize = 12.sp,
+                                    fontSize = 11.sp,
                                     fontWeight = FontWeight.ExtraBold,
                                 ),
                             ) {
-                                append("  REROUTING")
+                                append("  REROUTE")
                             }
                         }
                         if (fullPrimaryText.isNotBlank()) {
-                            append("   ")
+                            append("  ")
                             withStyle(
                                 SpanStyle(
                                     color = TextPrimary,
-                                    fontSize = if (dense) 13.5.sp else 15.sp,
+                                    fontSize = if (dense) 12.5.sp else 13.5.sp,
                                     fontWeight = FontWeight.Bold,
                                 ),
                             ) {
@@ -404,24 +406,23 @@ internal fun BottomNavigationBanner(
                             }
                         }
                     },
-                    lineHeight = if (dense) 17.sp else 19.sp,
-                    maxLines = 3,
+                    lineHeight = if (dense) 15.5.sp else 16.5.sp,
+                    maxLines = 2,
                     softWrap = true,
                 )
 
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Text(
                             text = "$remTimeText$delaySuffix · $remDistText",
                             color = tripColor,
-                            fontSize = if (dense) 11.sp else 12.sp,
+                            fontSize = if (dense) 10.sp else 11.sp,
                             fontWeight = FontWeight.Bold,
                             fontFamily = FontFamily.Monospace,
                         )
@@ -430,12 +431,12 @@ internal fun BottomNavigationBanner(
                                 imageVector = Icons.Default.Flag,
                                 contentDescription = "ETA",
                                 tint = TextMuted,
-                                modifier = Modifier.size(12.dp),
+                                modifier = Modifier.size(11.dp),
                             )
                             Text(
                                 text = etaText,
                                 color = TextMuted,
-                                fontSize = if (dense) 11.sp else 12.sp,
+                                fontSize = if (dense) 10.sp else 11.sp,
                                 fontWeight = FontWeight.Bold,
                                 fontFamily = FontFamily.Monospace,
                             )
@@ -447,28 +448,26 @@ internal fun BottomNavigationBanner(
                         val nextLabel = next.roadName.trim().ifBlank { next.instruction.trim() }
                         Row(
                             modifier = Modifier
-                                .weight(1f, fill = false)
-                                .clip(RoundedCornerShape(6.dp))
+                                .clip(RoundedCornerShape(5.dp))
                                 .background(Color(0x99102036))
-                                .border(0.8.dp, PanelBorder, RoundedCornerShape(6.dp))
-                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                                .border(0.8.dp, PanelBorder, RoundedCornerShape(5.dp))
+                                .padding(horizontal = 5.dp, vertical = 1.5.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
                         ) {
                             Icon(
                                 imageVector = maneuverIconFor(next.maneuver),
                                 contentDescription = nextLabel,
                                 tint = AccentCyan,
-                                modifier = Modifier.size(15.dp),
+                                modifier = Modifier.size(13.dp),
                             )
                             if (nextLabel.isNotBlank()) {
                                 Text(
                                     text = nextLabel,
                                     color = TextPrimary.copy(alpha = 0.92f),
-                                    fontSize = if (dense) 10.5.sp else 11.5.sp,
+                                    fontSize = if (dense) 10.sp else 10.5.sp,
                                     fontWeight = FontWeight.SemiBold,
-                                    maxLines = 2,
-                                    softWrap = true,
+                                    maxLines = 1,
                                 )
                             }
                         }
@@ -478,13 +477,13 @@ internal fun BottomNavigationBanner(
 
             IconButton(
                 onClick = onCancel,
-                modifier = Modifier.size(30.dp),
+                modifier = Modifier.size(24.dp),
             ) {
                 Icon(
                     imageVector = Icons.Default.Close,
                     contentDescription = "End Navigation",
                     tint = TextMuted,
-                    modifier = Modifier.size(18.dp),
+                    modifier = Modifier.size(15.dp),
                 )
             }
         }
@@ -507,6 +506,7 @@ internal fun BottomHudDock(
     voiceState: VoiceListenerState,
     updateState: UpdateState,
     dense: Boolean,
+    alertFilters: AlertFilterSettings,
     cautionOffset: Int,
     severeOffset: Int,
     speedLimitPosition: SpeedLimitPosition,
@@ -602,10 +602,10 @@ internal fun BottomHudDock(
             dockH = dockH,
         )
 
-        // 5. Active Hardware Radar / Laser Bogey Readout (only when active)
+        // 5. Active Hardware Radar / Laser Bogey Icon Tile (perimeter wrap = signal strength 1..8)
         val primaryBogey = detectorStatus.activeBogeys.firstOrNull()
         if (primaryBogey != null) {
-            BottomBogeyPill(
+            BottomBogeyIconTile(
                 bogey = primaryBogey,
                 extraCount = (detectorStatus.activeBogeys.size - 1).coerceAtLeast(0),
                 dockH = dockH,
@@ -614,10 +614,11 @@ internal fun BottomHudDock(
             )
         }
 
-        // 6. Active In-Path Threats / Reports (icon-only badges with type icon + severity dots + vote icons)
+        // 6. Active In-Path Threats / Reports (pure icon tiles with clockwise proximity wrap border)
         spatialThreats.forEach { threat ->
             BottomThreatIconPill(
                 threat = threat,
+                alertFilters = alertFilters,
                 dockH = dockH,
                 onAcknowledge = { onAcknowledgeThreat(threat.id) },
                 onConfirm = threat.sabreAlertId?.takeIf { threat.canVote }?.let { alertId ->
@@ -854,8 +855,143 @@ private fun BottomVisionIconTile(
     }
 }
 
+/**
+ * Square rounded-rect icon tile with a clockwise perimeter wrap progress border starting at
+ * 12 o'clock. Used uniformly across both spatial hazard proximity alerts and radar signal strength.
+ */
 @Composable
-private fun BottomBogeyPill(
+private fun ProgressBorderIconTile(
+    progress: Float,
+    accentColor: Color,
+    trackColor: Color = Color(0xFF1E2D45),
+    backgroundColor: Color = Color(0xEA0D1422),
+    holdFillProgress: Float = 0f,
+    holdFillColor: Color = AccentRed,
+    sizeDp: Dp,
+    cornerRadiusDp: Dp = 11.dp,
+    modifier: Modifier = Modifier,
+    content: @Composable BoxScope.() -> Unit,
+) {
+    val animatedProgress by animateFloatAsState(
+        targetValue = progress.coerceIn(0f, 1f),
+        animationSpec = tween(durationMillis = 220),
+        label = "perimeter_wrap",
+    )
+    val trackPath = remember { android.graphics.Path() }
+    val segmentPath = remember { android.graphics.Path() }
+    val pathMeasure = remember { android.graphics.PathMeasure() }
+    val rectF = remember { android.graphics.RectF() }
+    val trackPaint = remember {
+        android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            style = android.graphics.Paint.Style.STROKE
+        }
+    }
+    val glowPaint = remember {
+        android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            style = android.graphics.Paint.Style.STROKE
+            strokeCap = android.graphics.Paint.Cap.ROUND
+            strokeJoin = android.graphics.Paint.Join.ROUND
+        }
+    }
+    val progressPaint = remember {
+        android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            style = android.graphics.Paint.Style.STROKE
+            strokeCap = android.graphics.Paint.Cap.ROUND
+            strokeJoin = android.graphics.Paint.Join.ROUND
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .size(sizeDp)
+            .clip(RoundedCornerShape(cornerRadiusDp))
+            .background(backgroundColor),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (holdFillProgress > 0.01f) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .fillMaxHeight(holdFillProgress.coerceIn(0f, 1f))
+                    .background(holdFillColor.copy(alpha = 0.42f)),
+            )
+        }
+
+        content()
+
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val w = size.width
+            val h = size.height
+            if (w <= 4f || h <= 4f) return@Canvas
+
+            val coreStrokePx = 2.8.dp.toPx()
+            val trackStrokePx = 2.2.dp.toPx()
+            val glowStrokePx = 4.6.dp.toPx()
+            val inset = coreStrokePx / 2f + 0.6.dp.toPx()
+            val l = inset
+            val t = inset
+            val r = w - inset
+            val b = h - inset
+            val cr = (cornerRadiusDp.toPx() - inset * 0.5f).coerceIn(2f, minOf(r - l, b - t) / 2f)
+            val midX = (l + r) / 2f
+
+            // Build rounded-rect perimeter starting at 12 o'clock (top center) clockwise
+            trackPath.reset()
+            trackPath.moveTo(midX, t)
+            trackPath.lineTo(r - cr, t)
+            rectF.set(r - 2f * cr, t, r, t + 2f * cr)
+            trackPath.arcTo(rectF, -90f, 90f, false)
+            trackPath.lineTo(r, b - cr)
+            rectF.set(r - 2f * cr, b - 2f * cr, r, b)
+            trackPath.arcTo(rectF, 0f, 90f, false)
+            trackPath.lineTo(l + cr, b)
+            rectF.set(l, b - 2f * cr, l + 2f * cr, b)
+            trackPath.arcTo(rectF, 90f, 90f, false)
+            trackPath.lineTo(l, t + cr)
+            rectF.set(l, t, l + 2f * cr, t + 2f * cr)
+            trackPath.arcTo(rectF, 180f, 90f, false)
+            trackPath.lineTo(midX, t)
+            trackPath.close()
+
+            val activeColor = if (holdFillProgress > 0.05f) holdFillColor else accentColor
+            val activeFrac = if (holdFillProgress > 0.05f) holdFillProgress.coerceIn(0.05f, 1f) else animatedProgress
+
+            drawIntoCanvas { canvas ->
+                val nc = canvas.nativeCanvas
+                trackPaint.color = trackColor.toArgb()
+                trackPaint.strokeWidth = trackStrokePx
+                nc.drawPath(trackPath, trackPaint)
+
+                if (activeFrac > 0.005f) {
+                    pathMeasure.setPath(trackPath, false)
+                    val totalLen = pathMeasure.length
+                    if (totalLen > 1f) {
+                        segmentPath.reset()
+                        pathMeasure.getSegment(0f, totalLen * activeFrac, segmentPath, true)
+
+                        glowPaint.color = activeColor.copy(alpha = 0.28f).toArgb()
+                        glowPaint.strokeWidth = glowStrokePx
+                        nc.drawPath(segmentPath, glowPaint)
+
+                        progressPaint.color = activeColor.toArgb()
+                        progressPaint.strokeWidth = coreStrokePx
+                        nc.drawPath(segmentPath, progressPaint)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Pure square Radar / Laser target icon tile for the bottom dock:
+ * - Perimeter border wraps clockwise in 12.5% steps (`signalStrength / 8`, 100% for Laser) in band color.
+ * - Quick tap (<= 500 ms): Mute / unmute hardware radar detector.
+ * - Press & hold (~750 ms with rising amber fill): Lockout current radar signal (non-Laser).
+ */
+@Composable
+private fun BottomBogeyIconTile(
     bogey: RadarBogey,
     extraCount: Int,
     dockH: Dp,
@@ -868,121 +1004,134 @@ private fun BottomBogeyPill(
         bogey.band == RadarBand.K || bogey.band == RadarBand.MRCD || bogey.band == RadarBand.MRCT -> AccentAmber
         else -> AccentCyan
     }
-    val dirIcon = when (bogey.direction) {
-        RadarDirection.FRONT -> Icons.Default.ArrowUpward
-        RadarDirection.SIDE -> Icons.Default.SwapHoriz
-        RadarDirection.REAR -> Icons.Default.ArrowDownward
-        RadarDirection.UNKNOWN -> Icons.Default.Radar
-    }
+    val wrapFraction = TacticalRailFormatter.radarStrengthWrapFraction(bogey)
+    val latestMute by rememberUpdatedState(onMuteRd)
+    val latestLockout by rememberUpdatedState(onLockoutRd)
+    val isLaser = bogey.band == RadarBand.LASER
+    val haptic = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
+    val holdProgress = remember(bogey.id) { Animatable(0f) }
 
-    Surface(
-        shape = RoundedCornerShape(11.dp),
-        color = Color(0xEE111827),
-        border = BorderStroke(1.5.dp, accent),
-        modifier = Modifier.height(dockH),
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Icon(
-                imageVector = dirIcon,
-                contentDescription = bogey.direction.name,
-                tint = accent,
-                modifier = Modifier.size(18.dp),
-            )
-            Column(
-                verticalArrangement = Arrangement.spacedBy(3.dp),
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Text(
-                        text = TacticalRailFormatter.formatCompactBogey(bogey),
-                        color = accent,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Black,
-                        fontFamily = FontFamily.Monospace,
-                        maxLines = 1,
+    ProgressBorderIconTile(
+        progress = wrapFraction,
+        accentColor = accent,
+        trackColor = accent.copy(alpha = 0.20f),
+        backgroundColor = Color(0xEE111827),
+        holdFillProgress = holdProgress.value,
+        holdFillColor = if (isLaser) AccentRed else AccentAmber,
+        sizeDp = dockH,
+        modifier = Modifier.pointerInput(bogey.id, isLaser) {
+            val holdLockoutMs = 750L
+            val quickTapMaxMs = 500L
+            awaitEachGesture {
+                awaitFirstDown(requireUnconsumed = false)
+                val downTimeMs = System.currentTimeMillis()
+                val animJob = scope.launch {
+                    holdProgress.snapTo(0f)
+                    holdProgress.animateTo(
+                        targetValue = 1f,
+                        animationSpec = tween(durationMillis = holdLockoutMs.toInt(), easing = LinearEasing),
                     )
-                    if (extraCount > 0) {
-                        Text(
-                            text = "+$extraCount",
-                            color = AccentAmber,
-                            fontSize = 9.5.sp,
-                            fontWeight = FontWeight.Black,
-                            fontFamily = FontFamily.Monospace,
-                        )
+                }
+                var releasedOrCancelled = false
+                val upEvent = withTimeoutOrNull(holdLockoutMs) {
+                    val ev = waitForUpOrCancellation()
+                    releasedOrCancelled = true
+                    ev
+                }
+                animJob.cancel()
+
+                if (!releasedOrCancelled) {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    if (!isLaser) {
+                        latestLockout()
+                    } else {
+                        latestMute()
+                    }
+                    waitForUpOrCancellation()
+                } else if (upEvent != null) {
+                    val elapsedMs = System.currentTimeMillis() - downTimeMs
+                    if (elapsedMs <= quickTapMaxMs) {
+                        latestMute()
                     }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                    for (i in 0 until 8) {
-                        val filled = i < bogey.signalStrength
-                        val segColor = when {
-                            !filled -> Color(0xFF1E293B)
-                            i >= 6 -> AccentRed
-                            i >= 3 -> AccentAmber
-                            else -> AccentGreen
-                        }
-                        Box(
-                            modifier = Modifier
-                                .width(8.dp)
-                                .height(5.dp)
-                                .clip(RoundedCornerShape(2.dp))
-                                .background(segColor),
-                        )
+                scope.launch {
+                    try {
+                        holdProgress.snapTo(0f)
+                    } catch (_: CancellationException) {
                     }
                 }
             }
+        },
+    ) {
+        val dirIcon = when (bogey.direction) {
+            RadarDirection.FRONT -> Icons.Default.ArrowUpward
+            RadarDirection.SIDE -> Icons.Default.SwapHoriz
+            RadarDirection.REAR -> Icons.Default.ArrowDownward
+            RadarDirection.UNKNOWN -> null
+        }
+
+        if (isLaser) {
+            Icon(
+                imageVector = Icons.Default.FlashOn,
+                contentDescription = "Laser Alert",
+                tint = accent,
+                modifier = Modifier.size(26.dp),
+            )
+        } else {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                if (dirIcon != null && bogey.direction == RadarDirection.FRONT) {
+                    Icon(dirIcon, null, tint = accent, modifier = Modifier.size(11.dp))
+                }
+                Icon(
+                    imageVector = Icons.Default.Radar,
+                    contentDescription = "${bogey.band.name} Radar",
+                    tint = accent,
+                    modifier = Modifier.size(22.dp),
+                )
+                if (dirIcon != null && bogey.direction != RadarDirection.FRONT) {
+                    Icon(dirIcon, null, tint = accent, modifier = Modifier.size(11.dp))
+                }
+            }
+        }
+
+        if (bogey.muted) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.VolumeOff,
+                contentDescription = "Muted",
+                tint = AccentAmber,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(4.dp)
+                    .size(11.dp),
+            )
+        } else if (extraCount > 0) {
             Box(
                 modifier = Modifier
-                    .size(28.dp)
-                    .clip(RoundedCornerShape(7.dp))
-                    .background(if (bogey.muted) AccentAmber.copy(alpha = 0.22f) else Color(0x991E293B))
-                    .border(0.8.dp, if (bogey.muted) AccentAmber else PanelBorder, RoundedCornerShape(7.dp))
-                    .clickable(onClick = onMuteRd),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    Icons.AutoMirrored.Filled.VolumeOff,
-                    contentDescription = "Mute Detector",
-                    tint = if (bogey.muted) AccentAmber else TextPrimary,
-                    modifier = Modifier.size(15.dp),
-                )
-            }
-            if (bogey.band != RadarBand.LASER) {
-                Box(
-                    modifier = Modifier
-                        .size(28.dp)
-                        .clip(RoundedCornerShape(7.dp))
-                        .background(if (bogey.lockedOut) AccentAmber.copy(alpha = 0.28f) else Color(0x991E293B))
-                        .border(0.8.dp, AccentAmber.copy(alpha = 0.75f), RoundedCornerShape(7.dp))
-                        .clickable(onClick = onLockoutRd),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        Icons.Default.Lock,
-                        contentDescription = "Lockout Signal",
-                        tint = AccentAmber,
-                        modifier = Modifier.size(14.dp),
-                    )
-                }
-            }
+                    .align(Alignment.TopEnd)
+                    .padding(4.dp)
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(AccentAmber),
+            )
         }
     }
 }
 
 /**
  * Pure single-icon Threat / Report-Out badge for the bottom dock:
- * - Zero text and zero extra vote buttons.
- * - Quick tap (< 500 ms): Confirm ("Still there" via WzSabre if votable) + Acknowledge.
+ * - Zero text and zero extra buttons.
+ * - Clockwise percentage-increment perimeter wrap border grows toward 100% as you close in on the hazard.
+ * - Quick tap (<= 500 ms): Confirm ("Still there" via WzSabre if votable) + Acknowledge.
  * - Press & hold (~750 ms with live rising crimson fill): Cancel / Discard ("Not there") until it vanishes.
  */
 @Composable
 private fun BottomThreatIconPill(
     threat: MapThreat,
+    alertFilters: AlertFilterSettings,
     dockH: Dp,
     onAcknowledge: () -> Unit,
     onConfirm: (() -> Unit)? = null,
@@ -1001,6 +1150,7 @@ private fun BottomThreatIconPill(
             ThreatSeverity.ADVISORY -> AccentAmber
         }
     }
+    val wrapFraction = TacticalRailFormatter.spatialProximityWrapFraction(threat, alertFilters)
 
     val latestAck by rememberUpdatedState(onAcknowledge)
     val latestConfirm by rememberUpdatedState(onConfirm)
@@ -1009,106 +1159,73 @@ private fun BottomThreatIconPill(
     val scope = rememberCoroutineScope()
     val holdProgress = remember(threat.id) { Animatable(0f) }
 
-    val borderColor = if (holdProgress.value > 0.05f) {
-        AccentRed
-    } else if (threat.muted) {
-        PanelBorder
-    } else {
-        accent.copy(alpha = 0.92f)
-    }
+    ProgressBorderIconTile(
+        progress = wrapFraction,
+        accentColor = if (threat.muted) TextMuted else accent,
+        trackColor = (if (threat.muted) PanelBorder else accent).copy(alpha = 0.22f),
+        backgroundColor = Color(0xEA0D1422),
+        holdFillProgress = holdProgress.value,
+        holdFillColor = AccentRed,
+        sizeDp = dockH,
+        modifier = Modifier.pointerInput(threat.id) {
+            val holdCancelMs = 750L
+            val quickTapMaxMs = 500L
+            awaitEachGesture {
+                awaitFirstDown(requireUnconsumed = false)
+                val downTimeMs = System.currentTimeMillis()
+                val animJob = scope.launch {
+                    holdProgress.snapTo(0f)
+                    holdProgress.animateTo(
+                        targetValue = 1f,
+                        animationSpec = tween(durationMillis = holdCancelMs.toInt(), easing = LinearEasing),
+                    )
+                }
+                var releasedOrCancelled = false
+                val upEvent = withTimeoutOrNull(holdCancelMs) {
+                    val ev = waitForUpOrCancellation()
+                    releasedOrCancelled = true
+                    ev
+                }
+                animJob.cancel()
 
-    Surface(
-        shape = RoundedCornerShape(11.dp),
-        color = Color(0xEA0D1422),
-        border = BorderStroke(if (holdProgress.value > 0.05f) 1.8.dp else 1.3.dp, borderColor),
-        modifier = Modifier
-            .size(dockH)
-            .pointerInput(threat.id) {
-                val holdCancelMs = 750L
-                val quickTapMaxMs = 500L
-                awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false)
-                    val downTimeMs = System.currentTimeMillis()
-                    val animJob = scope.launch {
+                if (!releasedOrCancelled) {
+                    // Finger stayed held continuously through full 750 ms -> reject / discard until gone
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    val discard = latestDiscard
+                    if (discard != null) {
+                        discard()
+                    } else {
+                        latestAck()
+                    }
+                    // Drain remaining pointer-up cleanly
+                    waitForUpOrCancellation()
+                } else if (upEvent != null) {
+                    val elapsedMs = System.currentTimeMillis() - downTimeMs
+                    if (elapsedMs <= quickTapMaxMs) {
+                        // Quick tap -> accept / confirm ("Still there") + acknowledge
+                        latestConfirm?.invoke()
+                        latestAck()
+                    }
+                }
+                scope.launch {
+                    try {
                         holdProgress.snapTo(0f)
-                        holdProgress.animateTo(
-                            targetValue = 1f,
-                            animationSpec = tween(durationMillis = holdCancelMs.toInt(), easing = LinearEasing),
-                        )
-                    }
-                    var releasedOrCancelled = false
-                    val upEvent = withTimeoutOrNull(holdCancelMs) {
-                        val ev = waitForUpOrCancellation()
-                        releasedOrCancelled = true
-                        ev
-                    }
-                    animJob.cancel()
-
-                    if (!releasedOrCancelled) {
-                        // Finger stayed held continuously through full 750 ms -> reject / discard until gone
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        val discard = latestDiscard
-                        if (discard != null) {
-                            discard()
-                        } else {
-                            latestAck()
-                        }
-                        // Drain remaining pointer-up cleanly
-                        waitForUpOrCancellation()
-                    } else if (upEvent != null) {
-                        val elapsedMs = System.currentTimeMillis() - downTimeMs
-                        if (elapsedMs <= quickTapMaxMs) {
-                            // Quick tap -> accept / confirm ("Still there") + acknowledge
-                            latestConfirm?.invoke()
-                            latestAck()
-                        }
-                    }
-                    scope.launch {
-                        try {
-                            holdProgress.snapTo(0f)
-                        } catch (_: CancellationException) {
-                        }
+                    } catch (_: CancellationException) {
                     }
                 }
-            },
+            }
+        },
     ) {
-        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            // Visual rising crimson cancel fill while holding down
-            if (holdProgress.value > 0.01f) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                        .fillMaxHeight(holdProgress.value.coerceIn(0f, 1f))
-                        .background(AccentRed.copy(alpha = 0.42f)),
-                )
-            }
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(3.dp),
-            ) {
-                Icon(
-                    imageVector = threatIconFor(threat.kind),
-                    contentDescription = threat.kind.name,
-                    tint = when {
-                        holdProgress.value > 0.35f -> AccentRed
-                        threat.muted -> TextMuted
-                        else -> accent
-                    },
-                    modifier = Modifier.size(23.dp),
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                    for (i in 1..5) {
-                        Box(
-                            modifier = Modifier
-                                .size(3.5.dp)
-                                .clip(CircleShape)
-                                .background(if (i <= threat.severityDots) accent else Color(0xFF1E293B)),
-                        )
-                    }
-                }
-            }
-        }
+        Icon(
+            imageVector = threatIconFor(threat.kind),
+            contentDescription = threat.kind.name,
+            tint = when {
+                holdProgress.value > 0.35f -> AccentRed
+                threat.muted -> TextMuted
+                else -> accent
+            },
+            modifier = Modifier.size(26.dp),
+        )
     }
 }
 

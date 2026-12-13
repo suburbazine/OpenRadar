@@ -1,6 +1,7 @@
 package com.openradar.core.engine.ar
 
 import com.openradar.core.engine.model.EngineState
+import com.openradar.core.engine.model.GeoPoint
 import com.openradar.core.engine.model.ThreatKind
 import com.openradar.core.engine.model.ThreatSeverity
 import com.openradar.core.engine.navigation.ActiveNavigationState
@@ -833,6 +834,7 @@ object TboxTacticalSynthesizer {
 
     const val MPH_TO_MPS = 0.44704
     const val MIN_SAFE_CAP_MPS = 15.0 * MPH_TO_MPS // 6.7056 m/s (15 mph hard safety floor)
+    const val POST_PASS_HOLD_METERS = 420.0 // ~0.26 mi suppression after passing checkpoint
 
     fun synthesize(
         engineState: EngineState,
@@ -840,6 +842,7 @@ object TboxTacticalSynthesizer {
         vision: TboxVisionSnapshot,
         settings: CommaArSettings,
         heavyRainDetected: Boolean = false,
+        postPassHold: EnforcementPostPassState? = null,
     ): TboxTacticalAdvisory {
         val basePslMps = engineState.postedSpeedLimitMps?.takeIf { it > 1.0 } ?: 0.0
         val signPslMps = if (vision.signSpeedLimitMph in 15..85 && vision.signConf >= 0.72f) {
@@ -923,10 +926,12 @@ object TboxTacticalSynthesizer {
             }
         }
 
+        val activeHold = postPassHold?.takeIf { it.active }
         if (settings.bridgeEnforcementSlowdownEnabled && effectivePslMps > 0.0) {
             when {
                 radarCritical -> applyCap(effectivePslMps, "RADAR_CRITICAL")
                 enforcementSpatial != null -> applyCap(effectivePslMps, "${enforcementSpatial.kind.name}_AHEAD")
+                activeHold != null -> applyCap(effectivePslMps, "${activeHold.kind}_POST_PASS")
             }
         }
 
@@ -965,12 +970,15 @@ object TboxTacticalSynthesizer {
             headwayAdd = max(headwayAdd, 0.25)
         }
 
+        val hasEnforcement = enforcementSpatial != null || radarCritical || activeHold != null
         return TboxTacticalAdvisory(
             postedSpeedLimitMps = effectivePslMps,
-            enforcementThreat = enforcementSpatial != null || radarCritical,
-            enforcementKind = enforcementSpatial?.kind?.name ?: (if (radarCritical) activeRadar!!.kind.name else ""),
-            enforcementDistM = enforcementSpatial?.distanceMeters ?: 0.0,
-            enforcementSeverity = enforcementSpatial?.severity?.name ?: (activeRadar?.severity?.name ?: ""),
+            enforcementThreat = hasEnforcement,
+            enforcementKind = enforcementSpatial?.kind?.name
+                ?: (if (radarCritical) activeRadar!!.kind.name else activeHold?.kind ?: ""),
+            enforcementDistM = enforcementSpatial?.distanceMeters ?: (activeHold?.remainingHoldMeters ?: 0.0),
+            enforcementSeverity = enforcementSpatial?.severity?.name
+                ?: (activeRadar?.severity?.name ?: if (activeHold != null) ThreatSeverity.HIGH.name else ""),
             radarActive = activeRadar != null,
             radarCritical = radarCritical,
             trafficJamAhead = jamAhead,
@@ -983,8 +991,207 @@ object TboxTacticalSynthesizer {
         )
     }
 
-    private const val ENFORCEMENT_ADVISORY_RANGE_M = 1_900.0 // ~1.2 miles ahead
+    internal const val ENFORCEMENT_ADVISORY_RANGE_M = 1_900.0 // ~1.2 miles ahead
     private const val TRAFFIC_ADVISORY_RANGE_M = 1_200.0     // ~0.75 miles ahead
+}
+
+/**
+ * Active post-pass speed-cap hold state synthesized by [EnforcementPostPassHoldTracker].
+ */
+data class EnforcementPostPassState(
+    val active: Boolean = false,
+    val kind: String = "",
+    val remainingHoldMeters: Double = 0.0,
+)
+
+/**
+ * Prevents cruise control from immediately accelerating the instant the vehicle passes a reported
+ * police trap, speed camera, or active Ka/Laser radar alert.
+ *
+ * - Arms automatically whenever an in-path police/camera threat closes within [armProximityMeters]
+ *   (or is explicitly confirmed "still there" by the driver), or when a critical Ka/Laser alert fires.
+ * - Holds the speed-limit cap until the vehicle has traveled at least [holdMeters] (~0.26 mi / 420 m)
+ *   past the checkpoint position (with a time failsafe if stopped in traffic).
+ * - Immediately cancels if the driver discards ("not there") that report or disables slowdown.
+ */
+class EnforcementPostPassHoldTracker(
+    private val holdMeters: Double = TboxTacticalSynthesizer.POST_PASS_HOLD_METERS,
+    private val armProximityMeters: Double = 350.0,
+    private val maxHoldMs: Long = 90_000L,
+) {
+    private data class TrackedCheckpoint(
+        val threatId: String,
+        val kind: String,
+        val position: GeoPoint,
+        var minSeenDistMeters: Double,
+        var passed: Boolean,
+        var confirmedStillThere: Boolean,
+        var holdStartedAtMs: Long,
+        var lastSeenAtMs: Long,
+    )
+
+    private val checkpoints = LinkedHashMap<String, TrackedCheckpoint>()
+    private var radarLastPos: GeoPoint? = null
+    private var radarLastActiveMs: Long = 0L
+
+    @Synchronized
+    fun reset() {
+        checkpoints.clear()
+        radarLastPos = null
+        radarLastActiveMs = 0L
+    }
+
+    @Synchronized
+    fun markConfirmedStillThere(threatId: String, nowMs: Long = System.currentTimeMillis()) {
+        checkpoints[threatId]?.let { cp ->
+            cp.confirmedStillThere = true
+            cp.lastSeenAtMs = nowMs
+        }
+    }
+
+    @Synchronized
+    fun cancelForThreat(threatId: String) {
+        checkpoints.remove(threatId)
+    }
+
+    @Synchronized
+    fun update(
+        engineState: EngineState,
+        settings: CommaArSettings,
+        nowMs: Long = System.currentTimeMillis(),
+    ): EnforcementPostPassState {
+        if (!settings.bridgeEnforcementSlowdownEnabled) {
+            reset()
+            return EnforcementPostPassState()
+        }
+        val pose = engineState.pose
+        val driverPos = pose?.position?.takeIf { it.isValid() } ?: return EnforcementPostPassState()
+        val driverBearing = pose.bearingDeg
+
+        // 1. Track active critical Ka/Laser radar alerts
+        val radarCritical = engineState.activeThreats.any {
+            !it.muted && !it.acknowledged &&
+                (it.kind == ThreatKind.RADAR || it.kind == ThreatKind.LASER) &&
+                (it.severity == ThreatSeverity.CRITICAL || it.severity == ThreatSeverity.HIGH)
+        }
+        if (radarCritical) {
+            radarLastPos = driverPos
+            radarLastActiveMs = nowMs
+        }
+
+        // 2. Track active in-path spatial police/camera alerts
+        val activeSpatialIds = HashSet<String>()
+        for (t in engineState.activeThreats) {
+            if (t.kind != ThreatKind.POLICE && t.kind != ThreatKind.CAMERA) continue
+            if (!t.position.isValid()) continue
+            if (!t.muted && !t.acknowledged && t.inPathOfTravel && t.distanceMeters <= TboxTacticalSynthesizer.ENFORCEMENT_ADVISORY_RANGE_M) {
+                activeSpatialIds.add(t.id)
+                val existing = checkpoints[t.id]
+                if (existing == null) {
+                    checkpoints[t.id] = TrackedCheckpoint(
+                        threatId = t.id,
+                        kind = t.kind.name,
+                        position = t.position,
+                        minSeenDistMeters = t.distanceMeters,
+                        passed = false,
+                        confirmedStillThere = false,
+                        holdStartedAtMs = 0L,
+                        lastSeenAtMs = nowMs,
+                    )
+                } else {
+                    if (t.distanceMeters < existing.minSeenDistMeters) {
+                        existing.minSeenDistMeters = t.distanceMeters
+                    }
+                    existing.lastSeenAtMs = nowMs
+                }
+            }
+        }
+
+        // 3. Evaluate post-pass holds for tracked checkpoints that are no longer ahead in-path
+        var bestKind = ""
+        var maxRemainingM = 0.0
+        val iter = checkpoints.entries.iterator()
+        while (iter.hasNext()) {
+            val cp = iter.next().value
+            if (cp.threatId in activeSpatialIds) continue
+
+            val distNow = driverPos.distanceMetersTo(cp.position)
+            if (distNow < cp.minSeenDistMeters) {
+                cp.minSeenDistMeters = distNow
+            }
+            val relBearing = if (driverBearing.isFinite()) {
+                kotlin.math.abs(
+                    com.openradar.core.engine.model.normalizeSignedDeltaDeg(
+                        driverBearing,
+                        driverPos.bearingDegreesTo(cp.position),
+                    ),
+                )
+            } else {
+                0.0
+            }
+            val isBehind = relBearing > 95.0 || distNow > cp.minSeenDistMeters + 25.0
+            if (isBehind && cp.minSeenDistMeters <= armProximityMeters) {
+                cp.passed = true
+            }
+
+            // If never confirmed and never approached closely before disappearing (e.g., turned off route), drop immediately
+            if (!cp.confirmedStillThere && cp.minSeenDistMeters > armProximityMeters) {
+                iter.remove()
+                continue
+            }
+
+            if (cp.holdStartedAtMs == 0L) {
+                cp.holdStartedAtMs = nowMs
+            }
+
+            // Expire if time failsafe elapsed OR we've cleared the quarter-mile post-pass zone
+            val elapsedHoldMs = nowMs - cp.holdStartedAtMs
+            val clearedAfterPass = (cp.passed || (!cp.confirmedStillThere && isBehind)) && distNow >= holdMeters
+            val confirmedAheadThenPassed = cp.confirmedStillThere && isBehind && distNow >= holdMeters
+            val driftedFarAway = distNow > 2_000.0
+            if (elapsedHoldMs > maxHoldMs || clearedAfterPass || confirmedAheadThenPassed || driftedFarAway) {
+                iter.remove()
+                continue
+            }
+
+            val remaining = if (cp.passed || isBehind) {
+                (holdMeters - distNow).coerceAtLeast(1.0)
+            } else {
+                // Confirmed ahead -> keep holding through approach + full quarter mile after passing
+                distNow + holdMeters
+            }
+            if (remaining > maxRemainingM) {
+                maxRemainingM = remaining
+                bestKind = cp.kind
+            }
+        }
+
+        // 4. Evaluate post-pass hold after a critical Ka/Laser alert clears
+        val lastRPos = radarLastPos
+        if (!radarCritical && lastRPos != null) {
+            val distSinceRadar = driverPos.distanceMetersTo(lastRPos)
+            val elapsedRadarMs = nowMs - radarLastActiveMs
+            if (distSinceRadar >= holdMeters || elapsedRadarMs > maxHoldMs) {
+                radarLastPos = null
+            } else {
+                val remaining = (holdMeters - distSinceRadar).coerceAtLeast(1.0)
+                if (remaining > maxRemainingM) {
+                    maxRemainingM = remaining
+                    bestKind = "RADAR"
+                }
+            }
+        }
+
+        return if (maxRemainingM > 0.0 && bestKind.isNotEmpty()) {
+            EnforcementPostPassState(
+                active = true,
+                kind = bestKind,
+                remainingHoldMeters = maxRemainingM,
+            )
+        } else {
+            EnforcementPostPassState()
+        }
+    }
 }
 
 /**

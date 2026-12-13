@@ -3,6 +3,7 @@ package com.openradar.core.engine
 import com.openradar.core.engine.ar.CommaArSettings
 import com.openradar.core.engine.ar.EfficientDetRawDecoder
 import com.openradar.core.engine.ar.EmergencyStrobeDetector
+import com.openradar.core.engine.ar.EnforcementPostPassHoldTracker
 import com.openradar.core.engine.ar.SpeedLimitSignOcrParser
 import com.openradar.core.engine.ar.SpeedSignTemporalFilter
 import com.openradar.core.engine.ar.TboxTacticalSynthesizer
@@ -298,6 +299,75 @@ class TboxAssistEngineTests {
         assertEquals(45.0 * TboxTacticalSynthesizer.MPH_TO_MPS, adv.recommendedSpeedCapMps, 0.05)
         assertTrue(adv.recommendedSpeedCapMps >= TboxTacticalSynthesizer.MIN_SAFE_CAP_MPS)
         assertEquals(0.30, adv.recommendedHeadwayAddSec, 0.01)
+    }
+
+    @Test
+    fun enforcementPostPassHold_keepsSpeedCapForQuarterMileAfterPassingPoliceAndCancelsOnDiscard() {
+        val tracker = EnforcementPostPassHoldTracker()
+        val cfg = CommaArSettings(bridgeEnforcementSlowdownEnabled = true)
+        val checkpoint = GeoPoint(33.7000, -86.5000)
+        val psl70 = 70.0 * TboxTacticalSynthesizer.MPH_TO_MPS
+
+        fun stateAt(driverPos: GeoPoint, threats: List<MapThreat>) = EngineState(
+            pose = KinematicPose(
+                position = driverPos,
+                bearingDeg = 0.0,
+                speedMps = 31.3,
+                accuracyM = 1.5,
+                frameNanos = 1_000_000_000L,
+                source = GpsSourceKind.RACEBOX_BLE,
+                health = GpsHealthState.RACEBOX_LOCK,
+                updateRateHz = 25.0,
+            ),
+            activeThreats = threats,
+            postedSpeedLimitMps = psl70,
+        )
+
+        // 1. Approaching checkpoint (180 m south, heading North -> arms tracker)
+        val approachingPos = checkpoint.offsetBy(180.0, 180.0)
+        val policeAhead = MapThreat(
+            id = "cs_wz_cop1",
+            kind = ThreatKind.POLICE,
+            severity = ThreatSeverity.HIGH,
+            position = checkpoint,
+            title = "Police Ahead",
+            distanceMeters = 180.0,
+            inPathOfTravel = true,
+        )
+        val holdApproach = tracker.update(stateAt(approachingPos, listOf(policeAhead)), cfg, nowMs = 1_000L)
+        assertFalse("While still ahead in-path, active spatial threat drives slowdown without post-pass hold", holdApproach.active)
+
+        // 2. Just passed checkpoint (150 m north of pin, no longer in-path) -> MUST hold cap!
+        val passed150m = checkpoint.offsetBy(150.0, 0.0)
+        val hold150 = tracker.update(stateAt(passed150m, emptyList()), cfg, nowMs = 6_000L)
+        assertTrue("Must hold speed cap 150 m past police checkpoint", hold150.active)
+        assertEquals("POLICE", hold150.kind)
+        val advHold = TboxTacticalSynthesizer.synthesize(
+            engineState = stateAt(passed150m, emptyList()),
+            navigationState = ActiveNavigationState(),
+            vision = TboxVisionSnapshot(),
+            settings = cfg,
+            postPassHold = hold150,
+        )
+        assertTrue(advHold.enforcementThreat)
+        assertEquals("POLICE_POST_PASS", advHold.advisoryReason)
+        assertEquals(psl70, advHold.recommendedSpeedCapMps, 0.05)
+
+        // 3. Still inside quarter-mile zone at 380 m north -> MUST still hold!
+        val passed380m = checkpoint.offsetBy(380.0, 0.0)
+        val hold380 = tracker.update(stateAt(passed380m, emptyList()), cfg, nowMs = 13_000L)
+        assertTrue("Must still hold speed cap 380 m (~0.24 mi) past checkpoint", hold380.active)
+
+        // 4. Past quarter mile (450 m north) -> MUST release smoothly!
+        val passed450m = checkpoint.offsetBy(450.0, 0.0)
+        val hold450 = tracker.update(stateAt(passed450m, emptyList()), cfg, nowMs = 16_000L)
+        assertFalse("Must release speed cap once >= 420 m (~0.26 mi) past checkpoint", hold450.active)
+
+        // 5. Explicit discard ("Not there") must immediately cancel any hold
+        tracker.update(stateAt(approachingPos, listOf(policeAhead)), cfg, nowMs = 20_000L)
+        tracker.cancelForThreat("cs_wz_cop1")
+        val holdAfterCancel = tracker.update(stateAt(passed150m, emptyList()), cfg, nowMs = 22_000L)
+        assertFalse("Discarding a false police report must cancel post-pass hold immediately", holdAfterCancel.active)
     }
 
     @Test

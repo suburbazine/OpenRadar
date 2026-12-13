@@ -31,7 +31,8 @@ class ViewportCenteringTests {
         assertEquals(HudLayoutMode.SIDE_RAIL_LEFT, layout.mode)
         assertTrue("Edge ribbon width should be compact", layout.railWidthDp in 38f..50f)
         assertEquals("Left and right ribbon insets should be symmetric", layout.leftInsetDp, layout.rightInsetDp, 0.01f)
-        assertTrue("Bottom inset should reserve space for slim bottom dock", layout.bottomInsetDp in 52f..70f)
+        assertTrue("Bottom inset should stay light so vehicle puck rides in the lower third", layout.bottomInsetDp in 10f..28f)
+        assertTrue("Bottom dock height should be reserved for split/UI sizing", layout.bottomCardHeightDp in 42f..56f)
 
         val density = 1.0
         val insets = SafeInsetsPx(

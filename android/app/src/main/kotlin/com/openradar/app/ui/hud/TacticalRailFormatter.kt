@@ -1,8 +1,10 @@
 package com.openradar.app.ui.hud
 
 import com.openradar.core.engine.model.GpsHealthState
+import com.openradar.core.engine.model.MILE_TO_METERS
 import com.openradar.core.engine.model.MapThreat
 import com.openradar.core.engine.model.ThreatKind
+import com.openradar.core.engine.settings.AlertFilterSettings
 import com.openradar.core.radar.DetectorStatus
 import com.openradar.core.radar.RadarBand
 import com.openradar.core.radar.RadarBogey
@@ -145,5 +147,54 @@ object TacticalRailFormatter {
             parts.add("${threat.confirmations}👍")
         }
         return parts.joinToString(" · ")
+    }
+
+    /**
+     * Computes the clockwise perimeter wrap fraction (`0.15f..1.0f`, quantized in 5% increments)
+     * for a spatial threat icon based on proximity to the reported hazard.
+     * Approaches 100% full wrap at <= 120 m (~400 ft) and stays >= 15% at max alert range
+     * so the threat color arc is immediately visible as soon as the hazard enters range.
+     */
+    fun spatialProximityWrapFraction(
+        threat: MapThreat,
+        filters: AlertFilterSettings = AlertFilterSettings(),
+        fullWrapMeters: Double = 120.0,
+    ): Float {
+        val maxRangeMeters = when (threat.kind) {
+            ThreatKind.AIRCRAFT -> filters.aircraftRangeMiles * MILE_TO_METERS
+            ThreatKind.CAMERA, ThreatKind.ALPR -> filters.cameraRangeMiles * MILE_TO_METERS
+            ThreatKind.POTHOLE -> 1_500.0
+            else -> filters.policeRangeMiles * MILE_TO_METERS
+        }
+        return spatialProximityWrapFraction(
+            distanceMeters = threat.distanceMeters,
+            maxRangeMeters = maxRangeMeters,
+            fullWrapMeters = fullWrapMeters,
+        )
+    }
+
+    fun spatialProximityWrapFraction(
+        distanceMeters: Double,
+        maxRangeMeters: Double,
+        fullWrapMeters: Double = 120.0,
+    ): Float {
+        if (!distanceMeters.isFinite() || distanceMeters <= fullWrapMeters) return 1.0f
+        val effMax = maxRangeMeters.coerceAtLeast(fullWrapMeters + 200.0)
+        if (distanceMeters >= effMax) return 0.15f
+        val linear = (1.0 - ((distanceMeters - fullWrapMeters) / (effMax - fullWrapMeters))).coerceIn(0.0, 1.0)
+        // Smooth linear proximity wrap in crisp 5% steps from 15% at max range to 100% at <= fullWrapMeters
+        val raw = 0.15 + 0.85 * linear
+        val stepped = ((raw * 20.0).roundToInt() / 20.0).toFloat()
+        return stepped.coerceIn(0.15f, 1.0f)
+    }
+
+    /**
+     * Computes the clockwise perimeter wrap fraction (`0.125f..1.0f`) for a hardware radar/laser
+     * bogey icon: Laser wraps 100%, while radar signal strengths 1..8 wrap in exact 12.5% steps.
+     */
+    fun radarStrengthWrapFraction(bogey: RadarBogey): Float {
+        if (bogey.band == RadarBand.LASER) return 1.0f
+        val clamped = bogey.signalStrength.coerceIn(1, 8)
+        return clamped / 8.0f
     }
 }

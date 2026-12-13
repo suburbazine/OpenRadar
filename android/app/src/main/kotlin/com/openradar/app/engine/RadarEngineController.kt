@@ -56,6 +56,7 @@ import com.openradar.core.engine.ar.CommaArLinkState
 import com.openradar.core.engine.ar.CommaArTelemetry
 import com.openradar.core.engine.ar.CommaLeadAssistEngine
 import com.openradar.core.engine.ar.CommaLeadAssistState
+import com.openradar.core.engine.ar.EnforcementPostPassHoldTracker
 import com.openradar.core.engine.ar.LeadAssistAlert
 import com.openradar.core.engine.ar.LeadAssistAlertKind
 import com.openradar.core.engine.ar.LeadAssistSeverity
@@ -230,6 +231,7 @@ class RadarEngineController(private val appContext: Context) {
     private val leadAssistEngine = CommaLeadAssistEngine()
     private var leadAssistPreviewJob: Job? = null
     private val bridgeLock = Any()
+    private val enforcementHoldTracker = EnforcementPostPassHoldTracker()
     private var bridgeSeq: Long = 0L
     private var lastBridgeSendMs: Long = 0L
     private var lastBridgeSig: String = ""
@@ -1012,12 +1014,19 @@ class RadarEngineController(private val appContext: Context) {
             return
         }
         val vision = tboxVisionEngine.snapshot.value
+        val curEngineState = _engineState.value
+        val postPassHold = enforcementHoldTracker.update(
+            engineState = curEngineState,
+            settings = cfg.commaAr,
+            nowMs = nowMs,
+        )
         val tactical = TboxTacticalSynthesizer.synthesize(
-            engineState = _engineState.value,
+            engineState = curEngineState,
             navigationState = _navigationState.value,
             vision = vision,
             settings = cfg.commaAr,
             heavyRainDetected = false,
+            postPassHold = postPassHold,
         )
         val sig = "${tactical.advisoryReason}|${(tactical.recommendedSpeedCapMps * 10).toInt()}|${vision.trafficLight}|${vision.greenLightGoEvent}|${vision.emergencyVehicle}|${vision.workZone}|${vision.signSpeedLimitMph}"
 
@@ -1077,6 +1086,7 @@ class RadarEngineController(private val appContext: Context) {
         }
         tboxVisionEngine.reset()
         multiEntityTracker.reset()
+        enforcementHoldTracker.reset()
         _multiEntityState.value = MultiEntityTrackingSnapshot()
         _bridgeLinkStatus.update { it.copy(uplinkActive = false, sunnypilotAcked = false) }
         val prev = _leadAssistState.value
@@ -1533,6 +1543,7 @@ class RadarEngineController(private val appContext: Context) {
             reason = "Manual",
         )
         if (ok) {
+            enforcementHoldTracker.markConfirmedStillThere(threatId, nowMs)
             autoPoliceReporter.recordManualReport(pos, nowMs, sabreAlertId)
             val prefix = if (cfg.dryRunTestMode) "[TEST] " else "✓ "
             emitSabreFeedback("${prefix}Confirmed still there via WzSabre")
@@ -1553,6 +1564,7 @@ class RadarEngineController(private val appContext: Context) {
             test = cfg.dryRunTestMode,
         )
         if (ok) {
+            enforcementHoldTracker.cancelForThreat(threatId)
             acknowledgeThreat(threatId)
             val prefix = if (cfg.dryRunTestMode) "[TEST] " else "✓ "
             emitSabreFeedback("${prefix}Marked not there via WzSabre")

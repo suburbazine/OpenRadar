@@ -2,9 +2,11 @@ package com.openradar.app.ui.hud
 
 import com.openradar.core.engine.model.GeoPoint
 import com.openradar.core.engine.model.GpsHealthState
+import com.openradar.core.engine.model.MILE_TO_METERS
 import com.openradar.core.engine.model.MapThreat
 import com.openradar.core.engine.model.ThreatKind
 import com.openradar.core.engine.model.ThreatSeverity
+import com.openradar.core.engine.settings.AlertFilterSettings
 import com.openradar.core.radar.DetectorConnectionState
 import com.openradar.core.radar.DetectorStatus
 import com.openradar.core.radar.RadarBand
@@ -117,5 +119,48 @@ class TacticalRailFormatterTests {
         assertEquals("Speed Cam", TacticalRailFormatter.formatCompactThreatTitle(cam))
         assertEquals("", TacticalRailFormatter.formatCompactThreatMeta(cam))
         assertTrue(TacticalRailFormatter.formatCompactRisk(1.24) == "1.2")
+    }
+
+    @Test
+    fun spatialProximityWrapFraction_increasesMonotonicallyInFivePercentStepsAsDriverApproaches() {
+        val filters = AlertFilterSettings(policeRangeMiles = 5.0, cameraRangeMiles = 2.0)
+        val base = MapThreat(
+            id = "p_wrap",
+            kind = ThreatKind.POLICE,
+            severity = ThreatSeverity.HIGH,
+            position = GeoPoint(33.5, -86.8),
+            title = "Police Ahead",
+            distanceMeters = 5.0 * MILE_TO_METERS,
+        )
+        val at5mi = TacticalRailFormatter.spatialProximityWrapFraction(base, filters)
+        val at2mi = TacticalRailFormatter.spatialProximityWrapFraction(base.copy(distanceMeters = 2.0 * MILE_TO_METERS), filters)
+        val at1mi = TacticalRailFormatter.spatialProximityWrapFraction(base.copy(distanceMeters = 1.0 * MILE_TO_METERS), filters)
+        val atHalfMi = TacticalRailFormatter.spatialProximityWrapFraction(base.copy(distanceMeters = 0.5 * MILE_TO_METERS), filters)
+        val atClose = TacticalRailFormatter.spatialProximityWrapFraction(base.copy(distanceMeters = 90.0), filters)
+
+        assertEquals(0.15f, at5mi, 0.001f)
+        assertTrue("Closer hazard must wrap further ($at5mi < $at2mi < $at1mi < $atHalfMi < $atClose)",
+            at5mi < at2mi && at2mi < at1mi && at1mi < atHalfMi && atHalfMi < atClose)
+        assertEquals(1.0f, atClose, 0.001f)
+
+        // Camera uses cameraRangeMiles (2.0 mi) so 1.0 mi is already over halfway wrapped
+        val camHalf = TacticalRailFormatter.spatialProximityWrapFraction(
+            base.copy(kind = ThreatKind.CAMERA, distanceMeters = 1.0 * MILE_TO_METERS),
+            filters,
+        )
+        assertTrue("Camera at half max range should wrap >= 50%", camHalf >= 0.50f)
+    }
+
+    @Test
+    fun radarStrengthWrapFraction_mapsStrengthOneToEightInExactEighthsAndLaserToFull() {
+        val kaWeak = RadarBogey("ka1", RadarBand.KA, 34700.0, signalStrength = 1)
+        val kaMid = RadarBogey("ka2", RadarBand.KA, 34700.0, signalStrength = 4)
+        val kaFull = RadarBogey("ka3", RadarBand.KA, 34700.0, signalStrength = 8)
+        val laser = RadarBogey("l1", RadarBand.LASER, null, signalStrength = 2)
+
+        assertEquals(0.125f, TacticalRailFormatter.radarStrengthWrapFraction(kaWeak), 0.001f)
+        assertEquals(0.50f, TacticalRailFormatter.radarStrengthWrapFraction(kaMid), 0.001f)
+        assertEquals(1.0f, TacticalRailFormatter.radarStrengthWrapFraction(kaFull), 0.001f)
+        assertEquals(1.0f, TacticalRailFormatter.radarStrengthWrapFraction(laser), 0.001f)
     }
 }
