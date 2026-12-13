@@ -356,4 +356,64 @@ class MultiEntityTrackerTest {
         )
         assertEquals("Overlapping boxes on the same real highway car must deduplicate to 1 track", 1, snapCar.entities.size)
     }
+
+    @Test
+    fun semiTruckRemainsSingleFullHeightTruckAcrossObliquePassingLowerCarFlickerAndSplitTrailer() {
+        val tracker = MultiEntityTracker()
+        val settings = CommaArSettings()
+        val telemetry = CommaArTelemetry(camWidth = camWidth, camHeight = camHeight, focalPx = 567.0, camHeightM = camHeightM)
+
+        // 1. Oblique passing 70-ft semi in right lane (x=18 m, y=+3.6 m, apparent horizontal span ~6.5 m -> ratio > 2.45!)
+        val rearLeftPx = camera.projectToCameraPixel(18.0, 3.6 - 1.28, camHeightM)!!
+        val frontRightPx = camera.projectToCameraPixel(18.0, 3.6 + 5.2, camHeightM)!! // Oblique side+rear projection
+        val roofTopPx = camera.projectToCameraPixel(18.0, 3.6, camHeightM - 4.0)!!
+        val truckObs = RawEntityObservation(
+            kind = TrackedEntityKind.TRUCK,
+            conf = 0.50f,
+            x1 = (minOf(rearLeftPx.u, frontRightPx.u) / camWidth).toFloat().coerceIn(0f, 1f),
+            y1 = (roofTopPx.v / camHeight).toFloat().coerceIn(0.02f, 0.90f),
+            x2 = (maxOf(rearLeftPx.u, frontRightPx.u) / camWidth).toFloat().coerceIn(0f, 1f),
+            y2 = (((rearLeftPx.v + frontRightPx.v) * 0.5) / camHeight).toFloat().coerceIn(0f, 0.98f),
+        )
+        val s1 = tracker.update(listOf(truckObs), camera, telemetry, vEgoMps = 32.0, settings = settings, nowMs = 1_000L)
+        assertEquals("Oblique passing 70-ft semi-truck must NOT be dropped by narrow car width ratio", 1, s1.entities.size)
+        assertEquals(TrackedEntityKind.TRUCK, s1.entities.single().kind)
+        val initialTopY = s1.entities.single().y1
+
+        // 2. Next frame (HORIZON_ZOOM / taillight pass) sends a short lower-bumper CAR grab on the same truck:
+        //    Track must STAY TRUCK and preserve its tall trailer roofline instead of collapsing to the bumper!
+        val lowerBumperCar = RawEntityObservation(
+            kind = TrackedEntityKind.CAR,
+            conf = 0.42f,
+            x1 = truckObs.x1 + 0.01f,
+            y1 = (truckObs.y2 - 0.09f).coerceAtLeast(truckObs.y1 + 0.08f),
+            x2 = (truckObs.x1 + (truckObs.x2 - truckObs.x1) * 0.55f),
+            y2 = truckObs.y2,
+        )
+        val s2 = tracker.update(
+            observations = listOf(lowerBumperCar),
+            camera = camera,
+            telemetry = telemetry,
+            vEgoMps = 32.0,
+            settings = settings,
+            activeRoi = VisionRoi.HORIZON_ZOOM,
+            nowMs = 1_250L,
+        )
+        assertEquals("Lower-bumper CAR flicker must stay fused into 1 track", 1, s2.entities.size)
+        assertEquals("TRUCK track must not downgrade to CAR on lower-bumper/zoom frame", TrackedEntityKind.TRUCK, s2.entities.single().kind)
+        assertTrue("TRUCK roofline y1=${s2.entities.single().y1} must remain tall (near $initialTopY)", s2.entities.single().y1 <= initialTopY + 0.04f)
+
+        // 3. Split tractor + trailer arriving simultaneously (full TRUCK + overlapping lower CAR) -> 1 unified TRUCK!
+        val s3 = tracker.update(
+            observations = listOf(truckObs, lowerBumperCar),
+            camera = camera,
+            telemetry = telemetry,
+            vEgoMps = 32.0,
+            settings = settings,
+            activeRoi = VisionRoi.FULL,
+            nowMs = 1_500L,
+        )
+        assertEquals("Split truck + lower CAR must deduplicate to 1 unified TRUCK", 1, s3.entities.size)
+        assertEquals(TrackedEntityKind.TRUCK, s3.entities.single().kind)
+    }
 }

@@ -432,6 +432,108 @@ object NightTaillightDetector {
         val used = BooleanArray(blobs.size)
         val results = ArrayList<RawEntityObservation>(min(maxPairs, candidates.size))
 
+        // 3b. Collapse co-linear US FMVSS-108 semi-trailer ICC bumper rows (3+ red lamps / conspicuity tape
+        // blocks across a single truck rear bar) into ONE unified TRUCK instead of splitting into 2-3 CARs!
+        val rowOrder = blobs.indices.sortedByDescending { blobs[it].cy }
+        for (seedIdx in rowOrder) {
+            if (used[seedIdx] || results.size >= maxPairs) continue
+            val seed = blobs[seedIdx]
+            val maxRowSpan = (0.048f + (seed.cy - 0.50f).coerceAtLeast(0f) * 1.65f).coerceIn(0.048f, MAX_PAIR_DX)
+            val rowDyTol = max(0.014f, maxRowSpan * 0.14f)
+            val rowCandidates = blobs.indices
+                .filter { idx -> !used[idx] && abs(blobs[idx].cy - seed.cy) <= rowDyTol }
+                .sortedBy { blobs[it].cx }
+            if (rowCandidates.size < 3) continue
+
+            // Build contiguous tight cluster around seedIdx (every adjacent gap fits inside one 2.55m trailer bar)
+            val seedPos = rowCandidates.indexOf(seedIdx)
+            if (seedPos < 0) continue
+            val maxGap = max(0.028f, maxRowSpan * 0.45f)
+            var leftPos = seedPos
+            while (leftPos > 0) {
+                val gap = blobs[rowCandidates[leftPos]].cx - blobs[rowCandidates[leftPos - 1]].cx
+                val nextSpan = blobs[rowCandidates[seedPos]].nx2 - blobs[rowCandidates[leftPos - 1]].nx1
+                if (gap <= maxGap && nextSpan <= maxRowSpan) leftPos-- else break
+            }
+            var rightPos = seedPos
+            while (rightPos < rowCandidates.lastIndex) {
+                val gap = blobs[rowCandidates[rightPos + 1]].cx - blobs[rowCandidates[rightPos]].cx
+                val nextSpan = blobs[rowCandidates[rightPos + 1]].nx2 - blobs[rowCandidates[leftPos]].nx1
+                if (gap <= maxGap && nextSpan <= maxRowSpan) rightPos++ else break
+            }
+            val cluster = rowCandidates.subList(leftPos, rightPos + 1)
+            if (cluster.size < 3) continue
+
+            val leftBlob = blobs[cluster.first()]
+            val rightBlob = blobs[cluster.last()]
+            val rowSpanX = (rightBlob.nx2 - leftBlob.nx1).coerceAtLeast(0.01f)
+            if (rowSpanX < 0.024f || rowSpanX > maxRowSpan) continue
+            val rowTailY = cluster.map { blobs[it].cy }.average().toFloat()
+
+            val roofY = scanUpperTruckRoofMarkers(
+                argb = argb,
+                width = width,
+                height = height,
+                roi = roi,
+                leftXNorm = leftBlob.nx1,
+                rightXNorm = rightBlob.nx2,
+                tailYNorm = rowTailY,
+                safeAspect = safeAspect,
+            )
+            // Require either confirmed FMVSS-108 upper roof clearance lights OR >= 4 tightly spaced
+            // co-linear red bumper/conspicuity blocks inside a single truck width.
+            if (roofY == null && cluster.size < 4) continue
+
+            for (idx in cluster) used[idx] = true
+            val boxX1 = (leftBlob.nx1 - rowSpanX * 0.08f).coerceIn(0f, 1f)
+            val boxX2 = (rightBlob.nx2 + rowSpanX * 0.08f).coerceIn(boxX1 + 0.020f, 1f)
+            val truckW = boxX2 - boxX1
+            val defaultTruckH = truckW * safeAspect * 1.42f
+            val boxY1 = if (roofY != null) {
+                min(roofY - truckW * safeAspect * 0.10f, rowTailY - defaultTruckH * 0.72f).coerceIn(0f, 0.90f)
+            } else {
+                (rowTailY - defaultTruckH * 0.78f).coerceIn(0f, 0.90f)
+            }
+            val boxY2 = (rowTailY + truckW * safeAspect * 0.44f).coerceIn(boxY1 + 0.028f, 0.96f)
+
+            // Consume any additional upper/side marker blobs that fall inside this unified truck envelope
+            for (k in blobs.indices) {
+                if (!used[k]) {
+                    val b2 = blobs[k]
+                    if (b2.cx in (boxX1 - 0.015f)..(boxX2 + 0.015f) && b2.cy in (boxY1 - 0.02f)..(boxY2 + 0.02f)) {
+                        used[k] = true
+                    }
+                }
+            }
+
+            val midX = (boxX1 + boxX2) * 0.5f
+            val alreadyCovered = existingVehicleBoxes.any { veh ->
+                val inside = midX in (veh.x1 - 0.02f)..(veh.x2 + 0.02f) &&
+                    rowTailY in (veh.y1 - 0.02f)..(veh.y2 + 0.02f)
+                inside || boxIoU(boxX1, boxY1, boxX2, boxY2, veh.x1, veh.y1, veh.x2, veh.y2) >= 0.16f
+            }
+            if (alreadyCovered) continue
+
+            val duplicate = results.any { prev ->
+                val horizOverlap = (min(boxX2, prev.x2) - max(boxX1, prev.x1)).coerceAtLeast(0f)
+                val minW = min(boxX2 - boxX1, prev.x2 - prev.x1).coerceAtLeast(1e-4f)
+                boxIoU(boxX1, boxY1, boxX2, boxY2, prev.x1, prev.y1, prev.x2, prev.y2) >= 0.15f ||
+                    ((horizOverlap / minW) >= 0.45f && rowTailY in (prev.y1 - 0.04f)..(prev.y2 + 0.04f))
+            }
+            if (duplicate) continue
+
+            results.add(
+                RawEntityObservation(
+                    kind = TrackedEntityKind.TRUCK,
+                    conf = if (roofY != null) 0.54f else 0.46f,
+                    x1 = boxX1,
+                    y1 = boxY1,
+                    x2 = boxX2,
+                    y2 = boxY2,
+                ),
+            )
+        }
+
         for (cand in candidates) {
             if (used[cand.leftIdx] || used[cand.rightIdx]) continue
             used[cand.leftIdx] = true
@@ -440,26 +542,60 @@ object NightTaillightDetector {
             val a = blobs[cand.leftIdx]
             val b = blobs[cand.rightIdx]
             val tailY = (a.cy + b.cy) * 0.5f
+            val spanX = max(b.nx2 - a.nx1, cand.dx)
+
+            // Check for mandatory FMVSS-108 semi-trailer upper roof clearance / ID lights directly above the pair
+            val truckRoofY = scanUpperTruckRoofMarkers(
+                argb = argb,
+                width = width,
+                height = height,
+                roi = roi,
+                leftXNorm = a.nx1,
+                rightXNorm = b.nx2,
+                tailYNorm = tailY,
+                safeAspect = safeAspect,
+            )
 
             // Check for optional 3rd center high-mount brake light (CHMSL) centered slightly above the pair
             var hasThirdBrakeLight = false
-            for (k in blobs.indices) {
-                if (used[k]) continue
-                val c = blobs[k]
-                if (c.cx in a.cx..b.cx && c.cy in (tailY - cand.dx * 1.10f)..(tailY - cand.dx * 0.08f)) {
-                    used[k] = true
-                    hasThirdBrakeLight = true
-                    break
+            if (truckRoofY == null) {
+                for (k in blobs.indices) {
+                    if (used[k]) continue
+                    val c = blobs[k]
+                    if (c.cx in a.cx..b.cx && c.cy in (tailY - cand.dx * 1.10f)..(tailY - cand.dx * 0.08f)) {
+                        used[k] = true
+                        hasThirdBrakeLight = true
+                        break
+                    }
                 }
             }
 
-            // Synthesize calibrated rear-view vehicle bounding box around the taillight pair
-            val spanX = max(b.nx2 - a.nx1, cand.dx)
-            val boxX1 = (a.nx1 - spanX * 0.10f).coerceIn(0f, 1f)
-            val boxX2 = (b.nx2 + spanX * 0.10f).coerceIn(boxX1 + 0.014f, 1f)
-            val vehH = (boxX2 - boxX1) * safeAspect * 0.78f
-            val boxY1 = (tailY - vehH * 0.45f).coerceIn(0f, 0.94f)
-            val boxY2 = (tailY + vehH * 0.55f).coerceIn(boxY1 + 0.018f, 0.96f)
+            // Synthesize calibrated rear-view vehicle bounding box (full trailer roof-to-road for TRUCK,
+            // standard car proportions for CAR)
+            val isTruck = truckRoofY != null
+            val boxX1 = (a.nx1 - spanX * (if (isTruck) 0.08f else 0.10f)).coerceIn(0f, 1f)
+            val boxX2 = (b.nx2 + spanX * (if (isTruck) 0.08f else 0.10f)).coerceIn(boxX1 + 0.014f, 1f)
+            val boxW = boxX2 - boxX1
+            val boxY1: Float
+            val boxY2: Float
+            if (isTruck) {
+                val defaultTruckH = boxW * safeAspect * 1.42f
+                boxY1 = min(truckRoofY!! - boxW * safeAspect * 0.10f, tailY - defaultTruckH * 0.72f).coerceIn(0f, 0.90f)
+                boxY2 = (tailY + boxW * safeAspect * 0.44f).coerceIn(boxY1 + 0.026f, 0.96f)
+                // Consume any remaining upper roof/side red marker blobs inside this truck envelope
+                for (k in blobs.indices) {
+                    if (!used[k]) {
+                        val c = blobs[k]
+                        if (c.cx in (boxX1 - 0.015f)..(boxX2 + 0.015f) && c.cy in (boxY1 - 0.02f)..(boxY2 + 0.02f)) {
+                            used[k] = true
+                        }
+                    }
+                }
+            } else {
+                val vehH = boxW * safeAspect * 0.78f
+                boxY1 = (tailY - vehH * 0.45f).coerceIn(0f, 0.94f)
+                boxY2 = (tailY + vehH * 0.55f).coerceIn(boxY1 + 0.018f, 0.96f)
+            }
 
             // Deduplicate against vehicles already detected by EfficientDet-Lite0 on this frame
             val midX = (boxX1 + boxX2) * 0.5f
@@ -470,21 +606,41 @@ object NightTaillightDetector {
             }
             if (alreadyCovered) continue
 
-            // Deduplicate against previously accepted taillight pairs (suppresses lower bumper-reflector duplicates on the same car)
+            // Deduplicate against previously accepted taillight pairs (suppresses lower bumper-reflector
+            // duplicates AND upper trailer marker duplicates on the same semi-truck)
             val duplicateTaillightBox = results.any { prev ->
                 val horizOverlap = (min(boxX2, prev.x2) - max(boxX1, prev.x1)).coerceAtLeast(0f)
                 val minW = min(boxX2 - boxX1, prev.x2 - prev.x1).coerceAtLeast(1e-4f)
                 val maxH = max(boxY2 - boxY1, prev.y2 - prev.y1)
                 val vCenterDist = abs(((boxY1 + boxY2) * 0.5f) - ((prev.y1 + prev.y2) * 0.5f))
-                boxIoU(boxX1, boxY1, boxX2, boxY2, prev.x1, prev.y1, prev.x2, prev.y2) >= 0.15f ||
+                val insideTallTruck = prev.kind == TrackedEntityKind.TRUCK &&
+                    (horizOverlap / minW) >= 0.35f &&
+                    tailY in (prev.y1 - 0.04f)..(prev.y2 + 0.04f)
+                insideTallTruck ||
+                    boxIoU(boxX1, boxY1, boxX2, boxY2, prev.x1, prev.y1, prev.x2, prev.y2) >= 0.15f ||
                     ((horizOverlap / minW) >= 0.50f && vCenterDist <= maxH * 1.25f)
             }
             if (duplicateTaillightBox) continue
 
+            // If this newly-found TRUCK envelope subsumes a smaller CAR already emitted from lower lamps,
+            // replace the smaller CAR with the full TRUCK!
+            if (isTruck) {
+                results.removeAll { prev ->
+                    prev.kind == TrackedEntityKind.CAR &&
+                        (min(boxX2, prev.x2) - max(boxX1, prev.x1)).coerceAtLeast(0f) /
+                        min(boxX2 - boxX1, prev.x2 - prev.x1).coerceAtLeast(1e-4f) >= 0.45f &&
+                        ((prev.y1 + prev.y2) * 0.5f) in (boxY1 - 0.03f)..(boxY2 + 0.03f)
+                }
+            }
+
             results.add(
                 RawEntityObservation(
-                    kind = TrackedEntityKind.CAR,
-                    conf = if (hasThirdBrakeLight) 0.44f else 0.38f,
+                    kind = if (isTruck) TrackedEntityKind.TRUCK else TrackedEntityKind.CAR,
+                    conf = when {
+                        isTruck -> 0.52f
+                        hasThirdBrakeLight -> 0.44f
+                        else -> 0.38f
+                    },
                     x1 = boxX1,
                     y1 = boxY1,
                     x2 = boxX2,
@@ -495,6 +651,133 @@ object NightTaillightDetector {
         }
 
         return results
+    }
+
+    /**
+     * Scans directly above a lower rear taillight pair `(leftXNorm..rightXNorm, tailYNorm)` for
+     * mandatory US FMVSS-108 semi-trailer / box-truck upper roof clearance & 3-lamp center ID markers.
+     *
+     * Strictly distinguishes a semi's high roofline (`0.72..1.65 * spanX * aspect` above bumper with
+     * >= 2 distinct horizontally separated red clusters or a wide center 3-lamp ID cluster) from a
+     * passenger car's single low CHMSL (`0.15..0.55 * spanX * aspect`).
+     *
+     * Returns the full-frame normalized Y coordinate of the detected roofline, or `null` if not a truck.
+     */
+    private fun scanUpperTruckRoofMarkers(
+        argb: IntArray,
+        width: Int,
+        height: Int,
+        roi: VisionRoi,
+        leftXNorm: Float,
+        rightXNorm: Float,
+        tailYNorm: Float,
+        safeAspect: Float,
+    ): Float? {
+        val spanX = (rightXNorm - leftXNorm).coerceAtLeast(0.012f)
+        val expectedSpanY = spanX * safeAspect
+        // FMVSS-108 trailer roofline sits ~2.0–4.0 m above bumper taillights (~0.72..1.68 * visual width)
+        val roofMinYFull = (tailYNorm - expectedSpanY * 1.68f).coerceAtLeast(roi.y0 + 0.005f)
+        val roofMaxYFull = (tailYNorm - expectedSpanY * 0.72f).coerceAtMost(tailYNorm - 0.018f)
+        if (roofMaxYFull <= roofMinYFull + 0.010f) return null
+
+        val roofMinXFull = (leftXNorm - spanX * 0.14f).coerceAtLeast(roi.x0)
+        val roofMaxXFull = (rightXNorm + spanX * 0.14f).coerceAtMost(roi.x1)
+        if (roofMaxXFull <= roofMinXFull + 0.010f) return null
+
+        val rx0 = (((roofMinXFull - roi.x0) / roi.width) * width).toInt().coerceIn(0, width - 1)
+        val rx1 = (((roofMaxXFull - roi.x0) / roi.width) * width).toInt().coerceIn(rx0 + 1, width)
+        val ry0 = (((roofMinYFull - roi.y0) / roi.height) * height).toInt().coerceIn(0, height - 1)
+        val ry1 = (((roofMaxYFull - roi.y0) / roi.height) * height).toInt().coerceIn(ry0 + 1, height)
+        val sw = rx1 - rx0
+        val sh = ry1 - ry0
+        if (sw < 6 || sh < 4) return null
+
+        // Count red marker pixels per row and detect distinct horizontal marker clusters on the peak roofline
+        val rowRedCounts = IntArray(sh)
+        var totalRed = 0
+        for (y in 0 until sh) {
+            val rowOff = (ry0 + y) * width + rx0
+            var c = 0
+            for (x in 0 until sw) {
+                val px = argb[rowOff + x]
+                if (isTaillightRedPixel((px ushr 16) and 0xFF, (px ushr 8) and 0xFF, px and 0xFF)) {
+                    c++
+                }
+            }
+            rowRedCounts[y] = c
+            totalRed += c
+        }
+        if (totalRed < 2) return null
+
+        // Reject giant solid red signs/banners directly behind the vehicle
+        if (totalRed * 10 > sw * sh * 3) return null
+
+        // Find the 3-row horizontal band with the strongest marker presence (roofline)
+        var bestBandY = -1
+        var bestBandCount = 0
+        for (y in 0 until sh) {
+            val c = rowRedCounts[y] +
+                (if (y > 0) rowRedCounts[y - 1] else 0) +
+                (if (y + 1 < sh) rowRedCounts[y + 1] else 0)
+            if (c > bestBandCount) {
+                bestBandCount = c
+                bestBandY = y
+            }
+        }
+        if (bestBandY < 0 || bestBandCount < 2) return null
+
+        // Project that roofline band onto X columns to count distinct marker lamps & horizontal span
+        val bandY0 = max(0, bestBandY - 2)
+        val bandY1 = min(sh - 1, bestBandY + 2)
+        val colHasRed = BooleanArray(sw)
+        for (y in bandY0..bandY1) {
+            val rowOff = (ry0 + y) * width + rx0
+            for (x in 0 until sw) {
+                val px = argb[rowOff + x]
+                if (isTaillightRedPixel((px ushr 16) and 0xFF, (px ushr 8) and 0xFF, px and 0xFF)) {
+                    colHasRed[x] = true
+                }
+            }
+        }
+
+        // Count distinct horizontal lamp runs (allowing 1 px gap inside a single lamp)
+        var clusterCount = 0
+        var firstRedCol = -1
+        var lastRedCol = -1
+        var runLen = 0
+        var gapLen = 99
+        var maxRunLen = 0
+        for (x in 0 until sw) {
+            if (colHasRed[x]) {
+                if (firstRedCol < 0) firstRedCol = x
+                lastRedCol = x
+                if (gapLen > 1) {
+                    clusterCount++
+                    runLen = 1
+                } else {
+                    runLen++
+                }
+                if (runLen > maxRunLen) maxRunLen = runLen
+                gapLen = 0
+            } else {
+                gapLen++
+            }
+        }
+        if (firstRedCol < 0) return null
+        val roofSpanFrac = (lastRedCol - firstRedCol + 1).toFloat() / sw.toFloat()
+        // Reject a single continuous neon bar spanning > 60% of the roofline with 1 giant run
+        if (clusterCount == 1 && maxRunLen.toFloat() / sw.toFloat() > 0.55f) return null
+
+        // Signature FMVSS-108 match:
+        // 1) >= 2 distinct red lamps along the roofline (upper-left + upper-right corners, or corner + center ID bar), OR
+        // 2) Merged 3-lamp center ID cluster at high roof height centered within middle 45% of trailer width (span 0.14..0.48)
+        val centerCol = (firstRedCol + lastRedCol) * 0.5f / sw.toFloat()
+        val isMultiMarkerRoof = clusterCount >= 2 && roofSpanFrac >= 0.16f
+        val isCenterIdBar = clusterCount == 1 && bestBandCount >= 4 &&
+            centerCol in 0.28f..0.72f && roofSpanFrac in 0.14f..0.48f
+        if (!isMultiMarkerRoof && !isCenterIdBar) return null
+
+        return roi.mapYToFullFrame((ry0 + bestBandY + 0.5f) / height.toFloat())
     }
 
     private fun boxIoU(
@@ -512,6 +795,183 @@ object NightTaillightDetector {
         val areaA = (ax2 - ax1).coerceAtLeast(0f) * (ay2 - ay1).coerceAtLeast(0f)
         val areaB = (bx2 - bx1).coerceAtLeast(0f) * (by2 - by1).coerceAtLeast(0f)
         val union = areaA + areaB - inter
+        return if (union > 1e-6f) inter / union else 0f
+    }
+}
+
+/**
+ * Consolidates raw EfficientDet-Lite0 motor-vehicle detections so semi-trucks + 53-ft trailers are
+ * preserved as ONE unified `TRUCK` (or `BUS`) box rather than being rejected as narrow signs, grabbed
+ * down low as a `CAR`, or fragmented into multiple overlapping `CAR`/`TRUCK` pieces.
+ */
+object VehicleBoxConsolidator {
+
+    const val COCO_CAR = 2
+    const val COCO_MOTORCYCLE = 3
+    const val COCO_BUS = 5
+    const val COCO_TRUCK = 7
+
+    fun isHeavyVehicle(classId: Int): Boolean = classId == COCO_TRUCK || classId == COCO_BUS
+
+    fun isMotorVehicle(classId: Int): Boolean =
+        classId == COCO_CAR || classId == COCO_TRUCK || classId == COCO_BUS || classId == COCO_MOTORCYCLE
+
+    fun isPlausibleVehicleBox(
+        det: EfficientDetRawDecoder.DecodedDetection,
+        sourceAspectRatio: Float,
+    ): Boolean {
+        val bw = (det.x2 - det.x1).coerceAtLeast(0f)
+        val bh = (det.y2 - det.y1).coerceAtLeast(0f)
+        val boxArea = bw * bh
+        if (det.y2 < 0.46f || det.y1 >= 0.86f || boxArea < 0.00022f) return false
+        if (det.classId == COCO_MOTORCYCLE) return true
+        val safeAspect = if (sourceAspectRatio.isFinite() && sourceAspectRatio in 0.8f..3.0f) sourceAspectRatio else 16f / 9f
+        val visualAspect = if (bh > 1e-4f) (bw * safeAspect) / bh else 0f
+        // Tall 13'6" rear-view semi-trailers have physical W/H = 8.5/13.5 = 0.63 (dipping to ~0.46 with crop),
+        // while long side-view tractor+trailers reach ~3.8. Keep stricter 0.60..3.2 for CAR road-sign immunity.
+        return if (isHeavyVehicle(det.classId)) {
+            visualAspect in 0.44f..3.80f
+        } else {
+            visualAspect in 0.60f..3.20f
+        }
+    }
+
+    /**
+     * Performs truck-aware cross-class NMS & tractor+trailer fragment consolidation:
+     * 1. Rejects implausible road-sign boxes while keeping tall rear-view semi-trailers (`aspect >= 0.44`).
+     * 2. Prioritizes full `TRUCK`/`BUS` boxes over nested lower-bumper/cab `CAR` detections so a higher-scoring
+     *    `CAR` sub-box on the undercarriage can NEVER overwrite or duplicate the whole semi-truck.
+     * 3. Merges overlapping split fragments of the same tractor-trailer rig into a single unified `TRUCK`/`BUS` box.
+     */
+    fun consolidate(
+        detections: List<EfficientDetRawDecoder.DecodedDetection>,
+        scoreFloor: Float,
+        sourceAspectRatio: Float,
+    ): List<EfficientDetRawDecoder.DecodedDetection> {
+        val plausible = detections.filter { det ->
+            det.score >= scoreFloor && isMotorVehicle(det.classId) && isPlausibleVehicleBox(det, sourceAspectRatio)
+        }
+        if (plausible.size <= 1) return plausible
+
+        // Rank heavy vehicles slightly ahead of cars with comparable scores (within +0.16) so a full TRUCK
+        // box isn't killed by a slightly higher-scoring CAR sub-box grabbing only the lower ICC bumper.
+        val ordered = plausible.sortedWith(
+            compareByDescending<EfficientDetRawDecoder.DecodedDetection> { det ->
+                det.score + (if (isHeavyVehicle(det.classId)) 0.16f else 0f)
+            }.thenByDescending { (it.x2 - it.x1) * (it.y2 - it.y1) },
+        )
+
+        val kept = ArrayList<EfficientDetRawDecoder.DecodedDetection>(ordered.size)
+        for (cand in ordered) {
+            var mergedIntoIdx = -1
+            for (idx in kept.indices) {
+                val prev = kept[idx]
+                val iou = boxIoU(prev, cand)
+                val inter = boxIntersectionArea(prev, cand)
+                val areaPrev = boxArea(prev)
+                val areaCand = boxArea(cand)
+                val ioMin = if (min(areaPrev, areaCand) > 1e-6f) inter / min(areaPrev, areaCand) else 0f
+
+                val prevHeavy = isHeavyVehicle(prev.classId)
+                val candHeavy = isHeavyVehicle(cand.classId)
+
+                // Case 1: Standard high-IoU cross-class NMS (same vehicle scored as two classes)
+                if (iou >= 0.35f) {
+                    mergedIntoIdx = idx
+                    break
+                }
+
+                // Case 2: CAR sub-box grabbing the lower bumper, undercarriage, or cab of an already-kept TRUCK/BUS
+                // Do NOT absorb a distinct closer car driving in front of the semi (cand.y2 > prev.y2 + 0.040).
+                if (prevHeavy && cand.classId == COCO_CAR) {
+                    val sameOrHigherBottom = cand.y2 <= prev.y2 + 0.038f
+                    val horizOverlap = (min(prev.x2, cand.x2) - max(prev.x1, cand.x1)).coerceAtLeast(0f)
+                    val candW = (cand.x2 - cand.x1).coerceAtLeast(1e-4f)
+                    val nestedSubBox = ioMin >= 0.42f && sameOrHigherBottom
+                    val overlappingCab = iou >= 0.14f && sameOrHigherBottom && (horizOverlap / candW) >= 0.35f &&
+                        abs(cand.y2 - prev.y2) <= 0.055f
+                    if (nestedSubBox || overlappingCab) {
+                        mergedIntoIdx = idx
+                        break
+                    }
+                }
+
+                // Case 3: Split tractor + 53-ft trailer detected as two overlapping TRUCK/BUS boxes
+                if (prevHeavy && candHeavy) {
+                    val horizOverlap = (min(prev.x2, cand.x2) - max(prev.x1, cand.x1)).coerceAtLeast(0f)
+                    val vertOverlap = (min(prev.y2, cand.y2) - max(prev.y1, cand.y1)).coerceAtLeast(0f)
+                    val minH = min(prev.y2 - prev.y1, cand.y2 - cand.y1).coerceAtLeast(1e-4f)
+                    val touchingHoriz = max(prev.x1, cand.x1) <= min(prev.x2, cand.x2) + 0.015f
+                    val alignedGround = abs(prev.y2 - cand.y2) <= 0.055f
+                    if (ioMin >= 0.32f || (touchingHoriz && alignedGround && (vertOverlap / minH) >= 0.45f) ||
+                        (horizOverlap > 0f && alignedGround && (vertOverlap / minH) >= 0.55f)
+                    ) {
+                        mergedIntoIdx = idx
+                        break
+                    }
+                }
+
+                // Case 4: Two nested CAR boxes (e.g. rear bumper sub-box inside full vehicle silhouette)
+                if (prev.classId == COCO_CAR && cand.classId == COCO_CAR && ioMin >= 0.65f && cand.y2 <= prev.y2 + 0.025f) {
+                    mergedIntoIdx = idx
+                    break
+                }
+            }
+
+            if (mergedIntoIdx >= 0) {
+                val prev = kept[mergedIntoIdx]
+                val prevHeavy = isHeavyVehicle(prev.classId)
+                val candHeavy = isHeavyVehicle(cand.classId)
+                // Union split truck+trailer fragments (and gently include lower tire/cab margin if a TRUCK absorbed a CAR)
+                val shouldUnion = (prevHeavy && candHeavy) ||
+                    (prevHeavy && cand.classId == COCO_CAR && cand.y2 <= prev.y2 + 0.038f &&
+                        abs(cand.y2 - prev.y2) <= 0.055f &&
+                        (min(prev.x2, cand.x2) - max(prev.x1, cand.x1)) > 0f)
+                if (shouldUnion) {
+                    kept[mergedIntoIdx] = prev.copy(
+                        classId = if (prevHeavy) prev.classId else cand.classId,
+                        score = max(prev.score, cand.score),
+                        x1 = min(prev.x1, cand.x1),
+                        y1 = min(prev.y1, cand.y1),
+                        x2 = max(prev.x2, cand.x2),
+                        y2 = max(prev.y2, cand.y2),
+                    )
+                } else if (!prevHeavy && candHeavy) {
+                    kept[mergedIntoIdx] = cand.copy(
+                        score = max(prev.score, cand.score),
+                        x1 = min(prev.x1, cand.x1),
+                        y1 = min(prev.y1, cand.y1),
+                        x2 = max(prev.x2, cand.x2),
+                        y2 = max(prev.y2, cand.y2),
+                    )
+                }
+            } else {
+                kept.add(cand)
+            }
+        }
+
+        return kept
+    }
+
+    private fun boxArea(b: EfficientDetRawDecoder.DecodedDetection): Float =
+        (b.x2 - b.x1).coerceAtLeast(0f) * (b.y2 - b.y1).coerceAtLeast(0f)
+
+    private fun boxIntersectionArea(
+        a: EfficientDetRawDecoder.DecodedDetection,
+        b: EfficientDetRawDecoder.DecodedDetection,
+    ): Float {
+        val iw = (min(a.x2, b.x2) - max(a.x1, b.x1)).coerceAtLeast(0f)
+        val ih = (min(a.y2, b.y2) - max(a.y1, b.y1)).coerceAtLeast(0f)
+        return iw * ih
+    }
+
+    private fun boxIoU(
+        a: EfficientDetRawDecoder.DecodedDetection,
+        b: EfficientDetRawDecoder.DecodedDetection,
+    ): Float {
+        val inter = boxIntersectionArea(a, b)
+        if (inter <= 0f) return 0f
+        val union = boxArea(a) + boxArea(b) - inter
         return if (union > 1e-6f) inter / union else 0f
     }
 }

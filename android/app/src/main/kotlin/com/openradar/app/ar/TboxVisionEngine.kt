@@ -24,6 +24,7 @@ import com.openradar.core.engine.ar.TrackedEntityKind
 import com.openradar.core.engine.ar.TrafficLightColorClassifier
 import com.openradar.core.engine.ar.TrafficLightState
 import com.openradar.core.engine.ar.TrafficLightTemporalFilter
+import com.openradar.core.engine.ar.VehicleBoxConsolidator
 import com.openradar.core.engine.ar.VisionDetectionBox
 import com.openradar.core.engine.ar.VisionNightEnhancer
 import com.openradar.core.engine.ar.VisionRoi
@@ -908,25 +909,50 @@ class TboxVisionEngine(
                 } else {
                     MIN_VEHICLE_DET_SCORE_DAY
                 }
-                val rawVehiclesSorted = mappedList
-                    .filter { det ->
-                        det.score >= vehicleScoreFloor &&
-                            (det.classId == COCO_CAR || det.classId == COCO_TRUCK ||
-                                det.classId == COCO_BUS || det.classId == COCO_MOTORCYCLE)
-                    }
-                    .sortedByDescending { it.score }
+                // Truck-aware cross-class NMS & tractor+trailer consolidation:
+                // - Preserves tall rear-view 13'6" semi-trailers (aspect down to 0.44)
+                // - Prevents lower-bumper CAR sub-boxes from overwriting or duplicating a TRUCK
+                // - Unifies split tractor + trailer fragments into ONE single TRUCK box
+                val vehicleDetections = VehicleBoxConsolidator.consolidate(
+                    detections = mappedList,
+                    scoreFloor = vehicleScoreFloor,
+                    sourceAspectRatio = sourceAspectRatio,
+                )
+                detectedVehiclesForDedup = vehicleDetections
 
-                // Cross-class motor-vehicle NMS (prevents a single SUV/van scored as both CAR and TRUCK/BUS from double-boxing)
-                val vehicleDetections = ArrayList<EfficientDetRawDecoder.DecodedDetection>(rawVehiclesSorted.size)
-                for (cand in rawVehiclesSorted) {
-                    val suppressed = vehicleDetections.any { prev ->
-                        detBoxIoU(prev, cand) >= 0.35f
+                for (det in vehicleDetections) {
+                    val clsId = det.classId
+                    val score = det.score
+                    val x1 = det.x1
+                    val y1 = det.y1
+                    val x2 = det.x2
+                    val y2 = det.y2
+                    val bw = (x2 - x1).coerceAtLeast(0f)
+                    val bh = (y2 - y1).coerceAtLeast(0f)
+                    val boxArea = bw * bh
+                    if (score >= 0.34f && boxArea >= 0.0020f) {
+                        nearbyVehicleCount++
+                        if (boxArea > closestVehicleArea) {
+                            closestVehicleArea = boxArea
+                        }
                     }
-                    if (!suppressed) {
-                        vehicleDetections.add(cand)
+                    if (settings.visionMultiEntityTrackingEnabled) {
+                        val entKind = when (clsId) {
+                            COCO_TRUCK -> TrackedEntityKind.TRUCK
+                            COCO_BUS -> TrackedEntityKind.BUS
+                            COCO_MOTORCYCLE -> TrackedEntityKind.MOTORCYCLE
+                            else -> TrackedEntityKind.CAR
+                        }
+                        rawEntities += RawEntityObservation(
+                            kind = entKind,
+                            conf = score,
+                            x1 = x1,
+                            y1 = y1,
+                            x2 = x2,
+                            y2 = y2,
+                        )
                     }
                 }
-                detectedVehiclesForDedup = vehicleDetections
 
                 for (det in mappedList) {
                     val clsId = det.classId
@@ -971,40 +997,7 @@ class TboxVisionEngine(
                         }
 
                         COCO_CAR, COCO_MOTORCYCLE, COCO_BUS, COCO_TRUCK -> {
-                            // Skip detections suppressed by cross-class motor-vehicle NMS
-                            if (det !in vehicleDetections) continue
-                            // Road-sign & overhead-gantry immunity:
-                            // - Real vehicles sit at/below the road horizon (y2 >= 0.46, y1 < 0.86)
-                            // - Reject narrow vertical speed/mile signs (visualAspect < 0.60) and ultra-wide gantry signs (> 3.2)
-                            val bw = (x2 - x1).coerceAtLeast(0f)
-                            val bh = (y2 - y1).coerceAtLeast(0f)
-                            val boxArea = bw * bh
-                            val visualAspect = if (bh > 1e-4f) (bw * sourceAspectRatio) / bh else 0f
-                            val plausibleAspect = clsId == COCO_MOTORCYCLE || visualAspect in 0.60f..3.2f
-                            if (score >= vehicleScoreFloor && y2 >= 0.46f && y1 < 0.86f && boxArea >= 0.00022f && plausibleAspect) {
-                                if (score >= 0.34f && boxArea >= 0.0020f) {
-                                    nearbyVehicleCount++
-                                    if (boxArea > closestVehicleArea) {
-                                        closestVehicleArea = boxArea
-                                    }
-                                }
-                                if (settings.visionMultiEntityTrackingEnabled) {
-                                    val entKind = when (clsId) {
-                                        COCO_TRUCK -> TrackedEntityKind.TRUCK
-                                        COCO_BUS -> TrackedEntityKind.BUS
-                                        COCO_MOTORCYCLE -> TrackedEntityKind.MOTORCYCLE
-                                        else -> TrackedEntityKind.CAR
-                                    }
-                                    rawEntities += RawEntityObservation(
-                                        kind = entKind,
-                                        conf = score,
-                                        x1 = x1,
-                                        y1 = y1,
-                                        x2 = x2,
-                                        y2 = y2,
-                                    )
-                                }
-                            }
+                            // Handled above via VehicleBoxConsolidator.consolidate(...)
                         }
 
                         COCO_STOP_SIGN -> {

@@ -15,13 +15,15 @@ enum class TrackedEntityKind(
     val isMotorVehicle: Boolean,
 ) {
     CAR("CAR", 1.85, 0.92, false, true),
-    TRUCK("TRUCK", 2.40, 1.20, false, true),
-    BUS("BUS", 2.55, 1.27, false, true),
+    TRUCK("TRUCK", 2.55, 1.28, false, true),
+    BUS("BUS", 2.55, 1.28, false, true),
     MOTORCYCLE("MOTO", 0.78, 0.45, true, true),
     BICYCLE("BIKE", 0.65, 0.45, true, false),
     PEDESTRIAN("PED", 0.55, 0.42, true, false),
     ANIMAL("ANIMAL", 0.85, 0.50, true, false),
     ;
+
+    val isHeavyVehicle: Boolean get() = this == TRUCK || this == BUS
 
     fun isCompatibleWith(other: TrackedEntityKind): Boolean = when {
         this == other -> true
@@ -142,6 +144,7 @@ class MultiEntityTracker {
         var ageFrames: Int = 1,
         var missedFrames: Int = 0,
         var convergingStreak: Int = 0,
+        var carDowngradeStreak: Int = 0,
         var lastAlertKind: PathIntersectKind = PathIntersectKind.NONE,
     ) {
         // 4x4 symmetric covariance P stored row-major: [x, y, vx, vy]
@@ -309,13 +312,16 @@ class MultiEntityTracker {
                 if (!tr.kind.isCompatibleWith(po.raw.kind)) continue
                 val dx = po.xFwdM - tr.x
                 val dy = po.yRightM - tr.y
-                val maxDx = max(5.5, tr.x * 0.28)
-                val maxDy = max(2.2, tr.x * 0.11)
+                val isTruckPair = tr.kind.isHeavyVehicle || po.raw.kind.isHeavyVehicle
+                val maxDx = if (isTruckPair) max(9.5, tr.x * 0.36) else max(5.5, tr.x * 0.28)
+                val maxDy = if (isTruckPair) max(2.5, tr.x * 0.12) else max(2.2, tr.x * 0.11)
                 if (abs(dx) > maxDx || abs(dy) > maxDy) continue
                 val normDist = hypot(dx / maxDx, dy / maxDy)
                 val iou = boxIoU(tr.x1, tr.y1, tr.x2, tr.y2, po.raw.x1, po.raw.y1, po.raw.x2, po.raw.y2)
-                val cost = normDist - (iou * 0.55)
-                if (cost <= 1.15) {
+                val ioMin = boxIoMin(tr.x1, tr.y1, tr.x2, tr.y2, po.raw.x1, po.raw.y1, po.raw.x2, po.raw.y2)
+                val overlapBonus = max(iou * 0.55, if (isTruckPair) ioMin * 0.42 else 0.0)
+                val cost = normDist - overlapBonus
+                if (cost <= 1.18) {
                     candidates.add(PairScore(ti, oi, cost))
                 }
             }
@@ -333,11 +339,43 @@ class MultiEntityTracker {
             }
             tr.radarAnchored = po.radarAnchored
             tr.conf = (tr.conf * 0.45f + po.raw.conf * 0.55f).coerceIn(0f, 1f)
-            // Keep higher-confidence class label on compatible vehicle flicker
-            if (po.raw.conf >= tr.conf - 0.06f) tr.kind = po.raw.kind
-            // Smooth visual box gently for flicker-free HUD labels
+
+            // Truck-sticky class promotion & hysteresis:
+            // - Promote CAR -> TRUCK/BUS promptly when full-trailer evidence arrives.
+            // - NEVER downgrade TRUCK/BUS -> CAR from a low-conf taillight pair or top-clipped HORIZON_ZOOM
+            //   pass; require 4 consecutive high-confidence full-frame CAR reads to downgrade.
+            if (po.raw.kind.isHeavyVehicle) {
+                tr.kind = po.raw.kind
+                tr.carDowngradeStreak = 0
+            } else if (tr.kind.isHeavyVehicle && po.raw.kind == TrackedEntityKind.CAR) {
+                if (activeRoi.isFullFrame && po.raw.conf >= 0.56f) {
+                    tr.carDowngradeStreak++
+                    if (tr.carDowngradeStreak >= 4) {
+                        tr.kind = TrackedEntityKind.CAR
+                        tr.carDowngradeStreak = 0
+                    }
+                }
+            } else if (po.raw.conf >= tr.conf - 0.06f) {
+                tr.kind = po.raw.kind
+                tr.carDowngradeStreak = 0
+            }
+
+            // Smooth visual box gently; when a confirmed TRUCK/BUS matches a lower-bumper CAR sub-box
+            // (e.g. during alternating zoom or taillight-only frames), preserve the tall trailer roof top!
+            val clippedOrLowerSubBox = tr.kind.isHeavyVehicle &&
+                !po.raw.kind.isHeavyVehicle &&
+                po.raw.y1 > tr.y1 + 0.035f &&
+                abs(po.raw.y2 - tr.y2) <= 0.065f
+            val targetY1 = if (clippedOrLowerSubBox) {
+                val estTruckH = ((po.raw.x2 - po.raw.x1).coerceAtLeast(0.03f) * 2.15f).coerceIn(0.06f, 0.58f)
+                min(tr.y1, (po.raw.y2 - estTruckH).coerceAtLeast(0.04f))
+            } else if (po.raw.kind.isHeavyVehicle && po.raw.y1 < tr.y1) {
+                po.raw.y1
+            } else {
+                po.raw.y1
+            }
             tr.x1 = tr.x1 * 0.35f + po.raw.x1 * 0.65f
-            tr.y1 = tr.y1 * 0.35f + po.raw.y1 * 0.65f
+            tr.y1 = tr.y1 * 0.35f + targetY1 * 0.65f
             tr.x2 = tr.x2 * 0.35f + po.raw.x2 * 0.65f
             tr.y2 = tr.y2 * 0.35f + po.raw.y2 * 0.65f
             tr.ageFrames++
@@ -392,8 +430,10 @@ class MultiEntityTracker {
             }
         }
 
-        // 5b. Deduplicate overlapping compatible motor-vehicle tracks (prevents double-boxing a single car
-        // when alternating full-frame EfficientDet and taillight-pair passes spawn slightly shifted tracks)
+        // 5b. Deduplicate & consolidate overlapping compatible motor-vehicle tracks:
+        // - Prevents double-boxing a single car across alternating full-frame & taillight passes.
+        // - Merges split tractor + 53-ft trailer fragments and lower-bumper CAR sub-tracks into ONE
+        //   unified TRUCK/BUS track spanning the entire vehicle+trailer envelope!
         if (tracks.size >= 2) {
             val dropIds = HashSet<Int>()
             for (i in 0 until tracks.size) {
@@ -403,19 +443,56 @@ class MultiEntityTracker {
                     val b = tracks[j]
                     if (b.id in dropIds || !b.kind.isMotorVehicle || !a.kind.isCompatibleWith(b.kind)) continue
                     val iou = boxIoU(a.x1, a.y1, a.x2, a.y2, b.x1, b.y1, b.x2, b.y2)
+                    val ioMin = boxIoMin(a.x1, a.y1, a.x2, a.y2, b.x1, b.y1, b.x2, b.y2)
                     val acx = (a.x1 + a.x2) * 0.5f; val acy = (a.y1 + a.y2) * 0.5f
                     val bcx = (b.x1 + b.x2) * 0.5f; val bcy = (b.y1 + b.y2) * 0.5f
                     val nested = (acx in b.x1..b.x2 && acy in b.y1..b.y2) ||
                         (bcx in a.x1..a.x2 && bcy in a.y1..a.y2)
                     val minX = min(a.x, b.x)
                     val close3d = abs(a.x - b.x) <= max(4.5, minX * 0.20) && abs(a.y - b.y) <= 1.65
-                    if (iou >= 0.25 || nested || close3d) {
+
+                    val hasHeavy = a.kind.isHeavyVehicle || b.kind.isHeavyVehicle
+                    val truckTrack = if (a.kind.isHeavyVehicle) a else if (b.kind.isHeavyVehicle) b else null
+                    val otherTrack = if (truckTrack === a) b else a
+                    val horizOverlap = (min(a.x2, b.x2) - max(a.x1, b.x1)).coerceAtLeast(0f)
+                    val vertOverlap = (min(a.y2, b.y2) - max(a.y1, b.y1)).coerceAtLeast(0f)
+                    val minW = min(a.x2 - a.x1, b.x2 - b.x1).coerceAtLeast(1e-4f)
+                    val minH = min(a.y2 - a.y1, b.y2 - b.y1).coerceAtLeast(1e-4f)
+
+                    // Split tractor-trailer / lower-bumper sub-box consolidation when at least one track is TRUCK/BUS
+                    val truckSubBoxMatch = if (hasHeavy && truckTrack != null) {
+                        val sameOrHigherBottom = otherTrack.kind.isHeavyVehicle || otherTrack.y2 <= truckTrack.y2 + 0.040f
+                        val sameLaneRigSpan = abs(a.y - b.y) <= 1.90 && abs(a.x - b.x) <= max(18.0, minX * 0.40)
+                        val overlapping2d = iou >= 0.14 ||
+                            (ioMin >= 0.38 && sameOrHigherBottom) ||
+                            ((horizOverlap / minW) >= 0.50f && (vertOverlap / minH) >= 0.40f && sameOrHigherBottom)
+                        (ioMin >= 0.42 && sameOrHigherBottom) || (sameLaneRigSpan && overlapping2d)
+                    } else {
+                        false
+                    }
+
+                    if (iou >= 0.25 || nested || close3d || truckSubBoxMatch) {
                         val keepA = when {
                             a.radarAnchored != b.radarAnchored -> a.radarAnchored
                             a.ageFrames != b.ageFrames -> a.ageFrames > b.ageFrames
+                            a.kind.isHeavyVehicle != b.kind.isHeavyVehicle -> a.kind.isHeavyVehicle
                             else -> a.conf >= b.conf
                         }
-                        dropIds.add(if (keepA) b.id else a.id)
+                        val winner = if (keepA) a else b
+                        val loser = if (keepA) b else a
+                        // Always preserve TRUCK/BUS identity & full vehicle+trailer bounding envelope!
+                        if (loser.kind.isHeavyVehicle && !winner.kind.isHeavyVehicle) {
+                            winner.kind = loser.kind
+                            winner.carDowngradeStreak = 0
+                        }
+                        if (winner.kind.isHeavyVehicle) {
+                            winner.x1 = min(winner.x1, loser.x1)
+                            winner.y1 = min(winner.y1, loser.y1)
+                            winner.x2 = max(winner.x2, loser.x2)
+                            winner.y2 = max(winner.y2, loser.y2)
+                            winner.conf = max(winner.conf, loser.conf)
+                        }
+                        dropIds.add(loser.id)
                         if (!keepA) break
                     }
                 }
@@ -600,11 +677,14 @@ class MultiEntityTracker {
         // Ground-plane elevation & perspective consistency check for motor vehicles:
         // Pole-mounted road signs sit 2-3.5m above the asphalt (groundPt == null or g >> xWidth),
         // and cross-lane phantom taillight pairs span huge width near the horizon (g >> xWidth).
+        // Oblique 70-ft tractor-trailers span both rear width AND side length (apparent width up to ~10m),
+        // so TRUCK/BUS allow a wider ratio (<= 4.8) and trust groundPt directly when viewed obliquely.
+        val maxRatio = if (obs.kind.isHeavyVehicle) MAX_GROUND_TO_WIDTH_RATIO_HEAVY else MAX_GROUND_TO_WIDTH_RATIO
         if (obs.kind.isMotorVehicle) {
             if (groundPt == null) return null
             if (xWidth != null) {
                 val ratio = groundPt.xFwd / xWidth
-                if (ratio > MAX_GROUND_TO_WIDTH_RATIO || ratio < MIN_GROUND_TO_WIDTH_RATIO) {
+                if (ratio > maxRatio || ratio < MIN_GROUND_TO_WIDTH_RATIO) {
                     return null
                 }
             }
@@ -613,10 +693,12 @@ class MultiEntityTracker {
         val rawX: Double = when {
             groundPt != null && xWidth != null -> {
                 val g = groundPt.xFwd
-                // Trust ground plane more up close (<=18m), blend width prior more at distance (>35m)
+                // Trust ground plane more up close (<=18m), blend width prior more at distance (>35m);
+                // for oblique TRUCK/BUS where side-length widens the box (ratio > 1.65), trust ground plane!
                 val wGround = (0.78 - ((g - 15.0) / 55.0).coerceIn(0.0, 0.36))
                 val ratio = g / xWidth
-                if (ratio in 0.45..2.20) {
+                val maxBlendRatio = if (obs.kind.isHeavyVehicle) 1.65 else 2.20
+                if (ratio in 0.45..maxBlendRatio) {
                     wGround * g + (1.0 - wGround) * xWidth
                 } else {
                     g
@@ -1037,6 +1119,24 @@ class MultiEntityTracker {
         return if (union > 1e-6) inter / union else 0.0
     }
 
+    private fun boxIoMin(
+        ax1: Float, ay1: Float, ax2: Float, ay2: Float,
+        bx1: Float, by1: Float, bx2: Float, by2: Float,
+    ): Double {
+        val ix1 = max(ax1, bx1)
+        val iy1 = max(ay1, by1)
+        val ix2 = min(ax2, bx2)
+        val iy2 = min(ay2, by2)
+        val iw = (ix2 - ix1).coerceAtLeast(0f)
+        val ih = (iy2 - iy1).coerceAtLeast(0f)
+        val inter = (iw * ih).toDouble()
+        if (inter <= 0.0) return 0.0
+        val areaA = ((ax2 - ax1).coerceAtLeast(0f) * (ay2 - ay1).coerceAtLeast(0f)).toDouble()
+        val areaB = ((bx2 - bx1).coerceAtLeast(0f) * (by2 - by1).coerceAtLeast(0f)).toDouble()
+        val minArea = min(areaA, areaB)
+        return if (minArea > 1e-6) inter / minArea else 0.0
+    }
+
     companion object {
         private const val MIN_CONFIRMED_FRAMES = 3
         private const val MAX_MISSED_FRAMES_CONFIRMED = 3
@@ -1045,6 +1145,7 @@ class MultiEntityTracker {
         private const val MAX_PEDESTRIAN_PHYSICAL_WIDTH_M = 1.45
         private const val MAX_PEDESTRIAN_WORLD_SPEED_MPS = 6.5 // ~14.5 mph
         private const val MAX_GROUND_TO_WIDTH_RATIO = 2.45
+        private const val MAX_GROUND_TO_WIDTH_RATIO_HEAVY = 4.80
         private const val MIN_GROUND_TO_WIDTH_RATIO = 0.34
         private const val ROAD_EDGE_FILTER_MIN_SPEED_MPS = 8.0 // ~18 mph (preserves parking lots & driveways)
         private const val ROAD_EDGE_MIN_PROB = 0.35

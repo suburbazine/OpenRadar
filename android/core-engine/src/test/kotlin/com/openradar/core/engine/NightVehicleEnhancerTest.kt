@@ -4,6 +4,7 @@ import com.openradar.core.engine.ar.EfficientDetRawDecoder
 import com.openradar.core.engine.ar.EmergencyStrobeDetector
 import com.openradar.core.engine.ar.NightTaillightDetector
 import com.openradar.core.engine.ar.TrackedEntityKind
+import com.openradar.core.engine.ar.VehicleBoxConsolidator
 import com.openradar.core.engine.ar.VisionNightEnhancer
 import com.openradar.core.engine.ar.VisionRoi
 import org.junit.Assert.assertEquals
@@ -270,5 +271,108 @@ class NightVehicleEnhancerTest {
             if (res.emergencyVehicle) brakeFalse = true
         }
         assertFalse("Steady red brake lights must NEVER false-trigger emergencyVehicle", brakeFalse)
+    }
+
+    @Test
+    fun nightTaillightDetectorRecognizesFmvss108SemiTrailerAsSingleFullHeightTruck() {
+        val w = 320
+        val h = 320
+        val crimson = packRgb(195, 36, 16)
+
+        // 1. Standard 53-ft semi-trailer at ~40m: lower left/right bumper taillights + 5 FMVSS-108 upper roof lamps
+        //    (left corner, 3 center ID lamps, right corner) -> must emit ONE full-height TRUCK, never a low CAR or 2 CARs!
+        val frame1 = IntArray(w * h) { packRgb(10, 12, 14) }
+        // Lower ICC bumper taillights at y=188..192 (y_norm=0.594), x=140..145 & x=174..179 (spanX=0.122)
+        drawRect(frame1, w, h, 140, 188, 145, 192, crimson)
+        drawRect(frame1, w, h, 174, 188, 179, 192, crimson)
+        // Upper FMVSS-108 roofline ~2.9m higher (~y_norm = 0.594 - 0.122*1.667*1.15 = 0.36 -> y=115..117)
+        drawRect(frame1, w, h, 140, 115, 142, 117, crimson) // Upper-left corner marker
+        drawRect(frame1, w, h, 156, 115, 163, 117, crimson) // 3-lamp center ID bar
+        drawRect(frame1, w, h, 177, 115, 179, 117, crimson) // Upper-right corner marker
+
+        val semi1 = NightTaillightDetector.detect(frame1, w, h, VisionRoi.FULL, sourceAspectRatio = 800f / 480f)
+        assertEquals("Semi-trailer with FMVSS-108 roof lights must emit exactly 1 entity", 1, semi1.size)
+        val truck1 = semi1.single()
+        assertEquals("Semi-trailer must be classified as TRUCK, not CAR", TrackedEntityKind.TRUCK, truck1.kind)
+        assertTrue("Truck box top y1=${truck1.y1} must wrap upper roofline (<= 0.38)", truck1.y1 <= 0.38f)
+        assertTrue("Truck box bottom y2=${truck1.y2} must reach road tire contact (>= 0.64)", truck1.y2 >= 0.64f)
+
+        // 2. Semi-trailer ICC bumper with 4 co-linear red taillights/conspicuity blocks + roof lights -> ONE TRUCK (not 2 side-by-side CARs!)
+        val frame2 = IntArray(w * h) { packRgb(10, 12, 14) }
+        drawRect(frame2, w, h, 136, 192, 140, 196, crimson)
+        drawRect(frame2, w, h, 150, 192, 154, 196, crimson)
+        drawRect(frame2, w, h, 166, 192, 170, 196, crimson)
+        drawRect(frame2, w, h, 180, 192, 184, 196, crimson)
+        // Upper corner markers
+        drawRect(frame2, w, h, 137, 112, 139, 114, crimson)
+        drawRect(frame2, w, h, 181, 112, 183, 114, crimson)
+
+        val semi2 = NightTaillightDetector.detect(frame2, w, h, VisionRoi.FULL, sourceAspectRatio = 800f / 480f)
+        assertEquals("Multi-lamp ICC bumper + conspicuity tape must collapse into 1 TRUCK (not 2 CARs)", 1, semi2.size)
+        val truck2 = semi2.single()
+        assertEquals(TrackedEntityKind.TRUCK, truck2.kind)
+        assertTrue("Collapsed truck box must span full left-to-right width", truck2.x1 <= 0.43f && truck2.x2 >= 0.57f)
+        assertTrue("Collapsed truck box must wrap upper roofline", truck2.y1 <= 0.37f)
+    }
+
+    @Test
+    fun vehicleBoxConsolidatorPreservesTallTruckAndMergesLowerCarAndSplitTrailer() {
+        val aspect = 1344f / 760f
+
+        // 1. Tall rear-view 13'6" semi-trailer (visualAspect = 0.52) + higher-scoring lower-bumper CAR grab -> 1 TRUCK!
+        val fullSemi = EfficientDetRawDecoder.DecodedDetection(
+            classId = VehicleBoxConsolidator.COCO_TRUCK,
+            score = 0.42f,
+            x1 = 0.44f,
+            y1 = 0.24f,
+            x2 = 0.57f,
+            y2 = 0.68f, // bw=0.13, bh=0.44 -> visualAspect = 0.13*1.768/0.44 = 0.522!
+        )
+        val lowBumperCar = EfficientDetRawDecoder.DecodedDetection(
+            classId = VehicleBoxConsolidator.COCO_CAR,
+            score = 0.52f, // Scores higher than TRUCK on just the bottom bumper!
+            x1 = 0.45f,
+            y1 = 0.52f,
+            x2 = 0.56f,
+            y2 = 0.68f,
+        )
+        // Overlapping tractor cab fragment scored as CAR next to trailer
+        val splitCab = EfficientDetRawDecoder.DecodedDetection(
+            classId = VehicleBoxConsolidator.COCO_CAR,
+            score = 0.40f,
+            x1 = 0.39f,
+            y1 = 0.46f,
+            x2 = 0.49f,
+            y2 = 0.66f,
+        )
+        val consolidated = VehicleBoxConsolidator.consolidate(
+            detections = listOf(lowBumperCar, fullSemi, splitCab),
+            scoreFloor = 0.34f,
+            sourceAspectRatio = aspect,
+        )
+        assertEquals("Semi + lower-bumper CAR + overlapping cab must unify into 1 TRUCK", 1, consolidated.size)
+        val unified = consolidated.single()
+        assertEquals(VehicleBoxConsolidator.COCO_TRUCK, unified.classId)
+        assertEquals(0.39f, unified.x1, 1e-4f)
+        assertEquals(0.24f, unified.y1, 1e-4f)
+        assertEquals(0.57f, unified.x2, 1e-4f)
+        assertEquals(0.68f, unified.y2, 1e-4f)
+
+        // 2. Distinct closer car driving right in front of the semi (car.y2 = 0.78 >> truck.y2 = 0.64) -> MUST stay 2 vehicles!
+        val farSemi = fullSemi.copy(y2 = 0.64f)
+        val closerCar = EfficientDetRawDecoder.DecodedDetection(
+            classId = VehicleBoxConsolidator.COCO_CAR,
+            score = 0.70f,
+            x1 = 0.46f,
+            y1 = 0.58f,
+            x2 = 0.55f,
+            y2 = 0.78f,
+        )
+        val separate = VehicleBoxConsolidator.consolidate(
+            detections = listOf(farSemi, closerCar),
+            scoreFloor = 0.34f,
+            sourceAspectRatio = aspect,
+        )
+        assertEquals("Closer car driving in front of a semi must remain 2 separate vehicles", 2, separate.size)
     }
 }
