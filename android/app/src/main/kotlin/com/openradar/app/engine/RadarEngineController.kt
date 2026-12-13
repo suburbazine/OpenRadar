@@ -705,6 +705,11 @@ class RadarEngineController(private val appContext: Context) {
 
         val alert = nextState.activeAlert
         if (alert != null && alert.shouldTriggerAudio) {
+            Log.i(
+                "LeadAssist",
+                "LeadAssist alert: kind=${alert.kind} sev=${alert.severity} dist=${"%.1f".format(alert.distanceMeters)}m " +
+                    "close=${"%.1f".format(alert.closingSpeedMps)}m/s radar=${alert.radarConfirmed}",
+            )
             if (cfg.commaAr.leadAssistAudioAlerts) {
                 audioRouter.playDriverAssistAlert(
                     kind = alert.kind,
@@ -833,6 +838,11 @@ class RadarEngineController(private val appContext: Context) {
             if (escalated || (nowMs - lastPathIntersectAudioMs) >= cooldownMs) {
                 lastPathIntersectAudioMs = nowMs
                 lastPathIntersectKind = alert.kind
+                Log.i(
+                    "MultiEntityTrack",
+                    "PathIntersect alert: kind=${alert.kind} sev=${alert.severity} ent=${alert.entityKind} " +
+                        "side=${alert.lateralSide} dist=${"%.1f".format(alert.distanceMeters)}m tti=${"%.1f".format(alert.timeToIntersectSec)}s",
+                )
                 when (alert.kind) {
                     PathIntersectKind.ADJACENT_CUT_IN, PathIntersectKind.DRIFTING_VEHICLE -> {
                         audioRouter.playDriverAssistAlert(

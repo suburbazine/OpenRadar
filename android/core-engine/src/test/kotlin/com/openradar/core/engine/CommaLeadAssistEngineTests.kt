@@ -248,6 +248,19 @@ class CommaLeadAssistEngineTests {
             nowMs = 20_200L,
         )
         assertNull("Faster vehicle pulling away must not fire CUT_IN", fastPass.activeAlert)
+
+        // Side-lane vehicle grazing outer lane boundary (yRel = 1.55 m) when first spotted must NOT fire CUT_IN
+        val engineSideLane = CommaLeadAssistEngine()
+        for (i in 0 until 4) {
+            engineSideLane.evaluate(telem(leads = emptyList()), commaConnected = true, settings = defaultSettings, nowMs = 30_000L + i * 50L)
+        }
+        val sideLaneSpot = engineSideLane.evaluate(
+            telem(leads = listOf(CommaArLead(dRel = 24.0, yRel = 1.55, vRel = -1.5, prob = 0.92, radar = true))),
+            commaConnected = true,
+            settings = defaultSettings,
+            nowMs = 30_200L,
+        )
+        assertNull("Side-lane vehicle outside ego lane (yRel=1.55m) must not false-trigger CUT_IN", sideLaneSpot.activeAlert)
     }
 
     @Test

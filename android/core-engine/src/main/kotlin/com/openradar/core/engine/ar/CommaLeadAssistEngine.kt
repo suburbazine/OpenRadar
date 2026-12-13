@@ -278,7 +278,11 @@ class CommaLeadAssistEngine {
                         val strongLead = primaryInPath.radar || telemetry.leads.any {
                             abs(it.dRel - primaryInPath.dRel) < 1.0 && it.prob >= CUT_IN_NEW_VISION_PROB
                         }
-                        strongLead && primaryInPath.dRel <= max(24.0, vEgoMps * (t.cutInMaxHeadwaySec * 0.90))
+                        // Require newly acquired lead to be firmly inside ego lane (<= 1.20 m off centerline)
+                        // so a side-lane vehicle grazing the lane edge never triggers a sudden cut-in when spotted!
+                        strongLead &&
+                            primaryInPath.lateralToPathM <= CUT_IN_NEW_ACQUIRE_MAX_LAT_M &&
+                            primaryInPath.dRel <= max(24.0, vEgoMps * (t.cutInMaxHeadwaySec * 0.90))
                     }
                     else -> {
                         val dropM = prevPath.dRel - primaryInPath.dRel
@@ -481,7 +485,8 @@ class CommaLeadAssistEngine {
         private const val MAX_LEAD_DIST_M = 120.0
         private const val MIN_VISION_PROB = 0.50
         private const val CUT_IN_NEW_VISION_PROB = 0.65
-        private const val IN_PATH_HALF_WIDTH_M = 1.75
+        private const val IN_PATH_HALF_WIDTH_M = 1.42
+        private const val CUT_IN_NEW_ACQUIRE_MAX_LAT_M = 1.20
         private const val EGO_LANE_CHANGE_STEER_DEG = 18.0
         private const val STALE_GAP_MS = 1_500L
         private const val STREAM_WARMUP_SAMPLES = 3
@@ -492,9 +497,9 @@ class CommaLeadAssistEngine {
 
         private const val CUT_IN_DROP_RATIO_MAX = 0.74
         private const val CUT_IN_MAX_PULLAWAY_MPS = 1.5
-        private const val CUT_IN_OUTSIDE_LAT_M = 1.75
-        private const val CUT_IN_INSIDE_LAT_M = 1.35
-        private const val CUT_IN_MIN_LAT_SPEED_MPS = 0.75
+        private const val CUT_IN_OUTSIDE_LAT_M = 1.65
+        private const val CUT_IN_INSIDE_LAT_M = 1.28
+        private const val CUT_IN_MIN_LAT_SPEED_MPS = 0.85
 
         private const val CLOSING_HOLD_MS = 1_400L
         private const val CUT_IN_HOLD_MS = 2_200L

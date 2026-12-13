@@ -146,6 +146,12 @@ class MultiEntityTracker {
         var convergingStreak: Int = 0,
         var carDowngradeStreak: Int = 0,
         var lastAlertKind: PathIntersectKind = PathIntersectKind.NONE,
+        var outerRoadLatM: Double = 0.0,
+        var prevRoadLatM: Double = 0.0,
+        var roadLatVelMps: Double = 0.0,
+        var prevBearingRad: Double = 0.0,
+        var bearingRateRadPerSec: Double = 0.0,
+        var roadLatUpdates: Int = 0,
     ) {
         // 4x4 symmetric covariance P stored row-major: [x, y, vx, vy]
         val p = doubleArrayOf(
@@ -278,6 +284,12 @@ class MultiEntityTracker {
             ?: ArSceneBuilder.DEFAULT_CAM_HEIGHT_M
         val leads = telemetry?.leads.orEmpty().filter { it.prob >= 0.45 && it.dRel in 2.0..115.0 }
         val (leftRoadEdgePts, rightRoadEdgePts) = extractRoadEdgeBounds(telemetry)
+        val egoPathPts = extractEgoPathPoints(telemetry)
+        val egoChangingLane = telemetry != null && (
+            telemetry.leftBlinker ||
+                telemetry.rightBlinker ||
+                abs(telemetry.steerDeg) >= EGO_LANE_CHANGE_STEER_DEG
+            )
         val safeVEgo = vEgoMps.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
 
         // 1. Predict all existing tracks forward by dtSec
@@ -378,6 +390,30 @@ class MultiEntityTracker {
             tr.y1 = tr.y1 * 0.35f + targetY1 * 0.65f
             tr.x2 = tr.x2 * 0.35f + po.raw.x2 * 0.65f
             tr.y2 = tr.y2 * 0.35f + po.raw.y2 * 0.65f
+
+            // Update Frenet road-following lateral offset/velocity & depth-independent angular bearing rate
+            // (eliminates curve-induced phantom vy AND depth-settling fake cut-ins on newly spotted side-lane cars!)
+            val curRoadLat = po.yRightM - sampleEgoPathY(egoPathPts, po.xFwdM)
+            val curBearing = curRoadLat / po.xFwdM.coerceAtLeast(2.0)
+            val obsDtSec = ((nowMs - tr.lastSeenMs).coerceIn(80L, 1_500L)) / 1000.0
+            val instRoadVy = ((curRoadLat - tr.prevRoadLatM) / obsDtSec).coerceIn(-12.0, 12.0)
+            val instBetaRate = ((curBearing - tr.prevBearingRad) / obsDtSec).coerceIn(-2.0, 2.0)
+            if (tr.roadLatUpdates == 0) {
+                tr.roadLatVelMps = instRoadVy
+                tr.bearingRateRadPerSec = instBetaRate
+            } else {
+                tr.roadLatVelMps = tr.roadLatVelMps * 0.55 + instRoadVy * 0.45
+                tr.bearingRateRadPerSec = tr.bearingRateRadPerSec * 0.55 + instBetaRate * 0.45
+            }
+            // Track outer lateral watermark on the same side of ego path to verify genuine net inward travel
+            val sameSide = (curRoadLat >= 0.0 && tr.outerRoadLatM >= 0.0) || (curRoadLat <= 0.0 && tr.outerRoadLatM <= 0.0)
+            if (!sameSide || abs(curRoadLat) > abs(tr.outerRoadLatM)) {
+                tr.outerRoadLatM = curRoadLat
+            }
+            tr.prevRoadLatM = curRoadLat
+            tr.prevBearingRad = curBearing
+            tr.roadLatUpdates++
+
             tr.ageFrames++
             tr.missedFrames = 0
             tr.lastSeenMs = nowMs
@@ -388,6 +424,8 @@ class MultiEntityTracker {
             if (oi in matchedObsIdx) continue
             val po = projected[oi]
             val initVx = po.radarVxRelMps?.takeIf { it.isFinite() } ?: 0.0
+            val initRoadLat = po.yRightM - sampleEgoPathY(egoPathPts, po.xFwdM)
+            val initBearing = initRoadLat / po.xFwdM.coerceAtLeast(2.0)
             val newId = nextTrackId++
             matchedTrackIds.add(newId)
             tracks.add(
@@ -405,6 +443,9 @@ class MultiEntityTracker {
                     y2 = po.raw.y2,
                     lastSeenMs = nowMs,
                     radarAnchored = po.radarAnchored,
+                    outerRoadLatM = initRoadLat,
+                    prevRoadLatM = initRoadLat,
+                    prevBearingRad = initBearing,
                 ),
             )
         }
@@ -502,11 +543,8 @@ class MultiEntityTracker {
             }
         }
 
-        // 6. Build ego future path spline lookup yEgo(xFwd) from Comma Four telemetry
-        val egoPathPts = extractEgoPathPoints(telemetry)
+        // 6. Evaluate 2.5s road-following predicted trajectory & ego-path intersection for every track
         val minAssistSpeedMps = settings.leadAssistMinSpeedMph.coerceIn(5, 60) * TboxTacticalSynthesizer.MPH_TO_MPS
-
-        // 7. Evaluate 2.5s predicted trajectory & ego-path intersection for every track
         val results = ArrayList<TrackedEntityState>(tracks.size)
         var bestAlert: PathIntersectAlert? = null
 
@@ -533,7 +571,8 @@ class MultiEntityTracker {
                     x0 = tr.x,
                     y0 = tr.y,
                     vxRel = tr.vx,
-                    vyRel = tr.vy,
+                    vyRoad = tr.roadLatVelMps,
+                    egoPathPts = egoPathPts,
                     vEgoMps = safeVEgo,
                     camHeightM = camHeightM,
                 )
@@ -545,6 +584,7 @@ class MultiEntityTracker {
                 tr = tr,
                 confirmed = confirmed,
                 egoPathPts = egoPathPts,
+                egoChangingLane = egoChangingLane,
                 vEgoMps = safeVEgo,
                 minAssistSpeedMps = minAssistSpeedMps,
                 sensitivity = settings.leadAssistSensitivity,
@@ -797,12 +837,13 @@ class MultiEntityTracker {
         x0: Double,
         y0: Double,
         vxRel: Double,
-        vyRel: Double,
+        vyRoad: Double,
+        egoPathPts: List<Pair<Double, Double>>,
         vEgoMps: Double,
         camHeightM: Double,
     ): List<CarFramePoint> {
         val vWorldX = vEgoMps + vxRel
-        val vWorldY = vyRel
+        val vWorldY = vyRoad
         val worldSpeed = hypot(vWorldX, vWorldY)
         // Stationary objects (parked cars/stopped traffic) get a compact ground anchor rather than noise tail
         if (worldSpeed < 1.2) {
@@ -811,11 +852,12 @@ class MultiEntityTracker {
                 CarFramePoint(xFwd = (x0 + 1.2).coerceAtLeast(2.5), yRight = y0, zDown = camHeightM),
             )
         }
+        val dLat0 = y0 - sampleEgoPathY(egoPathPts, x0)
         val pts = ArrayList<CarFramePoint>(PATH_STEPS + 1)
         for (step in 0..PATH_STEPS) {
             val t = step * PATH_STEP_SEC
             val px = x0 + vWorldX * t
-            val py = y0 + vWorldY * t
+            val py = sampleEgoPathY(egoPathPts, px) + dLat0 + vyRoad * t
             if (px < 1.8) break
             if (px > 130.0) break
             pts.add(CarFramePoint(xFwd = px, yRight = py, zDown = camHeightM))
@@ -835,6 +877,7 @@ class MultiEntityTracker {
         tr: TrackState,
         confirmed: Boolean,
         egoPathPts: List<Pair<Double, Double>>,
+        egoChangingLane: Boolean,
         vEgoMps: Double,
         minAssistSpeedMps: Double,
         sensitivity: LeadAssistSensitivity,
@@ -844,14 +887,21 @@ class MultiEntityTracker {
             LeadAssistSensitivity.NORMAL -> 0.0
             LeadAssistSensitivity.LATE -> -0.35
         }
-        val corridorHalfWidth = EGO_HALF_WIDTH_M + tr.kind.halfWidthM + 0.30
+        val corridorHalfWidth = EGO_HALF_WIDTH_M + tr.kind.halfWidthM + 0.12
         val yPathNow = sampleEgoPathY(egoPathPts, tr.x)
         val latOffsetNow = tr.y - yPathNow
         val absLatNow = abs(latOffsetNow)
 
-        // Check whether entity is moving laterally toward ego's centerline
-        val movingTowardEgoLane = (latOffsetNow > 0.35 && tr.vy < -0.35) ||
-            (latOffsetNow < -0.35 && tr.vy > 0.35) ||
+        // Road-following Frenet lateral speed & depth-independent angular bearing convergence:
+        // - Eliminates curved-highway phantom cut-ins (vyRoad stays ~0 for parallel curved traffic).
+        // - Eliminates depth-settling phantom cut-ins when side-lane cars are first spotted
+        //   (inwardBearingRate stays <= 0 when only estimated depth scaledX changes!).
+        val vyRoad = tr.roadLatVelMps
+        val inwardSpeedRoad = if (latOffsetNow >= 0.0) -vyRoad else vyRoad
+        val inwardBearingRate = if (latOffsetNow >= 0.0) -tr.bearingRateRadPerSec else tr.bearingRateRadPerSec
+        val netInwardLatM = (abs(tr.outerRoadLatM) - absLatNow).coerceAtLeast(0.0)
+
+        val movingTowardEgoLane = (absLatNow > 0.35 && inwardSpeedRoad >= 0.40 && inwardBearingRate >= 0.008) ||
             (absLatNow <= corridorHalfWidth && tr.vx < -1.5)
 
         var minClearance = absLatNow
@@ -863,11 +913,10 @@ class MultiEntityTracker {
         for (i in 1..steps) {
             val t = i * 0.125
             val xEgoT = vEgoMps * t
-            val yEgoT = sampleEgoPathY(egoPathPts, xEgoT)
             val xEntWorldT = tr.x + (vEgoMps + tr.vx) * t
-            val yEntWorldT = tr.y + tr.vy * t
+            // Frenet road-relative lateral separation: parallel adjacent-lane traffic curves WITH the highway!
+            val latSep = abs(latOffsetNow + vyRoad * t)
             val longSep = xEntWorldT - xEgoT // == tr.x + tr.vx * t
-            val latSep = abs(yEntWorldT - yEgoT)
 
             // Only evaluate corridor overlap while entity is ahead of ego bumper (or colliding)
             if (longSep in -2.5..18.0) {
@@ -881,9 +930,7 @@ class MultiEntityTracker {
             }
             // Also detect perpendicular cross-traffic intersecting ego's swept forward track
             if (xEntWorldT >= 2.5 && xEntWorldT <= (xEgoT + 14.0)) {
-                val yEgoAtEntX = sampleEgoPathY(egoPathPts, xEntWorldT)
-                val crossLat = abs(yEntWorldT - yEgoAtEntX)
-                if (crossLat <= corridorHalfWidth && abs(tr.vy) >= 2.0 && firstHitTti == null) {
+                if (latSep <= corridorHalfWidth && abs(vyRoad) >= 2.0 && firstHitTti == null) {
                     firstHitTti = t
                     closingCollisionWindow = true
                 }
@@ -896,7 +943,10 @@ class MultiEntityTracker {
                 threatLevel = TrackThreatLevel.CALM,
                 ttiSec = null,
                 minClearanceM = minClearance,
-                isConvergingNow = movingTowardEgoLane && minClearance <= corridorHalfWidth + 0.6,
+                isConvergingNow = !egoChangingLane &&
+                    movingTowardEgoLane &&
+                    netInwardLatM >= 0.30 &&
+                    minClearance <= corridorHalfWidth + 0.4,
             )
         }
 
@@ -926,7 +976,7 @@ class MultiEntityTracker {
         // 2. Cross-traffic at intersections / driveways (strong lateral velocity cutting across ego path)
         if (tr.kind.isMotorVehicle &&
             vEgoMps >= 3.0 &&
-            abs(tr.vy) >= 2.2 &&
+            abs(vyRoad) >= 2.2 &&
             absLatNow >= 2.1 &&
             movingTowardEgoLane &&
             tr.x in 4.0..58.0
@@ -945,16 +995,23 @@ class MultiEntityTracker {
             )
         }
 
-        // 3. Adjacent-lane vehicle actively cutting into ego's path (before Comma single-lead locks on!)
-        if (tr.kind.isMotorVehicle &&
+        // 3. Adjacent-lane vehicle actively cutting into ego's lane (strictly gated against newly-spotted
+        //    side-lane vehicles, depth-settling jitter, highway curves, fast passers, and ego lane changes!)
+        if (!egoChangingLane &&
+            tr.kind.isMotorVehicle &&
+            tr.ageFrames >= MIN_CUT_IN_TRACK_AGE &&
+            tr.roadLatUpdates >= 3 &&
             vEgoMps >= minAssistSpeedMps &&
-            absLatNow in 1.55..5.4 &&
-            movingTowardEgoLane &&
-            abs(tr.vy) >= 0.78 &&
-            tr.x in 3.5..40.0 &&
+            absLatNow in 1.25..3.85 &&
+            inwardSpeedRoad >= 0.95 &&
+            netInwardLatM >= 0.55 &&
+            inwardBearingRate >= 0.015 &&
+            tr.vx <= 2.5 &&
+            tr.x in 3.5..38.0 &&
+            firstHitTti <= (2.2 + sensTtiAdd) &&
             (closingCollisionWindow || tr.x <= 24.0)
         ) {
-            val sev = if (firstHitTti <= 1.65 + sensTtiAdd || tr.x <= 15.0) {
+            val sev = if (firstHitTti <= 1.55 + sensTtiAdd || tr.x <= 15.0) {
                 TrackThreatLevel.CRITICAL
             } else {
                 TrackThreatLevel.CAUTION
@@ -968,13 +1025,18 @@ class MultiEntityTracker {
             )
         }
 
-        // 4. Slow lateral lane-drifter creeping into ego lane at close range
-        if (tr.kind.isMotorVehicle &&
+        // 4. Slow lateral lane-drifter already crowding/crossing the lane stripe at close range
+        if (!egoChangingLane &&
+            tr.kind.isMotorVehicle &&
+            tr.ageFrames >= (MIN_CUT_IN_TRACK_AGE + 1) &&
+            tr.roadLatUpdates >= 4 &&
             vEgoMps >= minAssistSpeedMps &&
-            absLatNow in 1.50..3.6 &&
-            movingTowardEgoLane &&
-            abs(tr.vy) in 0.45..0.78 &&
-            tr.x in 4.0..28.0
+            absLatNow in 1.25..2.75 &&
+            inwardSpeedRoad in 0.55..0.95 &&
+            netInwardLatM >= 0.45 &&
+            inwardBearingRate >= 0.010 &&
+            tr.vx <= 1.5 &&
+            tr.x in 4.0..26.0
         ) {
             return IntersectEval(
                 rawKind = PathIntersectKind.DRIFTING_VEHICLE,
@@ -990,7 +1052,10 @@ class MultiEntityTracker {
             threatLevel = TrackThreatLevel.CALM,
             ttiSec = null,
             minClearanceM = minClearance,
-            isConvergingNow = movingTowardEgoLane && absLatNow <= 4.0,
+            isConvergingNow = !egoChangingLane &&
+                movingTowardEgoLane &&
+                netInwardLatM >= 0.35 &&
+                absLatNow <= 3.6,
         )
     }
 
@@ -1139,9 +1204,11 @@ class MultiEntityTracker {
 
     companion object {
         private const val MIN_CONFIRMED_FRAMES = 3
+        private const val MIN_CUT_IN_TRACK_AGE = 4
         private const val MAX_MISSED_FRAMES_CONFIRMED = 3
         private const val MAX_COAST_MS = 1_250L
-        private const val EGO_HALF_WIDTH_M = 1.05
+        private const val EGO_HALF_WIDTH_M = 0.95
+        private const val EGO_LANE_CHANGE_STEER_DEG = 18.0
         private const val MAX_PEDESTRIAN_PHYSICAL_WIDTH_M = 1.45
         private const val MAX_PEDESTRIAN_WORLD_SPEED_MPS = 6.5 // ~14.5 mph
         private const val MAX_GROUND_TO_WIDTH_RATIO = 2.45

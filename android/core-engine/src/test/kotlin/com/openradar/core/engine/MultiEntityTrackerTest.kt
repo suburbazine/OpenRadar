@@ -416,4 +416,54 @@ class MultiEntityTrackerTest {
         assertEquals("Split truck + lower CAR must deduplicate to 1 unified TRUCK", 1, s3.entities.size)
         assertEquals(TrackedEntityKind.TRUCK, s3.entities.single().kind)
     }
+
+    @Test
+    fun sideLaneVehiclesOnCurvesAndDepthSettlingNeverFalseTriggerCutIn() {
+        val settings = CommaArSettings(leadAssistMinSpeedMph = 15)
+
+        // 1. Newly spotted side-lane car whose monocular depth settles rapidly (34 -> 28 -> 24 -> 22 -> 21 m)
+        //    at constant camera bearing angle (beta = +0.128 -> never actually moving inward!) -> ZERO cut-in alerts!
+        val trackerDepth = MultiEntityTracker()
+        val straightTelem = CommaArTelemetry(camWidth = camWidth, camHeight = camHeight, focalPx = 567.0, camHeightM = camHeightM)
+        val depths = doubleArrayOf(34.0, 28.0, 24.0, 22.0, 21.0, 20.5, 20.0)
+        for (i in depths.indices) {
+            val x = depths[i]
+            val y = x * 0.128 // Exact same pixel bearing on camera, only estimated depth shrinks!
+            val obs = listOf(synthObs(TrackedEntityKind.CAR, xFwdM = x, yRightM = y))
+            val snap = trackerDepth.update(obs, camera, straightTelem, vEgoMps = 32.0, settings = settings, nowMs = 1_000L + i * 200L)
+            assertNull("Depth-settling on newly spotted side-lane car must NEVER fire cut-in (frame $i)", snap.activeAlert)
+        }
+
+        // 2. Parallel car in adjacent right lane (+3.5 m right of lane center) on a sweeping right highway curve (R = 600 m)
+        val trackerCurve = MultiEntityTracker()
+        val curvedPath = (0..18).map { idx ->
+            val x = idx * 5.0
+            listOf(x, (x * x) / 1200.0, camHeightM)
+        }
+        val curveTelem = CommaArTelemetry(
+            camWidth = camWidth,
+            camHeight = camHeight,
+            focalPx = 567.0,
+            camHeightM = camHeightM,
+            path = curvedPath,
+        )
+        for (frame in 0..10) {
+            val x = 30.0 - frame * 1.4 // Ego gradually passing car in right lane around the curve
+            val yPathAtX = (x * x) / 1200.0
+            val yCar = yPathAtX + 3.5 // Strictly centered in adjacent right lane!
+            val obs = listOf(synthObs(TrackedEntityKind.CAR, xFwdM = x, yRightM = yCar))
+            val snap = trackerCurve.update(obs, camera, curveTelem, vEgoMps = 34.0, settings = settings, nowMs = 2_000L + frame * 200L)
+            assertNull("Parallel side-lane car around a highway curve must NEVER fire cut-in (frame $frame)", snap.activeAlert)
+        }
+
+        // 3. Ego changing lanes (leftBlinker = true) suppresses adjacent cut-in alerts
+        val trackerBlink = MultiEntityTracker()
+        val blinkTelem = straightTelem.copy(leftBlinker = true)
+        for (frame in 0..8) {
+            val tSec = frame * 0.20
+            val obs = listOf(synthObs(TrackedEntityKind.CAR, xFwdM = 18.0 - 1.5 * tSec, yRightM = -3.8 + 2.0 * tSec))
+            val snap = trackerBlink.update(obs, camera, blinkTelem, vEgoMps = 22.0, settings = settings, nowMs = 5_000L + frame * 200L)
+            assertNull("Own signaled lane change must suppress cut-in alert", snap.activeAlert)
+        }
+    }
 }
