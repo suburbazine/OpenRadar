@@ -347,7 +347,13 @@ object PassingSignBurstDetector {
         }
         val meanGrad = if (gradSamples > 0) gradSum.toFloat() / gradSamples.toFloat() else 0f
         val textBoost = 1.0f + (meanGrad / 35f).coerceAtMost(2.5f) + (valleyFrac * 2.5f).coerceAtMost(1.2f)
-        val qualityScore = brightPx.toFloat().coerceAtMost(3_200f) * textBoost
+        // Prefer crisp headlight-illuminated frames (165..242) over dim exiting smears (<145)
+        val lumaSweetSpot = when {
+            bestPeak in 165..242 -> 1.25f
+            bestPeak >= 145 -> 1.0f
+            else -> 0.72f
+        }
+        val qualityScore = brightPx.toFloat().coerceAtMost(3_200f) * textBoost * lumaSweetSpot
 
         // Evaluate US MUTCD R2-1 White Speed-Limit Plate fingerprint on the exact sign rectangle:
         // 1) Portrait R2-1 aspect ratio (24"x30" = 0.80 -> allow 0.52..1.05; rejects wide billboards)
@@ -583,10 +589,16 @@ class PassingSignBurstTracker {
                 return null
             }
 
-            // If side switched mid-burst, finalize the previous side's burst first
+            // If side switched mid-burst OR a brand-new sign jumped back toward the vanishing point
+            // after the previous sign moved outward toward the edge, flush the departing sign first
+            // and immediately begin tracking the new sign on this exact frame (zero blackout!).
             var flushedPrev: SignBurstJob? = null
-            if (activeSide != null && activeSide != candidate.side && goldenFrames.isNotEmpty()) {
-                flushedPrev = finalizeLocked(nowMs)
+            val jumpedToNewSign = goldenFrames.isNotEmpty() && activeSide == candidate.side && (
+                (candidate.side == "R" && candidate.signCenterXNorm < lastCenterX - NEW_SIGN_JUMP_X) ||
+                    (candidate.side == "L" && candidate.signCenterXNorm > lastCenterX + NEW_SIGN_JUMP_X)
+                )
+            if (goldenFrames.isNotEmpty() && ((activeSide != null && activeSide != candidate.side) || jumpedToNewSign)) {
+                flushedPrev = finalizeLocked(nowMs, applyCooldown = false)
             }
 
             if (goldenFrames.isEmpty()) {
@@ -601,25 +613,26 @@ class PassingSignBurstTracker {
             lastHitMs = nowMs
             lastCenterX = candidate.signCenterXNorm
 
-            // Keep the top-3 highest quality frames (largest + sharpest text strokes!)
+            // Keep the rolling top-3 highest quality frames as the sign approaches from 250 ft -> 25 ft!
             insertGoldenFrameLocked(candidate)
 
-            // Finalize immediately if the sign reached the outer exit edge after growing, OR max burst window elapsed
-            val nearExitEdge = if (candidate.side == "R") candidate.signCenterXNorm >= 0.84f else candidate.signCenterXNorm <= 0.16f
+            // Finalize ONLY when the sign actually reaches the outer exit edge (after growing >= 2 frames)
+            // or hits the 4.5 s stopped-at-light safety cap — NEVER flush prematurely at 750 ms while
+            // the sign is still tiny & approaching!
+            val nearExitEdge = if (candidate.side == "R") candidate.signCenterXNorm >= 0.86f else candidate.signCenterXNorm <= 0.14f
             val elapsed = nowMs - burstStartMs
             if (flushedPrev != null) return flushedPrev
             if ((nearExitEdge && goldenFrames.size >= 2) ||
-                (elapsed >= MAX_BURST_WINDOW_MS && goldenFrames.isNotEmpty()) ||
-                (goldenFrames.size >= MAX_BURST_FRAMES && elapsed >= MATURE_BURST_MS)
+                (elapsed >= MAX_BURST_WINDOW_MS && goldenFrames.isNotEmpty())
             ) {
-                return finalizeLocked(nowMs)
+                return finalizeLocked(nowMs, applyCooldown = true)
             }
             return null
         }
 
-        // No candidate on this frame: if a burst was active and the sign exited >= 300 ms ago, flush!
+        // No candidate on this frame: if a burst was active and the sign exited >= 280 ms ago, flush!
         if (goldenFrames.isNotEmpty() && (nowMs - lastHitMs) >= EXIT_FLUSH_GAP_MS) {
-            return finalizeLocked(nowMs)
+            return finalizeLocked(nowMs, applyCooldown = true)
         }
         return null
     }
@@ -632,7 +645,7 @@ class PassingSignBurstTracker {
         }
     }
 
-    private fun finalizeLocked(nowMs: Long): SignBurstJob? {
+    private fun finalizeLocked(nowMs: Long, applyCooldown: Boolean): SignBurstJob? {
         // Require >= 2 captured frames and readable peak sign area (>= 140 px) so single-frame
         // oncoming headlight flashes never waste OCR queue slots or CPU thermal budget!
         if (goldenFrames.size < MIN_BURST_FRAMES || peakAreaPx < MIN_JOB_PEAK_AREA_PX) {
@@ -644,8 +657,10 @@ class PassingSignBurstTracker {
         val pArea = peakAreaPx
         val pLuma = peakLuma
         reset()
-        lastDispatchedAtMs = nowMs
-        lastDispatchedSide = side
+        if (applyCooldown) {
+            lastDispatchedAtMs = nowMs
+            lastDispatchedSide = side
+        }
         return SignBurstJob(
             jobId = nextJobId++,
             side = side,
@@ -660,10 +675,10 @@ class PassingSignBurstTracker {
         const val MAX_BURST_FRAMES = 3
         private const val MIN_BURST_FRAMES = 2
         private const val MIN_JOB_PEAK_AREA_PX = 140
-        private const val EXIT_FLUSH_GAP_MS = 300L
-        private const val MATURE_BURST_MS = 750L
-        private const val MAX_BURST_WINDOW_MS = 1_450L
-        private const val SAME_SIDE_COOLDOWN_MS = 900L
+        private const val EXIT_FLUSH_GAP_MS = 280L
+        private const val MAX_BURST_WINDOW_MS = 4_500L
+        private const val SAME_SIDE_COOLDOWN_MS = 350L
+        private const val NEW_SIGN_JUMP_X = 0.14f
     }
 }
 
@@ -790,16 +805,68 @@ object SignBurstEnhancer {
             }
 
             SignEnhancementBracket.GLARE_HIGH_SHARP -> {
-                // Rescues high-beam / close headlight bloom (stretches 132..252 -> 0..255)
-                for (i in 0 until n) {
-                    val y = frame.rawLuma[i].toInt() and 0xFF
-                    mapped[i] = if (y <= 132) {
-                        (y * 8) / 132
-                    } else {
-                        (8 + ((y - 132) * 247) / 120).coerceIn(0, 255)
+                if (frame.peakLuma >= 210) {
+                    // Rescues high-beam / close headlight bloom (stretches 132..252 -> 0..255)
+                    for (i in 0 until n) {
+                        val y = frame.rawLuma[i].toInt() and 0xFF
+                        mapped[i] = if (y <= 132) {
+                            (y * 8) / 132
+                        } else {
+                            (8 + ((y - 132) * 247) / 120).coerceIn(0, 255)
+                        }
                     }
+                    sharpAmount = 0.45f
+                } else {
+                    // Low-beam / dimmer night signs (peakLuma 130..209): fixed 132..252 glare crush
+                    // turns the sign black! Switch to a clean zero-ringing local adaptive stretch
+                    // strictly over the connected sign bounds so dim "45"/"50" digits pop crisply!
+                    val hist = IntArray(256)
+                    var illumCount = 0
+                    val sx0 = frame.signRelX0.coerceIn(0, w - 1)
+                    val sy0 = frame.signRelY0.coerceIn(0, h - 1)
+                    val sx1 = (sx0 + frame.signRelW).coerceIn(sx0 + 1, w)
+                    val sy1 = (sy0 + frame.signRelH).coerceIn(sy0 + 1, h)
+                    for (y in sy0 until sy1) {
+                        val rowOff = y * w
+                        for (x in sx0 until sx1) {
+                            val yVal = frame.rawLuma[rowOff + x].toInt() and 0xFF
+                            if (yVal >= 20) {
+                                hist[yVal]++
+                                illumCount++
+                            }
+                        }
+                    }
+                    val (lowY, highY) = if (illumCount >= 16) {
+                        val tLow = (illumCount * 10) / 100
+                        val tHigh = (illumCount * 92) / 100
+                        var acc = 0
+                        var lo = 32
+                        var hi = frame.peakLuma.coerceIn(96, 220)
+                        var foundLo = false
+                        for (v in 20..255) {
+                            acc += hist[v]
+                            if (!foundLo && acc >= tLow) {
+                                lo = v
+                                foundLo = true
+                            }
+                            if (acc >= tHigh) {
+                                hi = v
+                                break
+                            }
+                        }
+                        val safeLo = (lo - 4).coerceIn(18, 160)
+                        val safeHi = max(hi, safeLo + 28).coerceAtMost(255)
+                        safeLo to safeHi
+                    } else {
+                        30 to frame.peakLuma.coerceIn(96, 220)
+                    }
+                    val span = (highY - lowY).coerceAtLeast(1)
+                    for (i in 0 until n) {
+                        val y = frame.rawLuma[i].toInt() and 0xFF
+                        mapped[i] = if (y <= lowY) 0 else (((y - lowY) * 255) / span).coerceIn(0, 255)
+                    }
+                    sharpAmount = 0.0f
                 }
-                sharpAmount = 0.45f
             }
 
             SignEnhancementBracket.GLARE_MID_SHARP -> {
@@ -1002,7 +1069,7 @@ class SignBurstConsensusVoter {
             "\\b(MINIMUM|MIN|TRUCK|TRUCKS|EXIT|MILE|ROUTE|HWY|INTERSTATE|BUS|WEIGHT|TONS|NIGHT|ADVISORY|RAMP|NORTH|SOUTH|EAST|WEST|US|SR|CR|TOLL|STATE|COUNTY|STREET|AVE|BLVD|RD|DR|NEXT|ONLY|LEFT|RIGHT|AHEAD)\\b",
         )
         private val SPEED_HEADER_FRAGMENT_REGEX = Regex("\\b(SPEED|5PEED|SPEE|PEED|SPED|LIMIT|L1MIT|LIMI|IMIT|LIM|MPH|MAX)\\b")
-        private val STANDALONE_NUM_REGEX = Regex("^\\s*([1-8S][05O])\\s*(?:MPH)?\\s*$")
+        private val STANDALONE_NUM_REGEX = Regex("^\\s*([1-8S][05OS])\\s*(?:MPH)?\\s*$")
 
         private fun hasLongNonSpeedWord(joinedUpper: String): Boolean {
             if (joinedUpper.isEmpty()) return false

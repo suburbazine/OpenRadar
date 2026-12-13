@@ -357,5 +357,62 @@ class PassingSignBurstEngineTests {
         singleFrame.recordPass(0, listOf("60"), isWhiteR21Plate = true)
         singleFrame.recordPass(0, listOf("60"), isWhiteR21Plate = true)
         assertNull("Single-frame standalone [60] without multi-frame corroboration must NOT confirm", singleFrame.finalizeDecision())
+
+        // Blurred "4S" -> 45 mph on certified White R2-1 multi-frame burst!
+        val voter45 = SignBurstConsensusVoter()
+        voter45.recordPass(0, listOf("45"), isWhiteR21Plate = true)
+        voter45.recordPass(0, listOf("4S"), isWhiteR21Plate = true)
+        voter45.recordPass(1, listOf("45"), isWhiteR21Plate = true)
+        val decision45 = voter45.finalizeDecision()
+        assertNotNull("White R2-1 45/4S multi-frame consensus must confirm 45 mph", decision45)
+        assertEquals(45, decision45!!.speedMph)
+    }
+
+    @Test
+    fun burstTrackerRidesFull3SecondApproachToPeakExitAndDimAdaptiveBracketRescuesLowBeamSign() {
+        val tracker = PassingSignBurstTracker()
+        fun frame(cx: Float, area: Int, quality: Float, ts: Long, peakLuma: Int = 185) = SignBurstFrame(
+            rawLuma = ByteArray(112 * 96) { 20.toByte() },
+            width = 112,
+            height = 96,
+            capturedAtMs = ts,
+            side = "R",
+            signCenterXNorm = cx,
+            signAreaPx = area,
+            peakLuma = peakLuma,
+            qualityScore = quality,
+        )
+
+        // Long 2.6 s approach of a 50 mph sign (tiny at t=0..1.0 s, peak sweet spot at t=1.8..2.6 s!)
+        assertNull(tracker.update(frame(cx = 0.42f, area = 130, quality = 180f, ts = 1_000L), 1_000L))
+        assertNull(tracker.update(frame(cx = 0.48f, area = 160, quality = 240f, ts = 1_400L), 1_400L))
+        // At t=1_900ms (900 ms elapsed > old 750 ms premature flush!) -> MUST STILL BE TRACKING!
+        assertNull("Must NOT prematurely flush while approaching sign is still growing", tracker.update(frame(cx = 0.55f, area = 210, quality = 360f, ts = 1_900L), 1_900L))
+        assertNull(tracker.update(frame(cx = 0.66f, area = 420, quality = 850f, ts = 2_400L), 2_400L))
+        assertNull(tracker.update(frame(cx = 0.78f, area = 680, quality = 1_420f, ts = 2_900L), 2_900L))
+        // Peak frame reaches right exit edge -> emits ONE single burst with the 3 peak sweet-spot frames!
+        val peakJob = tracker.update(frame(cx = 0.88f, area = 720, quality = 1_510f, ts = 3_300L), 3_300L)
+        assertNotNull("Sign reaching exit edge must finalize one unified peak burst", peakJob)
+        assertEquals(3, peakJob!!.frames.size)
+        assertEquals(1_510f, peakJob.frames[0].qualityScore, 1e-3f)
+        assertEquals(1_420f, peakJob.frames[1].qualityScore, 1e-3f)
+        assertEquals(850f, peakJob.frames[2].qualityScore, 1e-3f)
+
+        // Dim low-beam night sign (peakLuma = 148, digits = 86) must gain strong contrast on GLARE_HIGH_SHARP adaptive fallback!
+        val w = 120; val h = 100
+        val dimLuma = makeNightSignLuma(
+            w = w, h = h, signX0 = 40, signY0 = 25, signW = 30, signH = 40,
+            faceLuma = 148, digitLuma = 86, includeInnerHeadlight = false,
+        )
+        val dimFrame = SignBurstFrame(
+            rawLuma = dimLuma, width = w, height = h, capturedAtMs = 4_000L, side = "R",
+            signCenterXNorm = 0.7f, signAreaPx = 800, peakLuma = 148, qualityScore = 900f,
+            signRelX0 = 40, signRelY0 = 25, signRelW = 30, signRelH = 40, isWhiteR21Plate = true,
+        )
+        val out = SignBurstEnhancer.renderBracketArgb(dimFrame, SignEnhancementBracket.GLARE_HIGH_SHARP)
+        val digitIdx = (25 + 20) * w + (40 + 6)
+        val faceIdx = (25 + 20) * w + (40 + 4)
+        val contrast = (out[faceIdx] and 0xFF) - (out[digitIdx] and 0xFF)
+        assertTrue("Dim low-beam sign (peak=148) must get crisp contrast on adaptive fallback (got $contrast)", contrast >= 140)
     }
 }
