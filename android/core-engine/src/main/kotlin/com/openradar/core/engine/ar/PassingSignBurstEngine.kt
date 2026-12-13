@@ -331,9 +331,10 @@ object PassingSignBurstDetector {
         val valleyFrac = totalValleyPx.toFloat() / (boxArea * 2).coerceAtLeast(1).toFloat()
         if (totalValleyPx < 8 || valleyFrac < 0.025f) return null
 
-        // Measure internal stroke gradient energy (black numerals on bright sign face have high
-        // internal edge gradients!)
-        var gradSum = 0L
+        // Measure horizontal-stroke sharpness (|I(x+1,y) - I(x,y)| = vertical digit edges, which
+        // horizontal highway motion blur directly destroys!) separately from vertical gradients.
+        var horizGradSum = 0L
+        var vertGradSum = 0L
         var gradSamples = 0
         for (y in (by0 + 1) until by1) {
             val rowOff = y * width
@@ -341,19 +342,28 @@ object PassingSignBurstDetector {
                 val cur = roiLuma[rowOff + x].toInt() and 0xFF
                 val right = roiLuma[rowOff + x + 1].toInt() and 0xFF
                 val down = roiLuma[rowOff + width + x].toInt() and 0xFF
-                gradSum += abs(cur - right) + abs(cur - down)
+                horizGradSum += abs(cur - right)
+                vertGradSum += abs(cur - down)
                 gradSamples++
             }
         }
-        val meanGrad = if (gradSamples > 0) gradSum.toFloat() / gradSamples.toFloat() else 0f
-        val textBoost = 1.0f + (meanGrad / 35f).coerceAtMost(2.5f) + (valleyFrac * 2.5f).coerceAtMost(1.2f)
-        // Prefer crisp headlight-illuminated frames (165..242) over dim exiting smears (<145)
+        val meanHorizGrad = if (gradSamples > 0) horizGradSum.toFloat() / gradSamples.toFloat() else 0f
+        val meanVertGrad = if (gradSamples > 0) vertGradSum.toFloat() / gradSamples.toFloat() else 0f
+        // Penalize horizontally motion-smeared close-up frames (strong horizontal bands, weak vertical digit strokes)
+        val motionBlurFactor = if (meanVertGrad > 8f && meanHorizGrad < meanVertGrad * 0.65f) 0.55f else 1.0f
+        val textBoost = (1.0f + (meanHorizGrad / 18f).coerceAtMost(2.8f) + (valleyFrac * 2.5f).coerceAtMost(1.2f)) * motionBlurFactor
+        // Prefer crisp unclipped headlight illumination (155..238) over glare-saturated close-ups (>=250)
+        // and dim exiting smears (<140).
         val lumaSweetSpot = when {
-            bestPeak in 165..242 -> 1.25f
-            bestPeak >= 145 -> 1.0f
+            bestPeak in 155..238 -> 1.30f
+            bestPeak >= 250 -> 0.70f
+            bestPeak >= 140 -> 1.0f
             else -> 0.72f
         }
-        val qualityScore = brightPx.toFloat().coerceAtMost(3_200f) * textBoost * lumaSweetSpot
+        // Sublinear area weight capped around the 28x34 (~950 px) mid-range sweet spot so giant
+        // blurry close-ups NEVER outscore razor-sharp mid-range signs!
+        val areaWeight = kotlin.math.sqrt(brightPx.toFloat().coerceIn(64f, 950f)) * 24f
+        val qualityScore = areaWeight * textBoost * lumaSweetSpot
 
         // Evaluate US MUTCD R2-1 White Speed-Limit Plate fingerprint on the exact sign rectangle:
         // 1) Portrait R2-1 aspect ratio (24"x30" = 0.80 -> allow 0.52..1.05; rejects wide billboards)
@@ -404,7 +414,7 @@ object PassingSignBurstDetector {
             signCenterXNorm = signCx.toFloat() / width.toFloat(),
             signAreaPx = brightPx,
             peakLuma = bestPeak,
-            qualityScore = qualityScore * (if (isWhiteR21Plate) 1.35f else 1.0f),
+            qualityScore = qualityScore * (if (isWhiteR21Plate) 1.50f else 1.0f),
             signRelX0 = (bx0 - cx0).coerceIn(0, actualW - 1),
             signRelY0 = (by0 - cy0).coerceIn(0, actualH - 1),
             signRelW = bw.coerceIn(1, actualW - (bx0 - cx0).coerceIn(0, actualW - 1)),
@@ -558,9 +568,13 @@ class PassingSignBurstTracker {
     private var lastDispatchedAtMs: Long = 0L
     private var lastDispatchedSide: String? = null
     private var nextJobId: Long = 1L
-    private val goldenFrames = ArrayList<SignBurstFrame>(MAX_BURST_FRAMES + 1)
+    // Stratified golden pools: protect the top-2 sharpest mid-range frames (zero close-range
+    // horizontal motion blur!) while allowing close-up exit frames to occupy AT MOST 1 slot!
+    private val midRangeFrames = ArrayList<SignBurstFrame>(MAX_BURST_FRAMES + 1)
+    private val closeUpFrames = ArrayList<SignBurstFrame>(2)
+    private var totalCapturedFrames: Int = 0
 
-    val isBurstActive: Boolean get() = goldenFrames.isNotEmpty()
+    val isBurstActive: Boolean get() = totalCapturedFrames > 0
 
     @Synchronized
     fun reset() {
@@ -570,7 +584,9 @@ class PassingSignBurstTracker {
         lastCenterX = 0f
         peakAreaPx = 0
         peakLuma = 0
-        goldenFrames.clear()
+        midRangeFrames.clear()
+        closeUpFrames.clear()
+        totalCapturedFrames = 0
     }
 
     /**
@@ -582,7 +598,7 @@ class PassingSignBurstTracker {
         if (candidate != null) {
             // Respect brief post-dispatch cooldown on the exact same side so a departing sign
             // doesn't immediately re-trigger a duplicate burst job.
-            if (goldenFrames.isEmpty() &&
+            if (totalCapturedFrames == 0 &&
                 lastDispatchedSide == candidate.side &&
                 (nowMs - lastDispatchedAtMs) < SAME_SIDE_COOLDOWN_MS
             ) {
@@ -593,15 +609,15 @@ class PassingSignBurstTracker {
             // after the previous sign moved outward toward the edge, flush the departing sign first
             // and immediately begin tracking the new sign on this exact frame (zero blackout!).
             var flushedPrev: SignBurstJob? = null
-            val jumpedToNewSign = goldenFrames.isNotEmpty() && activeSide == candidate.side && (
+            val jumpedToNewSign = totalCapturedFrames > 0 && activeSide == candidate.side && (
                 (candidate.side == "R" && candidate.signCenterXNorm < lastCenterX - NEW_SIGN_JUMP_X) ||
                     (candidate.side == "L" && candidate.signCenterXNorm > lastCenterX + NEW_SIGN_JUMP_X)
                 )
-            if (goldenFrames.isNotEmpty() && ((activeSide != null && activeSide != candidate.side) || jumpedToNewSign)) {
+            if (totalCapturedFrames > 0 && ((activeSide != null && activeSide != candidate.side) || jumpedToNewSign)) {
                 flushedPrev = finalizeLocked(nowMs, applyCooldown = false)
             }
 
-            if (goldenFrames.isEmpty()) {
+            if (totalCapturedFrames == 0) {
                 activeSide = candidate.side
                 burstStartMs = nowMs
                 peakAreaPx = candidate.signAreaPx
@@ -613,17 +629,15 @@ class PassingSignBurstTracker {
             lastHitMs = nowMs
             lastCenterX = candidate.signCenterXNorm
 
-            // Keep the rolling top-3 highest quality frames as the sign approaches from 250 ft -> 25 ft!
+            // Insert into protected mid-range vs close-up pool so horizontally blurred close-ups
+            // right before the windshield edge can NEVER evict our sharpest mid-range frames!
             insertGoldenFrameLocked(candidate)
 
-            // Finalize ONLY when the sign actually reaches the outer exit edge (after growing >= 2 frames)
-            // or hits the 4.5 s stopped-at-light safety cap — NEVER flush prematurely at 750 ms while
-            // the sign is still tiny & approaching!
-            val nearExitEdge = if (candidate.side == "R") candidate.signCenterXNorm >= 0.86f else candidate.signCenterXNorm <= 0.14f
+            val nearExitEdge = if (candidate.side == "R") candidate.signCenterXNorm >= 0.84f else candidate.signCenterXNorm <= 0.16f
             val elapsed = nowMs - burstStartMs
             if (flushedPrev != null) return flushedPrev
-            if ((nearExitEdge && goldenFrames.size >= 2) ||
-                (elapsed >= MAX_BURST_WINDOW_MS && goldenFrames.isNotEmpty())
+            if ((nearExitEdge && totalCapturedFrames >= 2) ||
+                (elapsed >= MAX_BURST_WINDOW_MS && totalCapturedFrames >= 2)
             ) {
                 return finalizeLocked(nowMs, applyCooldown = true)
             }
@@ -631,29 +645,56 @@ class PassingSignBurstTracker {
         }
 
         // No candidate on this frame: if a burst was active and the sign exited >= 280 ms ago, flush!
-        if (goldenFrames.isNotEmpty() && (nowMs - lastHitMs) >= EXIT_FLUSH_GAP_MS) {
+        if (totalCapturedFrames > 0 && (nowMs - lastHitMs) >= EXIT_FLUSH_GAP_MS) {
             return finalizeLocked(nowMs, applyCooldown = true)
         }
         return null
     }
 
     private fun insertGoldenFrameLocked(frame: SignBurstFrame) {
-        goldenFrames.add(frame)
-        goldenFrames.sortByDescending { it.qualityScore }
-        while (goldenFrames.size > MAX_BURST_FRAMES) {
-            goldenFrames.removeAt(goldenFrames.lastIndex)
+        totalCapturedFrames++
+        val isCloseUp = if (frame.side == "R") frame.signCenterXNorm >= CLOSE_UP_EDGE_X else frame.signCenterXNorm <= (1.0f - CLOSE_UP_EDGE_X)
+        if (isCloseUp) {
+            closeUpFrames.add(frame)
+            closeUpFrames.sortByDescending { it.qualityScore }
+            while (closeUpFrames.size > MAX_BURST_FRAMES) {
+                closeUpFrames.removeAt(closeUpFrames.lastIndex)
+            }
+        } else {
+            midRangeFrames.add(frame)
+            midRangeFrames.sortByDescending { it.qualityScore }
+            while (midRangeFrames.size > MAX_BURST_FRAMES) {
+                midRangeFrames.removeAt(midRangeFrames.lastIndex)
+            }
         }
     }
 
     private fun finalizeLocked(nowMs: Long, applyCooldown: Boolean): SignBurstJob? {
+        // Assemble top-3 frames: ALWAYS guarantee up to 2 sharpest mid-range frames (immune to
+        // close-range horizontal smear!), plus the single sharpest close-up frame (or 3rd mid-range).
+        val snapshot = ArrayList<SignBurstFrame>(MAX_BURST_FRAMES)
+        if (midRangeFrames.isNotEmpty() && closeUpFrames.isNotEmpty()) {
+            val midTake = min(2, midRangeFrames.size)
+            for (i in 0 until midTake) snapshot.add(midRangeFrames[i])
+            val closeTake = min(MAX_BURST_FRAMES - snapshot.size, closeUpFrames.size)
+            for (i in 0 until closeTake) snapshot.add(closeUpFrames[i])
+            if (snapshot.size < MAX_BURST_FRAMES && midRangeFrames.size > midTake) {
+                snapshot.add(midRangeFrames[midTake])
+            }
+        } else if (midRangeFrames.isNotEmpty()) {
+            for (i in 0 until min(MAX_BURST_FRAMES, midRangeFrames.size)) snapshot.add(midRangeFrames[i])
+        } else {
+            for (i in 0 until min(MAX_BURST_FRAMES, closeUpFrames.size)) snapshot.add(closeUpFrames[i])
+        }
+        snapshot.sortByDescending { it.qualityScore }
+
         // Require >= 2 captured frames and readable peak sign area (>= 140 px) so single-frame
         // oncoming headlight flashes never waste OCR queue slots or CPU thermal budget!
-        if (goldenFrames.size < MIN_BURST_FRAMES || peakAreaPx < MIN_JOB_PEAK_AREA_PX) {
+        if (snapshot.size < MIN_BURST_FRAMES || peakAreaPx < MIN_JOB_PEAK_AREA_PX) {
             reset()
             return null
         }
         val side = activeSide ?: "R"
-        val snapshot = ArrayList(goldenFrames)
         val pArea = peakAreaPx
         val pLuma = peakLuma
         reset()
@@ -676,9 +717,10 @@ class PassingSignBurstTracker {
         private const val MIN_BURST_FRAMES = 2
         private const val MIN_JOB_PEAK_AREA_PX = 140
         private const val EXIT_FLUSH_GAP_MS = 280L
-        private const val MAX_BURST_WINDOW_MS = 4_500L
+        private const val MAX_BURST_WINDOW_MS = 2_800L
         private const val SAME_SIDE_COOLDOWN_MS = 350L
         private const val NEW_SIGN_JUMP_X = 0.14f
+        private const val CLOSE_UP_EDGE_X = 0.78f
     }
 }
 

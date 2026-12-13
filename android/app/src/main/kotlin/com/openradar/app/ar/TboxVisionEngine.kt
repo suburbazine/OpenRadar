@@ -439,12 +439,13 @@ class TboxVisionEngine(
             signBurstQueue.addLast(job)
         }
         val r21Count = job.frames.count { it.isWhiteR21Plate }
-        val first = job.frames.first()
+        val frameSummary = job.frames.joinToString(",") { f ->
+            "${f.signRelW}x${f.signRelH}@${(f.signCenterXNorm * 100).toInt()}%:${f.peakLuma}"
+        }
         Log.i(
             "SignBurst",
             "Queued job #${job.jobId}: side=${job.side} frames=${job.frames.size} r21=$r21Count/${job.frames.size} " +
-                "peakArea=${job.peakAreaPx}px peakLuma=${job.peakLuma} " +
-                "sign=${first.signRelW}x${first.signRelH} crop=${first.width}x${first.height}",
+                "peakArea=${job.peakAreaPx}px peakLuma=${job.peakLuma} signs=[$frameSummary]",
         )
         if (signBurstDraining.compareAndSet(false, true)) {
             signBurstExecutor.execute { drainSignBurstQueue() }
@@ -498,7 +499,7 @@ class TboxVisionEngine(
                     val targetH = (frame.height * scale).toInt().coerceIn(200, 520)
                     upBmp = Bitmap.createScaledBitmap(cropBmp, targetW, targetH, true)
                     if (fIdx == 0 && bracket == SignEnhancementBracket.LOCAL_ADAPTIVE_SHARP) {
-                        saveDebugSignCrop(upBmp, job.jobId)
+                        saveDebugSignCrop(upBmp, job.jobId, frame.isWhiteR21Plate)
                     }
                     val textResult = Tasks.await(
                         recognizer.process(InputImage.fromBitmap(upBmp, 0)),
@@ -559,8 +560,8 @@ class TboxVisionEngine(
         }
     }
 
-    /** Saves a rolling 3-slot PNG debug ring in app cache (< 150 KB) for visual sign diagnostics. */
-    private fun saveDebugSignCrop(bmp: Bitmap, jobId: Long) {
+    /** Saves a rolling 3-slot PNG debug ring (plus dedicated latest White R2-1 crop) in app cache. */
+    private fun saveDebugSignCrop(bmp: Bitmap, jobId: Long, isR21: Boolean) {
         runCatching {
             val baseDir = appContext.externalCacheDir ?: appContext.cacheDir
             val dir = java.io.File(baseDir, "sign_debug")
@@ -569,6 +570,12 @@ class TboxVisionEngine(
             val file = java.io.File(dir, "sign_last_$slot.png")
             java.io.FileOutputStream(file).use { out ->
                 bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+            }
+            if (isR21) {
+                val r21File = java.io.File(dir, "sign_r21_last.png")
+                java.io.FileOutputStream(r21File).use { out ->
+                    bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                }
             }
         }
     }

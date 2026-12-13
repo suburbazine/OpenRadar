@@ -383,20 +383,23 @@ class PassingSignBurstEngineTests {
             qualityScore = quality,
         )
 
-        // Long 2.6 s approach of a 50 mph sign (tiny at t=0..1.0 s, peak sweet spot at t=1.8..2.6 s!)
+        // Long 2.4 s approach of a 50 mph sign where 3 giant close-up frames arrive at cx >= 0.78:
+        // The close-up frames can NEVER evict the 2 sharpest mid-range frames (cx < 0.78)!
         assertNull(tracker.update(frame(cx = 0.42f, area = 130, quality = 180f, ts = 1_000L), 1_000L))
-        assertNull(tracker.update(frame(cx = 0.48f, area = 160, quality = 240f, ts = 1_400L), 1_400L))
+        assertNull(tracker.update(frame(cx = 0.55f, area = 280, quality = 520f, ts = 1_500L), 1_500L))
         // At t=1_900ms (900 ms elapsed > old 750 ms premature flush!) -> MUST STILL BE TRACKING!
-        assertNull("Must NOT prematurely flush while approaching sign is still growing", tracker.update(frame(cx = 0.55f, area = 210, quality = 360f, ts = 1_900L), 1_900L))
-        assertNull(tracker.update(frame(cx = 0.66f, area = 420, quality = 850f, ts = 2_400L), 2_400L))
-        assertNull(tracker.update(frame(cx = 0.78f, area = 680, quality = 1_420f, ts = 2_900L), 2_900L))
-        // Peak frame reaches right exit edge -> emits ONE single burst with the 3 peak sweet-spot frames!
-        val peakJob = tracker.update(frame(cx = 0.88f, area = 720, quality = 1_510f, ts = 3_300L), 3_300L)
-        assertNotNull("Sign reaching exit edge must finalize one unified peak burst", peakJob)
+        assertNull("Must NOT prematurely flush while approaching sign is still growing", tracker.update(frame(cx = 0.68f, area = 540, quality = 980f, ts = 1_900L), 1_900L))
+        // Now 3 close-up frames at cx = 0.79, 0.82, 0.86 arrive with even higher raw score:
+        assertNull(tracker.update(frame(cx = 0.79f, area = 820, quality = 1_100f, ts = 2_150L), 2_150L))
+        assertNull(tracker.update(frame(cx = 0.82f, area = 950, quality = 1_200f, ts = 2_350L), 2_350L))
+        val peakJob = tracker.update(frame(cx = 0.86f, area = 1_100, quality = 1_300f, ts = 2_550L), 2_550L)
+        assertNotNull("Sign reaching exit edge must finalize one unified burst", peakJob)
         assertEquals(3, peakJob!!.frames.size)
-        assertEquals(1_510f, peakJob.frames[0].qualityScore, 1e-3f)
-        assertEquals(1_420f, peakJob.frames[1].qualityScore, 1e-3f)
-        assertEquals(850f, peakJob.frames[2].qualityScore, 1e-3f)
+        val midRangeKept = peakJob.frames.count { it.signCenterXNorm < 0.78f }
+        assertEquals("Protected mid-range pool must guarantee 2 crisp mid-range frames even when 3 close-ups arrive", 2, midRangeKept)
+        assertTrue("Must keep 0.68 mid-range frame", peakJob.frames.any { it.qualityScore == 980f })
+        assertTrue("Must keep 0.55 mid-range frame", peakJob.frames.any { it.qualityScore == 520f })
+        assertTrue("Must keep single best close-up frame", peakJob.frames.any { it.qualityScore == 1_300f })
 
         // Dim low-beam night sign (peakLuma = 148, digits = 86) must gain strong contrast on GLARE_HIGH_SHARP adaptive fallback!
         val w = 120; val h = 100
