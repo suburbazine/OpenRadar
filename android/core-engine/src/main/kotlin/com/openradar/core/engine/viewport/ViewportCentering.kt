@@ -92,17 +92,21 @@ object ViewportCenteringSolver {
         }
 
         // Wide landscape & split-screen (includes Kia 800x480, 600x480, 560x480, 480x480, 800x320)
+        // Uses symmetric narrow edge control ribbons (left + right) and a slim bottom HUD dock
+        // so the full-bleed map / AR camera owns the maximum possible screen area with zero skew.
         if (aspect >= 1.05f || safeH < 430f) {
-            // Clamp rail width to [136dp, 176dp] AND never exceed 32% of window width
-            val railW = (safeW * 0.28f).coerceIn(136f, 176f).coerceAtMost(safeW * 0.34f)
+            val compact = safeH < 360f || safeW < 520f
+            val ribbonW = if (compact) 40f else 44f
+            val dockH = if (compact) 48f else 54f
             return HudLayoutSpec(
                 mode = HudLayoutMode.SIDE_RAIL_LEFT,
-                leftInsetDp = railW + 6f,
+                leftInsetDp = ribbonW + 6f,
                 topInsetDp = 8f,
-                rightInsetDp = 54f, // compact zoom/recenter buttons column
-                bottomInsetDp = 8f,
-                railWidthDp = railW,
-                denseTypography = safeH < 360f || safeW < 520f,
+                rightInsetDp = ribbonW + 6f,
+                bottomInsetDp = dockH + 8f,
+                railWidthDp = ribbonW,
+                bottomCardHeightDp = dockH,
+                denseTypography = compact,
             )
         }
 

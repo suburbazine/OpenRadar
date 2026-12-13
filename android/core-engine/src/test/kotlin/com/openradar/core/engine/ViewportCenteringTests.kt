@@ -26,10 +26,12 @@ class ViewportCenteringTests {
     )
 
     @Test
-    fun kiaStingerFullScreen800x480_usesSideRailAndCentersInSafePane() {
+    fun kiaStingerFullScreen800x480_usesSymmetricEdgeRibbonsAndBottomDock() {
         val layout = ViewportCenteringSolver.resolveLayout(widthDp = 800f, heightDp = 480f)
         assertEquals(HudLayoutMode.SIDE_RAIL_LEFT, layout.mode)
-        assertTrue(layout.railWidthDp in 136f..176f)
+        assertTrue("Edge ribbon width should be compact", layout.railWidthDp in 38f..50f)
+        assertEquals("Left and right ribbon insets should be symmetric", layout.leftInsetDp, layout.rightInsetDp, 0.01f)
+        assertTrue("Bottom inset should reserve space for slim bottom dock", layout.bottomInsetDp in 52f..70f)
 
         val density = 1.0
         val insets = SafeInsetsPx(
@@ -42,7 +44,7 @@ class ViewportCenteringTests {
 
         val expectedSafeCenterX = cam.paddingLeftPx + cam.safeWidthPx * 0.5
         assertEquals(expectedSafeCenterX, cam.expectedPuckScreenXPx, 0.01)
-        assertTrue("Puck X should sit right of left rail", cam.expectedPuckScreenXPx > cam.paddingLeftPx + 100.0)
+        assertEquals("Symmetric ribbons should center puck dead-center horizontally", 400.0, cam.expectedPuckScreenXPx, 0.01)
         assertTrue("Camera target must shift North ahead of driver", cam.target.lat > highwayPose().position.lat)
         assertTrue("Zoom in valid highway range", cam.zoom in 10.5..17.8)
     }

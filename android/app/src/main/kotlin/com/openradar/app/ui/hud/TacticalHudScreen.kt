@@ -18,6 +18,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -33,6 +34,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -119,10 +121,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -183,15 +188,15 @@ import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.roundToInt
 
-private val PanelBg = Color(0xE60B111C)
-private val PanelBorder = Color(0xFF1E2D45)
-private val AccentCyan = Color(0xFF00D4FF)
-private val AccentGreen = Color(0xFF22C55E)
-private val AccentYellow = Color(0xFFFACC15)
-private val AccentAmber = Color(0xFFF59E0B)
-private val AccentRed = Color(0xFFEF4444)
-private val TextPrimary = Color(0xFFF8FAFC)
-private val TextMuted = Color(0xFF94A3B8)
+internal val PanelBg = Color(0xE60B111C)
+internal val PanelBorder = Color(0xFF1E2D45)
+internal val AccentCyan = Color(0xFF00D4FF)
+internal val AccentGreen = Color(0xFF22C55E)
+internal val AccentYellow = Color(0xFFFACC15)
+internal val AccentAmber = Color(0xFFF59E0B)
+internal val AccentRed = Color(0xFFEF4444)
+internal val TextPrimary = Color(0xFFF8FAFC)
+internal val TextMuted = Color(0xFF94A3B8)
 
 @Composable
 fun TacticalHudScreen(
@@ -235,6 +240,7 @@ fun TacticalHudScreen(
     var showSettingsStudio by remember { mutableStateOf(false) }
     var showNavSearchDialog by remember { mutableStateOf(false) }
     var showSabreReportDialog by remember { mutableStateOf(false) }
+    var showTelemetryDialog by remember { mutableStateOf(false) }
     var activeSabreToast by remember { mutableStateOf<String?>(null) }
     var droppedPin by remember { mutableStateOf<GeoPoint?>(null) }
     var showBackDialog by remember { mutableStateOf(false) }
@@ -292,26 +298,37 @@ fun TacticalHudScreen(
         val layoutSpec = remember(maxWidth, maxHeight) {
             ViewportCenteringSolver.resolveLayout(maxWidth.value, maxHeight.value)
         }
+        val navBannerVisible = navigationState.isActive || navigationState.isRouting || navigationState.errorMessage != null
+        val landscapeBottomInsetDp = if (layoutSpec.mode == HudLayoutMode.SIDE_RAIL_LEFT) {
+            layoutSpec.bottomInsetDp + if (navBannerVisible) 84f else 0f
+        } else {
+            layoutSpec.bottomInsetDp
+        }
         val arSplitWidthDp = remember(maxWidth, layoutSpec, settings.commaAr.splitMapFraction) {
-            val usable = (maxWidth.value - layoutSpec.railWidthDp - 12f).coerceAtLeast(160f)
+            val usable = (maxWidth.value - layoutSpec.leftInsetDp - layoutSpec.rightInsetDp - 6f).coerceAtLeast(160f)
             (usable * (1f - settings.commaAr.splitMapFraction.coerceIn(0.30f, 0.62f))).coerceAtLeast(140f)
         }
         val arSplitHeightDp = remember(maxHeight, layoutSpec) {
             ((maxHeight.value - layoutSpec.bottomCardHeightDp - 72f) * 0.46f).coerceIn(140f, 340f)
         }
-        val mapLayoutSpec = remember(layoutSpec, effectiveArMode, arSplitWidthDp, arSplitHeightDp) {
-            if (effectiveArMode == ArDisplayMode.SPLIT) {
-                when (layoutSpec.mode) {
-                    HudLayoutMode.SIDE_RAIL_LEFT -> layoutSpec.copy(
-                        leftInsetDp = layoutSpec.leftInsetDp + arSplitWidthDp + 6f,
-                    )
-                    HudLayoutMode.BOTTOM_CARD -> layoutSpec.copy(
-                        topInsetDp = layoutSpec.topInsetDp + arSplitHeightDp + 6f,
-                    )
-                    HudLayoutMode.COMPACT_OVERLAY -> layoutSpec
-                }
+        val mapLayoutSpec = remember(layoutSpec, effectiveArMode, arSplitWidthDp, arSplitHeightDp, landscapeBottomInsetDp) {
+            val baseSpec = if (layoutSpec.mode == HudLayoutMode.SIDE_RAIL_LEFT) {
+                layoutSpec.copy(bottomInsetDp = landscapeBottomInsetDp)
             } else {
                 layoutSpec
+            }
+            if (effectiveArMode == ArDisplayMode.SPLIT) {
+                when (baseSpec.mode) {
+                    HudLayoutMode.SIDE_RAIL_LEFT -> baseSpec.copy(
+                        leftInsetDp = baseSpec.leftInsetDp + arSplitWidthDp + 6f,
+                    )
+                    HudLayoutMode.BOTTOM_CARD -> baseSpec.copy(
+                        topInsetDp = baseSpec.topInsetDp + arSplitHeightDp + 6f,
+                    )
+                    HudLayoutMode.COMPACT_OVERLAY -> baseSpec
+                }
+            } else {
+                baseSpec
             }
         }
 
@@ -398,17 +415,23 @@ fun TacticalHudScreen(
                 onCloseToMap = controller::closeArToMap,
                 onReconnect = controller::reconnectCommaAr,
                 topBarStartPadding = if (layoutSpec.mode == HudLayoutMode.SIDE_RAIL_LEFT) {
-                    (layoutSpec.railWidthDp + 10f).dp
+                    if (settings.display.topLeftOverlayClearanceDp > 0) 196.dp else (layoutSpec.leftInsetDp + 4f).dp
                 } else 8.dp,
                 topBarTopPadding = if (layoutSpec.mode == HudLayoutMode.BOTTOM_CARD) 54.dp else 6.dp,
-                topBarEndPadding = if (layoutSpec.mode == HudLayoutMode.COMPACT_OVERLAY) 8.dp else 50.dp,
+                topBarEndPadding = if (layoutSpec.mode == HudLayoutMode.COMPACT_OVERLAY) 8.dp else (layoutSpec.rightInsetDp + 4f).dp,
                 modifier = Modifier.fillMaxSize(),
             )
         } else if (effectiveArMode == ArDisplayMode.SPLIT) {
             val splitModifier = when (layoutSpec.mode) {
                 HudLayoutMode.SIDE_RAIL_LEFT -> Modifier
-                    .align(Alignment.CenterStart)
-                    .padding(start = (layoutSpec.railWidthDp + 8f).dp, top = 4.dp, bottom = 4.dp)
+                    .align(Alignment.TopStart)
+                    .padding(
+                        start = (layoutSpec.leftInsetDp + 2f).dp,
+                        top = if (settings.display.topLeftOverlayClearanceDp > 0) {
+                            (settings.display.topLeftOverlayClearanceDp + 2).dp
+                        } else 4.dp,
+                        bottom = (landscapeBottomInsetDp + 4f).dp,
+                    )
                     .width(arSplitWidthDp.dp)
                     .fillMaxHeight()
                 HudLayoutMode.BOTTOM_CARD -> Modifier
@@ -458,7 +481,7 @@ fun TacticalHudScreen(
         }
 
         // Active spatial threats (strictly in-path — never notify behind or off-path!)
-        val maxThreatBadges = if (navigationState.isActive) 2 else 3
+        val maxThreatBadges = 3
         val spatialThreats = engineState.activeThreats
             .filter { it.kind != ThreatKind.RADAR && it.kind != ThreatKind.LASER && !it.acknowledged && it.inPathOfTravel }
             .take(maxThreatBadges)
@@ -466,45 +489,29 @@ fun TacticalHudScreen(
         // 2. Adaptive Tactical HUD Chrome
         when (layoutSpec.mode) {
             HudLayoutMode.SIDE_RAIL_LEFT -> {
-                LeftTacticalSideRail(
+                // Symmetric Left Control Ribbon matching the Right Map Control Ribbon
+                LeftControlRibbon(
                     state = engineState,
-                    detectorStatus = detectorStatus,
-                    leadAssistState = leadAssistState,
-                    visionState = visionState,
-                    navigationState = navigationState,
-                    spatialThreats = spatialThreats,
-                    rallyState = rallyState,
                     rallyEnabled = settings.rally.enabled,
                     sabreEnabled = settings.sabre.enabled,
                     sabreState = sabreState,
                     voiceState = voiceState,
-                    activeSabreToast = activeSabreToast,
-                    updateState = updateState,
-                    railWidthDp = layoutSpec.railWidthDp,
-                    dense = layoutSpec.denseTypography,
-                    topClearanceDp = settings.display.topLeftOverlayClearanceDp,
-                    cautionOffset = settings.display.speedingCautionOffsetMph,
-                    severeOffset = settings.display.speedingAlertOffsetMph,
-                    speedLimitPosition = settings.display.speedLimitPosition,
-                    showStreet = settings.display.showStreetName,
-                    onMuteDetector = controller::muteDetector,
-                    onLockoutBogey = { controller.lockoutPrimaryBogey() },
-                    onCancelNav = controller::cancelNavigation,
-                    onAcknowledgeThreat = controller::acknowledgeThreat,
-                    onConfirmThreat = controller::confirmSabreAlert,
-                    onDiscardThreat = controller::discardSabreAlert,
+                    compact = layoutSpec.denseTypography,
                     onOpenReport = { showSabreReportDialog = true },
                     onTriggerVoice = onTriggerVoiceCommand,
-                    onInstallUpdate = controller::installReadyUpdate,
                     onToggleMute = controller::toggleMute,
                     onToggleRally = controller::toggleRallyCopilot,
                     onToggleTheme = controller::toggleDarkTheme,
                     onOpenSettings = { showSettingsStudio = true },
                     modifier = Modifier
                         .align(Alignment.CenterStart)
-                        .fillMaxHeight()
-                        .padding(start = 4.dp, top = 4.dp, bottom = 4.dp),
+                        .padding(
+                            start = 6.dp,
+                            top = settings.display.topLeftOverlayClearanceDp.coerceIn(0, 80).dp,
+                            bottom = 6.dp,
+                        ),
                 )
+
                 RightMapControlStrip(
                     freePanMode = freePanMode,
                     googleMapsActive = useGoogleMaps,
@@ -533,6 +540,78 @@ fun TacticalHudScreen(
                         .align(Alignment.CenterEnd)
                         .padding(end = 6.dp),
                 )
+
+                // Bottom Stack: Full-width untruncated Navigation Box above the icon-only Bottom HUD Dock
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .padding(
+                            start = (layoutSpec.leftInsetDp + 4f).dp,
+                            end = (layoutSpec.rightInsetDp + 4f).dp,
+                            bottom = 6.dp,
+                        ),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    activeSabreToast?.let { msg ->
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = Color(0xEE0B1D16),
+                            border = BorderStroke(1.dp, AccentGreen.copy(alpha = 0.85f)),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Icon(Icons.Default.CheckCircle, null, tint = AccentGreen, modifier = Modifier.size(13.dp))
+                                Text(
+                                    text = msg,
+                                    color = AccentGreen,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 2,
+                                )
+                            }
+                        }
+                    }
+
+                    if (navBannerVisible) {
+                        BottomNavigationBanner(
+                            nav = navigationState,
+                            unitMetric = engineState.unitMetric,
+                            dense = layoutSpec.denseTypography,
+                            onCancel = controller::cancelNavigation,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .widthIn(max = 640.dp),
+                        )
+                    }
+
+                    BottomHudDock(
+                        state = engineState,
+                        detectorStatus = detectorStatus,
+                        leadAssistState = leadAssistState,
+                        visionState = visionState,
+                        spatialThreats = spatialThreats,
+                        rallyState = rallyState,
+                        voiceState = voiceState,
+                        updateState = updateState,
+                        dense = layoutSpec.denseTypography,
+                        cautionOffset = settings.display.speedingCautionOffsetMph,
+                        severeOffset = settings.display.speedingAlertOffsetMph,
+                        speedLimitPosition = settings.display.speedLimitPosition,
+                        onOpenTelemetry = { showTelemetryDialog = true },
+                        onMuteDetector = controller::muteDetector,
+                        onLockoutBogey = { controller.lockoutPrimaryBogey() },
+                        onAcknowledgeThreat = controller::acknowledgeThreat,
+                        onConfirmThreat = controller::confirmSabreAlert,
+                        onDiscardThreat = controller::discardSabreAlert,
+                        onTriggerVoice = onTriggerVoiceCommand,
+                        onInstallUpdate = controller::installReadyUpdate,
+                    )
+                }
             }
 
             HudLayoutMode.COMPACT_OVERLAY -> {
@@ -829,6 +908,21 @@ fun TacticalHudScreen(
                 },
                 onRediscover = controller::rediscoverSabrePlugins,
                 onDismiss = { showSabreReportDialog = false },
+            )
+        }
+
+        // 7c. On-Demand Telemetry Popover (GPS, Detector Voltage, Risk Score, WzSabre, Thermal)
+        if (showTelemetryDialog) {
+            TelemetryStatusDialog(
+                state = engineState,
+                detectorStatus = detectorStatus,
+                sabreState = sabreState,
+                thermalState = thermalState,
+                onOpenSettings = {
+                    showTelemetryDialog = false
+                    showSettingsStudio = true
+                },
+                onDismiss = { showTelemetryDialog = false },
             )
         }
 
@@ -1324,7 +1418,7 @@ private fun RadarBogeyBanner(
     }
 }
 
-private data class SpeedingBorderStyle(
+internal data class SpeedingBorderStyle(
     val outerBorder: BorderStroke,
     val podBorder: BorderStroke,
     val podBg: Color,
@@ -1333,7 +1427,7 @@ private data class SpeedingBorderStyle(
 )
 
 @Composable
-private fun rememberSpeedingBorderStyle(tier: SpeedingTier): SpeedingBorderStyle {
+internal fun rememberSpeedingBorderStyle(tier: SpeedingTier): SpeedingBorderStyle {
     return when (tier) {
         SpeedingTier.NONE -> SpeedingBorderStyle(
             outerBorder = BorderStroke(1.dp, PanelBorder),
@@ -1380,712 +1474,6 @@ private fun rememberSpeedingBorderStyle(tier: SpeedingTier): SpeedingBorderStyle
                 podBg = Color(0xCC240B0E).copy(alpha = 0.85f + 0.12f * pulse),
                 speedColor = AccentRed,
                 accentColor = AccentRed,
-            )
-        }
-    }
-}
-
-@Composable
-private fun LeftTacticalSideRail(
-    state: EngineState,
-    detectorStatus: DetectorStatus,
-    leadAssistState: CommaLeadAssistState,
-    visionState: TboxVisionSnapshot,
-    navigationState: ActiveNavigationState,
-    spatialThreats: List<MapThreat>,
-    rallyState: RallyCopilotState,
-    rallyEnabled: Boolean,
-    sabreEnabled: Boolean,
-    sabreState: SabrePluginState,
-    voiceState: VoiceListenerState,
-    activeSabreToast: String?,
-    updateState: UpdateState,
-    railWidthDp: Float,
-    dense: Boolean,
-    topClearanceDp: Int,
-    cautionOffset: Int,
-    severeOffset: Int,
-    speedLimitPosition: SpeedLimitPosition,
-    showStreet: Boolean,
-    onMuteDetector: () -> Unit,
-    onLockoutBogey: () -> Unit,
-    onCancelNav: () -> Unit,
-    onAcknowledgeThreat: (String) -> Unit,
-    onConfirmThreat: (String, String) -> Unit,
-    onDiscardThreat: (String, String) -> Unit,
-    onOpenReport: () -> Unit,
-    onTriggerVoice: () -> Unit,
-    onInstallUpdate: () -> Unit,
-    onToggleMute: () -> Unit,
-    onToggleRally: () -> Unit,
-    onToggleTheme: () -> Unit,
-    onOpenSettings: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val speed = if (state.unitMetric) {
-        state.pose?.speedKph?.roundToInt() ?: 0
-    } else {
-        state.pose?.speedMph?.roundToInt() ?: 0
-    }
-    val psl = state.postedSpeedLimitMps?.let {
-        (it * if (state.unitMetric) MPS_TO_KPH else MPS_TO_MPH).roundToInt()
-    }
-    val speedingTier = SpeedingEvaluator.evaluate(
-        currentSpeed = speed,
-        speedLimit = psl,
-        cautionOffset = cautionOffset,
-        severeOffset = severeOffset,
-    )
-    val overDelta = if (psl != null && speed > psl) speed - psl else 0
-    val pulseStyle = rememberSpeedingBorderStyle(speedingTier)
-
-    Surface(
-        modifier = modifier.width(railWidthDp.dp),
-        shape = RoundedCornerShape(14.dp),
-        color = PanelBg,
-        border = pulseStyle.outerBorder,
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(
-                    start = 6.dp,
-                    end = 6.dp,
-                    top = (2 + topClearanceDp.coerceIn(0, 80)).dp,
-                    bottom = 5.dp,
-                ),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            // Zone 1: Ultra-Clean Icon-First Status Bar (GPS · Radar/Volts · Risk)
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        GpsHealthDot(state.health, sizeDp = 7.dp)
-                        Text(
-                            text = TacticalRailFormatter.formatCompactGps(state.health, state.gpsRateHz),
-                            color = TextPrimary,
-                            fontSize = if (dense) 9.5.sp else 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = FontFamily.Monospace,
-                            maxLines = 1,
-                        )
-                    }
-
-                    val detectorTint = when (detectorStatus.connectionState) {
-                        DetectorConnectionState.CONNECTED -> AccentCyan
-                        DetectorConnectionState.SCANNING, DetectorConnectionState.CONNECTING -> AccentAmber
-                        DetectorConnectionState.DISCONNECTED -> TextMuted.copy(alpha = 0.55f)
-                    }
-                    val voltageText = TacticalRailFormatter.formatCompactVoltage(detectorStatus)
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Sensors,
-                            contentDescription = detectorStatus.displayName,
-                            tint = detectorTint,
-                            modifier = Modifier.size(13.dp),
-                        )
-                        if (voltageText != null) {
-                            Text(
-                                text = voltageText,
-                                color = detectorTint,
-                                fontSize = if (dense) 9.5.sp else 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                fontFamily = FontFamily.Monospace,
-                                maxLines = 1,
-                            )
-                        }
-                    }
-
-                    if (state.showRiskScoreGauge) {
-                        val riskColor = when {
-                            state.riskScore >= 7.0 -> AccentRed
-                            state.riskScore >= 4.0 -> AccentAmber
-                            else -> AccentGreen
-                        }
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Shield,
-                                contentDescription = "Risk ${state.riskLabel}",
-                                tint = riskColor,
-                                modifier = Modifier.size(12.dp),
-                            )
-                            Text(
-                                text = TacticalRailFormatter.formatCompactRisk(state.riskScore),
-                                color = riskColor,
-                                fontSize = if (dense) 9.5.sp else 10.sp,
-                                fontWeight = FontWeight.Black,
-                                fontFamily = FontFamily.Monospace,
-                                maxLines = 1,
-                            )
-                        }
-                    }
-                }
-                HorizontalDivider(color = PanelBorder.copy(alpha = 0.7f))
-            }
-
-            // Zone 2: Fixed Compact Horizontal Speed + Limit Pod
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = pulseStyle.podBg,
-                    border = pulseStyle.podBorder,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = if (dense) 5.dp else 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        val speedBlock: @Composable () -> Unit = {
-                            Column(
-                                horizontalAlignment = if (speedLimitPosition == SpeedLimitPosition.ABOVE) {
-                                    Alignment.End
-                                } else {
-                                    Alignment.Start
-                                },
-                            ) {
-                                Text(
-                                    text = "$speed",
-                                    color = pulseStyle.speedColor,
-                                    fontSize = if (dense) 32.sp else 38.sp,
-                                    fontWeight = FontWeight.Black,
-                                    fontFamily = FontFamily.Monospace,
-                                    lineHeight = if (dense) 32.sp else 38.sp,
-                                )
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                ) {
-                                    Text(
-                                        text = if (state.unitMetric) "KM/H" else "MPH",
-                                        color = pulseStyle.accentColor ?: TextMuted,
-                                        fontSize = 9.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        letterSpacing = 0.6.sp,
-                                    )
-                                    if (speedingTier != SpeedingTier.NONE && overDelta > 0) {
-                                        val deltaAccent = pulseStyle.accentColor ?: AccentRed
-                                        Box(
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(4.dp))
-                                                .background(deltaAccent.copy(alpha = 0.22f))
-                                                .border(1.dp, deltaAccent.copy(alpha = 0.85f), RoundedCornerShape(4.dp))
-                                                .padding(horizontal = 4.dp, vertical = 0.5.dp),
-                                        ) {
-                                            Text(
-                                                text = "+$overDelta",
-                                                color = deltaAccent,
-                                                fontSize = 9.sp,
-                                                fontWeight = FontWeight.Black,
-                                                fontFamily = FontFamily.Monospace,
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        val limitBlock: @Composable () -> Unit = {
-                            CompactPslSign(
-                                limitValue = psl,
-                                dense = dense,
-                                speedLimitSource = state.speedLimitSource,
-                            )
-                        }
-
-                        if (speedLimitPosition == SpeedLimitPosition.ABOVE) {
-                            limitBlock()
-                            speedBlock()
-                        } else {
-                            speedBlock()
-                            limitBlock()
-                        }
-                    }
-                }
-
-                // Only show road subtitle when Navigation isn't already displaying the active road
-                val compactStreet = remember(state.currentStreetName) {
-                    state.currentStreetName?.let { TacticalRailFormatter.formatCompactRoad(it) }.orEmpty()
-                }
-                if (showStreet && compactStreet.isNotBlank() && !navigationState.isActive) {
-                    Text(
-                        text = compactStreet,
-                        color = TextMuted,
-                        fontSize = 9.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        textAlign = TextAlign.Center,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 2.dp),
-                    )
-                }
-            }
-
-            // Zone 3: In-Rail Tactical Card Stack (ADAS Lead · Bogey · Turn-by-Turn · Alerts · Rally · Voice/Toast/Update)
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                leadAssistState.activeAlert?.let { leadAlert ->
-                    RailLeadAssistAlertCard(
-                        alert = leadAlert,
-                        unitMetric = state.unitMetric,
-                    )
-                }
-
-                RailVisionAssistPill(
-                    vision = visionState,
-                    speedMph = state.pose?.speedMph ?: 0.0,
-                )
-
-                val primaryBogey = detectorStatus.activeBogeys.firstOrNull()
-                if (primaryBogey != null) {
-                    RailBogeyCard(
-                        bogey = primaryBogey,
-                        extraCount = (detectorStatus.activeBogeys.size - 1).coerceAtLeast(0),
-                        onMuteRd = onMuteDetector,
-                        onLockoutRd = onLockoutBogey,
-                    )
-                }
-
-                if (navigationState.isActive || navigationState.isRouting || navigationState.errorMessage != null) {
-                    RailNavCard(
-                        nav = navigationState,
-                        unitMetric = state.unitMetric,
-                        onCancel = onCancelNav,
-                    )
-                }
-
-                spatialThreats.forEach { threat ->
-                    RailThreatCard(
-                        threat = threat,
-                        unitMetric = state.unitMetric,
-                        onAcknowledge = { onAcknowledgeThreat(threat.id) },
-                        onConfirm = threat.sabreAlertId?.takeIf { threat.canVote }?.let { alertId ->
-                            { onConfirmThreat(threat.id, alertId) }
-                        },
-                        onDiscard = threat.sabreAlertId?.takeIf { threat.canVote }?.let { alertId ->
-                            { onDiscardThreat(threat.id, alertId) }
-                        },
-                    )
-                }
-
-                if (rallyState.active) {
-                    Box(
-                        modifier = Modifier.fillMaxWidth(),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        RallyTurnArrowStrip(
-                            rally = rallyState,
-                            currentSpeedMph = state.pose?.speedMph ?: 0.0,
-                            compact = true,
-                        )
-                    }
-                }
-
-                if (voiceState.mode == VoiceListenMode.AWAITING_COMMAND) {
-                    Surface(
-                        onClick = onTriggerVoice,
-                        shape = RoundedCornerShape(8.dp),
-                        color = Color(0xEE072433),
-                        border = BorderStroke(1.dp, AccentCyan),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        ) {
-                            Icon(Icons.Default.Mic, null, tint = AccentCyan, modifier = Modifier.size(13.dp))
-                            Text(
-                                text = "Listening...",
-                                color = AccentCyan,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                            )
-                        }
-                    }
-                }
-
-                activeSabreToast?.let { msg ->
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = Color(0xEE0B1D16),
-                        border = BorderStroke(1.dp, AccentGreen.copy(alpha = 0.8f)),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        ) {
-                            Icon(Icons.Default.CheckCircle, null, tint = AccentGreen, modifier = Modifier.size(12.dp))
-                            Text(
-                                text = msg,
-                                color = AccentGreen,
-                                fontSize = 9.5.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                }
-
-                val readyUpd = updateState as? UpdateState.ReadyToInstall
-                if (readyUpd != null && activeSabreToast == null) {
-                    Surface(
-                        onClick = onInstallUpdate,
-                        shape = RoundedCornerShape(8.dp),
-                        color = Color(0xEE071E26),
-                        border = BorderStroke(1.1.dp, AccentCyan),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        ) {
-                            Icon(Icons.Default.SystemUpdate, null, tint = AccentCyan, modifier = Modifier.size(13.dp))
-                            Text(
-                                text = readyUpd.release.tagName,
-                                color = AccentCyan,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Zone 4: Icon-Only 2x3 Tactical Control Dock (zero text labels, generous touch targets)
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                HorizontalDivider(color = PanelBorder.copy(alpha = 0.7f))
-                val btnH = if (dense) 27.dp else 30.dp
-                val iconSz = if (dense) 15.dp else 17.dp
-                val voiceAwaiting = voiceState.mode == VoiceListenMode.AWAITING_COMMAND
-                val voiceStandby = voiceState.mode == VoiceListenMode.WAKE_STANDBY
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    if (sabreEnabled) {
-                        RailDockIconTile(
-                            onClick = onOpenReport,
-                            heightDp = btnH,
-                            active = sabreState.isConnected && sabreState.lastError == null,
-                            accent = Color(0xFFF97316),
-                            badgeDotColor = when {
-                                sabreState.lastError != null -> AccentAmber
-                                sabreState.isConnected -> AccentGreen
-                                else -> null
-                            },
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Campaign,
-                                contentDescription = "Report via WzSabre",
-                                tint = if (sabreState.isInstalled) Color(0xFFF97316) else TextMuted,
-                                modifier = Modifier.size(iconSz),
-                            )
-                        }
-                    }
-                    RailDockIconTile(
-                        onClick = onTriggerVoice,
-                        heightDp = btnH,
-                        active = voiceAwaiting || voiceStandby,
-                        accent = if (voiceAwaiting) AccentCyan else AccentGreen,
-                        badgeDotColor = if (voiceStandby && !voiceAwaiting) AccentGreen else null,
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Mic,
-                            contentDescription = "Voice Command",
-                            tint = when {
-                                voiceAwaiting -> AccentCyan
-                                voiceStandby -> AccentGreen
-                                else -> TextPrimary
-                            },
-                            modifier = Modifier.size(iconSz),
-                        )
-                    }
-                    RailDockIconTile(
-                        onClick = onToggleMute,
-                        heightDp = btnH,
-                        active = state.audioMuted,
-                        accent = AccentAmber,
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Icon(
-                            imageVector = if (state.audioMuted) {
-                                Icons.AutoMirrored.Filled.VolumeOff
-                            } else {
-                                Icons.AutoMirrored.Filled.VolumeUp
-                            },
-                            contentDescription = "Mute",
-                            tint = if (state.audioMuted) AccentAmber else TextPrimary,
-                            modifier = Modifier.size(iconSz),
-                        )
-                    }
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    RailDockIconTile(
-                        onClick = onToggleRally,
-                        heightDp = btnH,
-                        active = rallyEnabled,
-                        accent = AccentAmber,
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Route,
-                            contentDescription = "Rally Co-Pilot",
-                            tint = if (rallyEnabled) AccentAmber else TextMuted,
-                            modifier = Modifier.size(iconSz),
-                        )
-                    }
-                    RailDockIconTile(
-                        onClick = onToggleTheme,
-                        heightDp = btnH,
-                        active = false,
-                        accent = AccentCyan,
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Icon(
-                            imageVector = if (state.darkTheme) Icons.Default.LightMode else Icons.Default.DarkMode,
-                            contentDescription = "Theme",
-                            tint = TextPrimary,
-                            modifier = Modifier.size(iconSz),
-                        )
-                    }
-                    RailDockIconTile(
-                        onClick = onOpenSettings,
-                        heightDp = btnH,
-                        active = false,
-                        accent = AccentCyan,
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Settings,
-                            contentDescription = "Settings Studio",
-                            tint = AccentCyan,
-                            modifier = Modifier.size(iconSz),
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun RailDockIconTile(
-    onClick: () -> Unit,
-    heightDp: Dp,
-    active: Boolean,
-    accent: Color,
-    badgeDotColor: Color? = null,
-    modifier: Modifier = Modifier,
-    content: @Composable () -> Unit,
-) {
-    Surface(
-        onClick = onClick,
-        shape = RoundedCornerShape(8.dp),
-        color = if (active) accent.copy(alpha = 0.16f) else Color(0x990E1726),
-        border = BorderStroke(
-            width = if (active) 1.dp else 0.8.dp,
-            color = if (active) accent.copy(alpha = 0.8f) else PanelBorder.copy(alpha = 0.85f),
-        ),
-        modifier = modifier.height(heightDp),
-    ) {
-        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            content()
-            if (badgeDotColor != null) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(top = 3.dp, end = 4.dp)
-                        .size(5.dp)
-                        .clip(CircleShape)
-                        .background(badgeDotColor),
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun CompactPslSign(
-    limitValue: Int?,
-    dense: Boolean,
-    speedLimitSource: SpeedLimitSource = SpeedLimitSource.NONE,
-) {
-    val boxW = if (dense) 44.dp else 50.dp
-    val boxH = if (dense) 38.dp else 44.dp
-    if (limitValue == null) {
-        Box(
-            modifier = Modifier
-                .width(boxW)
-                .height(boxH)
-                .clip(RoundedCornerShape(7.dp))
-                .background(Color(0xFF0A101C))
-                .border(1.dp, PanelBorder, RoundedCornerShape(7.dp)),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                text = "--",
-                color = TextMuted.copy(alpha = 0.65f),
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace,
-            )
-        }
-        return
-    }
-
-    val (outerRingColor, sourceTag, sourceTagColor) = when (speedLimitSource) {
-        SpeedLimitSource.OCR_FRESH -> Triple(AccentGreen, "OCR", Color(0xFF15803D))
-        SpeedLimitSource.MAP_FRESH -> Triple(AccentYellow, "MAP", Color(0xFFA16207))
-        SpeedLimitSource.STALE -> Triple(AccentRed, "OLD", Color(0xFFB91C1C))
-        SpeedLimitSource.NONE -> Triple(Color(0xFF334155), null, Color(0xFF0F172A))
-    }
-    Box(
-        modifier = Modifier
-            .width(boxW)
-            .height(boxH)
-            .clip(RoundedCornerShape(8.dp))
-            .background(Color(0xFFF8FAFC))
-            .border(
-                width = if (speedLimitSource == SpeedLimitSource.NONE) 1.5.dp else 2.5.dp,
-                color = outerRingColor,
-                shape = RoundedCornerShape(8.dp),
-            )
-            .padding(2.5.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .clip(RoundedCornerShape(5.dp))
-                .border(1.2.dp, Color(0xFF0F172A), RoundedCornerShape(5.dp)),
-            contentAlignment = Alignment.Center,
-        ) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                if (sourceTag != null) {
-                    Text(
-                        text = sourceTag,
-                        color = sourceTagColor,
-                        fontSize = 6.5.sp,
-                        fontWeight = FontWeight.Black,
-                        letterSpacing = 0.5.sp,
-                        lineHeight = 7.sp,
-                    )
-                }
-                Text(
-                    text = "$limitValue",
-                    color = Color(0xFF020617),
-                    fontSize = if (sourceTag != null) (if (dense) 15.sp else 18.sp) else (if (dense) 18.sp else 21.sp),
-                    fontWeight = FontWeight.Black,
-                    fontFamily = FontFamily.Monospace,
-                    lineHeight = if (sourceTag != null) (if (dense) 16.sp else 19.sp) else (if (dense) 19.sp else 22.sp),
-                    maxLines = 1,
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun RailVisionAssistPill(
-    vision: TboxVisionSnapshot,
-    speedMph: Double,
-) {
-    val badge: Triple<String, Color, androidx.compose.ui.graphics.vector.ImageVector>? = when {
-        vision.emergencyVehicle -> Triple("EMERGENCY", AccentRed, Icons.Default.WarningAmber)
-        vision.roadHazard -> Triple(vision.hazardLabel.ifBlank { "HAZARD" }, Color(0xFFF97316), Icons.Default.WarningAmber)
-        vision.workZone -> Triple(
-            if (vision.signSpeedLimitMph > 0) "WORK ZONE · ${vision.signSpeedLimitMph}" else "WORK ZONE",
-            Color(0xFFF97316),
-            Icons.Default.WarningAmber,
-        )
-        vision.stopSign && speedMph < 45.0 -> Triple("STOP SIGN", AccentRed, Icons.Default.Traffic)
-        vision.trafficLight != TrafficLightState.NONE && speedMph < 55.0 -> when (vision.trafficLight) {
-            TrafficLightState.RED -> Triple("RED LIGHT", AccentRed, Icons.Default.Traffic)
-            TrafficLightState.YELLOW -> Triple("YELLOW", Color(0xFFFACC15), Icons.Default.Traffic)
-            TrafficLightState.GREEN -> Triple("GREEN", AccentGreen, Icons.Default.Traffic)
-            TrafficLightState.NONE -> null
-        }
-        vision.signSpeedLimitMph > 0 -> Triple("SIGN ${vision.signSpeedLimitMph} MPH", AccentCyan, Icons.Default.Sensors)
-        else -> null
-    }
-    if (badge == null) return
-    val (label, accent, icon) = badge
-
-    Surface(
-        shape = RoundedCornerShape(8.dp),
-        color = accent.copy(alpha = 0.16f),
-        border = BorderStroke(1.2.dp, accent.copy(alpha = 0.85f)),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 7.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = label,
-                tint = accent,
-                modifier = Modifier.size(14.dp),
-            )
-            Text(
-                text = label,
-                color = accent,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Black,
-                letterSpacing = 0.4.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            Text(
-                text = "NPU",
-                color = TextMuted,
-                fontSize = 8.5.sp,
-                fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace,
             )
         }
     }
@@ -2160,489 +1548,7 @@ private fun RailLeadAssistAlertCard(
     }
 }
 
-@Composable
-private fun RailBogeyCard(
-    bogey: RadarBogey,
-    extraCount: Int,
-    onMuteRd: () -> Unit,
-    onLockoutRd: () -> Unit,
-) {
-    val accent = when {
-        bogey.muted -> TextMuted
-        bogey.band == RadarBand.LASER || bogey.band == RadarBand.KA || bogey.band == RadarBand.KA_POP -> AccentRed
-        bogey.band == RadarBand.K || bogey.band == RadarBand.MRCD || bogey.band == RadarBand.MRCT -> AccentAmber
-        else -> AccentCyan
-    }
-    val dirIcon = when (bogey.direction) {
-        RadarDirection.FRONT -> Icons.Default.ArrowUpward
-        RadarDirection.SIDE -> Icons.Default.SwapHoriz
-        RadarDirection.REAR -> Icons.Default.ArrowDownward
-        RadarDirection.UNKNOWN -> Icons.Default.Radar
-    }
-
-    Surface(
-        shape = RoundedCornerShape(9.dp),
-        color = Color(0xEE111827),
-        border = BorderStroke(1.3.dp, accent),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp),
-            verticalArrangement = Arrangement.spacedBy(5.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(3.dp),
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Icon(
-                        imageVector = dirIcon,
-                        contentDescription = bogey.direction.name,
-                        tint = accent,
-                        modifier = Modifier.size(14.dp),
-                    )
-                    Text(
-                        text = TacticalRailFormatter.formatCompactBogey(bogey),
-                        color = accent,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Black,
-                        fontFamily = FontFamily.Monospace,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (extraCount > 0) {
-                        Text(
-                            text = "+$extraCount",
-                            color = AccentAmber,
-                            fontSize = 9.5.sp,
-                            fontWeight = FontWeight.Black,
-                            fontFamily = FontFamily.Monospace,
-                        )
-                    }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Box(
-                        modifier = Modifier
-                            .size(width = 24.dp, height = 22.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(if (bogey.muted) AccentAmber.copy(alpha = 0.22f) else Color(0x991E293B))
-                            .border(0.8.dp, if (bogey.muted) AccentAmber else PanelBorder, RoundedCornerShape(6.dp))
-                            .clickable(onClick = onMuteRd),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            Icons.AutoMirrored.Filled.VolumeOff,
-                            contentDescription = "Mute Detector",
-                            tint = if (bogey.muted) AccentAmber else TextPrimary,
-                            modifier = Modifier.size(13.dp),
-                        )
-                    }
-                    if (bogey.band != RadarBand.LASER) {
-                        Box(
-                            modifier = Modifier
-                                .size(width = 24.dp, height = 22.dp)
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(if (bogey.lockedOut) AccentAmber.copy(alpha = 0.28f) else Color(0x991E293B))
-                                .border(0.8.dp, AccentAmber.copy(alpha = 0.75f), RoundedCornerShape(6.dp))
-                                .clickable(onClick = onLockoutRd),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                Icons.Default.Lock,
-                                contentDescription = "Lockout Signal",
-                                tint = AccentAmber,
-                                modifier = Modifier.size(12.dp),
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Subtle filter/mute badge on Tactical Rail card so driver always sees BSD / Signal K / Auto-Mute reason
-            bogey.muteBadgeLabel?.let { badge ->
-                Text(
-                    text = bogey.muteDetail?.take(26) ?: badge,
-                    color = if (bogey.muted) AccentCyan else AccentAmber,
-                    fontSize = 9.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = FontFamily.Monospace,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-
-            // Full-width 8-segment hardware signal bar
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                for (i in 0 until 8) {
-                    val filled = i < bogey.signalStrength
-                    val segColor = when {
-                        !filled -> Color(0xFF1E293B)
-                        i >= 6 -> AccentRed
-                        i >= 3 -> AccentAmber
-                        else -> AccentGreen
-                    }
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(5.dp)
-                            .clip(RoundedCornerShape(2.dp))
-                            .background(segColor),
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun RailNavCard(
-    nav: ActiveNavigationState,
-    unitMetric: Boolean,
-    onCancel: () -> Unit,
-) {
-    if (nav.isRouting) {
-        Surface(
-            shape = RoundedCornerShape(9.dp),
-            color = Color(0xEE071A26),
-            border = BorderStroke(1.1.dp, AccentCyan),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 7.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Icon(Icons.Default.Navigation, null, tint = AccentCyan, modifier = Modifier.size(15.dp))
-                Text(
-                    text = "Routing...",
-                    color = TextPrimary,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                )
-            }
-        }
-        return
-    }
-
-    val errMsg = nav.errorMessage
-    if (errMsg != null && !nav.isActive) {
-        Surface(
-            shape = RoundedCornerShape(9.dp),
-            color = Color(0xEE220C0E),
-            border = BorderStroke(1.dp, AccentRed),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                Icon(Icons.Default.WarningAmber, null, tint = AccentRed, modifier = Modifier.size(14.dp))
-                Text(
-                    text = errMsg,
-                    color = AccentRed,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                IconButton(onClick = onCancel, modifier = Modifier.size(20.dp)) {
-                    Icon(Icons.Default.Close, "Dismiss", tint = TextMuted, modifier = Modifier.size(13.dp))
-                }
-            }
-        }
-        return
-    }
-
-    val step = nav.currentStep ?: return
-    val distText = NavigationGuidanceEngine.formatDisplayDistance(nav.distanceToManeuverMeters, unitMetric)
-    val remDistText = NavigationGuidanceEngine.formatDisplayDistance(nav.remainingRouteMeters, unitMetric)
-    val remTimeText = TacticalRailFormatter.formatCompactDuration(nav.remainingDurationSeconds)
-    val etaText = TacticalRailFormatter.formatCompactEta(nav.etaEpochMs)
-    val roadLabel = TacticalRailFormatter.formatCompactRoad(step.roadName, step.instruction)
-
-    Surface(
-        shape = RoundedCornerShape(9.dp),
-        color = Color(0xEE081523),
-        border = BorderStroke(1.2.dp, if (nav.offRoute) AccentAmber else AccentCyan),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp),
-            verticalArrangement = Arrangement.spacedBy(3.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(26.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(AccentCyan.copy(alpha = 0.18f))
-                        .border(1.dp, AccentCyan.copy(alpha = 0.65f), RoundedCornerShape(6.dp)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = maneuverIconFor(step.maneuver),
-                        contentDescription = step.instruction,
-                        tint = AccentCyan,
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
-
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Text(
-                        text = distText,
-                        color = AccentCyan,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Black,
-                        maxLines = 1,
-                    )
-                    if (nav.offRoute) {
-                        Icon(
-                            imageVector = Icons.Default.Refresh,
-                            contentDescription = "Rerouting",
-                            tint = AccentAmber,
-                            modifier = Modifier.size(13.dp),
-                        )
-                    }
-                }
-
-                IconButton(onClick = onCancel, modifier = Modifier.size(22.dp)) {
-                    Icon(Icons.Default.Close, "End Navigation", tint = TextMuted, modifier = Modifier.size(14.dp))
-                }
-            }
-
-            if (roadLabel.isNotBlank()) {
-                Text(
-                    text = roadLabel,
-                    color = TextPrimary,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-
-            // Compact trip footer: remaining time (+live traffic delay if >=2m) / distance + [Flag] ETA
-            val delayMin = (nav.trafficDelaySeconds / 60.0).roundToInt()
-            val tripColor = when {
-                delayMin >= 10 -> AccentRed
-                delayMin >= 3 -> AccentAmber
-                else -> AccentGreen
-            }
-            val delaySuffix = if (delayMin >= 2) " +${delayMin}m" else ""
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    text = "$remTimeText$delaySuffix · $remDistText",
-                    color = tripColor,
-                    fontSize = 9.5.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = FontFamily.Monospace,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                if (etaText.isNotBlank()) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Flag,
-                            contentDescription = "ETA",
-                            tint = TextMuted,
-                            modifier = Modifier.size(10.dp),
-                        )
-                        Text(
-                            text = etaText,
-                            color = TextMuted,
-                            fontSize = 9.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = FontFamily.Monospace,
-                            maxLines = 1,
-                        )
-                    }
-                }
-            }
-
-            // Show upcoming next turn preview only when approaching the current maneuver (< 1 mile)
-            val next = nav.nextStep
-            if (next != null && nav.distanceToManeuverMeters < 1_600.0) {
-                val nextRoad = TacticalRailFormatter.formatCompactRoad(next.roadName, next.instruction)
-                if (nextRoad.isNotBlank()) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Icon(
-                            imageVector = maneuverIconFor(next.maneuver),
-                            contentDescription = next.instruction,
-                            tint = TextMuted,
-                            modifier = Modifier.size(11.dp),
-                        )
-                        Text(
-                            text = nextRoad,
-                            color = TextMuted,
-                            fontSize = 9.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun RailThreatCard(
-    threat: MapThreat,
-    unitMetric: Boolean,
-    onAcknowledge: () -> Unit,
-    onConfirm: (() -> Unit)? = null,
-    onDiscard: (() -> Unit)? = null,
-) {
-    val accent = when (threat.severity) {
-        ThreatSeverity.CRITICAL -> AccentRed
-        ThreatSeverity.HIGH -> Color(0xFFF97316)
-        ThreatSeverity.MEDIUM -> Color(0xFFFACC15)
-        ThreatSeverity.ADVISORY -> AccentCyan
-    }
-    val distText = if (threat.distanceMeters > 0.0) {
-        NavigationGuidanceEngine.formatDisplayDistance(threat.distanceMeters, unitMetric)
-    } else ""
-    val metaText = TacticalRailFormatter.formatCompactThreatMeta(threat)
-
-    Surface(
-        shape = RoundedCornerShape(9.dp),
-        color = Color(0xE00D1422),
-        border = BorderStroke(1.dp, if (threat.muted) PanelBorder else accent.copy(alpha = 0.75f)),
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onAcknowledge),
-    ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp),
-            verticalArrangement = Arrangement.spacedBy(3.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                Icon(
-                    imageVector = threatIconFor(threat.kind),
-                    contentDescription = threat.kind.name,
-                    tint = if (threat.muted) TextMuted else accent,
-                    modifier = Modifier.size(15.dp),
-                )
-                Text(
-                    text = TacticalRailFormatter.formatCompactThreatTitle(threat),
-                    color = if (threat.muted) TextMuted else TextPrimary,
-                    fontSize = 10.5.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                if (distText.isNotBlank()) {
-                    Text(
-                        text = distText,
-                        color = if (threat.muted) TextMuted else accent,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Black,
-                        fontFamily = FontFamily.Monospace,
-                        maxLines = 1,
-                    )
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                        for (i in 1..5) {
-                            Box(
-                                modifier = Modifier
-                                    .size(4.dp)
-                                    .clip(CircleShape)
-                                    .background(if (i <= threat.severityDots) accent else Color(0xFF1E293B)),
-                            )
-                        }
-                    }
-                    if (metaText.isNotBlank()) {
-                        Text(
-                            text = metaText,
-                            color = TextMuted,
-                            fontSize = 8.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-
-                if (onConfirm != null && onDiscard != null) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Box(
-                            modifier = Modifier
-                                .size(width = 26.dp, height = 22.dp)
-                                .clip(RoundedCornerShape(5.dp))
-                                .background(AccentGreen.copy(alpha = 0.18f))
-                                .border(0.8.dp, AccentGreen.copy(alpha = 0.75f), RoundedCornerShape(5.dp))
-                                .clickable(onClick = onConfirm),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(Icons.Default.ThumbUp, "Still there", tint = AccentGreen, modifier = Modifier.size(12.dp))
-                        }
-                        Box(
-                            modifier = Modifier
-                                .size(width = 26.dp, height = 22.dp)
-                                .clip(RoundedCornerShape(5.dp))
-                                .background(AccentRed.copy(alpha = 0.18f))
-                                .border(0.8.dp, AccentRed.copy(alpha = 0.75f), RoundedCornerShape(5.dp))
-                                .clickable(onClick = onDiscard),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(Icons.Default.ThumbDown, "Not there", tint = AccentRed, modifier = Modifier.size(12.dp))
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-private fun threatIconFor(kind: ThreatKind) = when (kind) {
+internal fun threatIconFor(kind: ThreatKind) = when (kind) {
     ThreatKind.POLICE -> Icons.Default.LocalPolice
     ThreatKind.CAMERA, ThreatKind.ALPR -> Icons.Default.PhotoCamera
     ThreatKind.AIRCRAFT -> Icons.Default.Flight
@@ -2997,7 +1903,7 @@ private fun TurnByTurnBanner(
  * current vehicle speed relative to each corner's target entry speed.
  */
 @Composable
-private fun RallyTurnArrowStrip(
+internal fun RallyTurnArrowStrip(
     rally: RallyCopilotState,
     currentSpeedMph: Double,
     compact: Boolean,
@@ -3218,7 +2124,7 @@ private fun NavigationSearchDialog(
     }
 }
 
-private fun maneuverIconFor(m: NavManeuverType) = when (m) {
+internal fun maneuverIconFor(m: NavManeuverType) = when (m) {
     NavManeuverType.LEFT -> Icons.Default.TurnLeft
     NavManeuverType.SHARP_LEFT -> Icons.Default.TurnSharpLeft
     NavManeuverType.SLIGHT_LEFT -> Icons.Default.TurnSlightLeft
@@ -3259,9 +2165,9 @@ private fun RightMapControlStrip(
     onCycleArMode: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val btnSize = if (compact) 33.dp else 37.dp
-    val iconSize = if (compact) 17.dp else 19.dp
-    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 6.dp)) {
+    val btnSize = if (compact) 33.dp else 36.dp
+    val iconSize = if (compact) 17.dp else 18.dp
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 5.dp)) {
         SmallMapButton(
             onClick = onCycleArMode,
             highlight = arActive || arConnected,
@@ -3340,11 +2246,12 @@ private fun RightMapControlStrip(
 }
 
 @Composable
-private fun SmallMapButton(
+internal fun SmallMapButton(
     onClick: () -> Unit,
     highlight: Boolean = false,
     accent: Color = AccentCyan,
-    sizeDp: androidx.compose.ui.unit.Dp = 38.dp,
+    sizeDp: androidx.compose.ui.unit.Dp = 36.dp,
+    badgeDotColor: Color? = null,
     content: @Composable () -> Unit,
 ) {
     Surface(
@@ -3354,12 +2261,24 @@ private fun SmallMapButton(
         color = PanelBg,
         border = BorderStroke(1.dp, if (highlight) accent else PanelBorder),
     ) {
-        Box(contentAlignment = Alignment.Center) { content() }
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            content()
+            if (badgeDotColor != null) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 3.dp, end = 3.dp)
+                        .size(5.5.dp)
+                        .clip(CircleShape)
+                        .background(badgeDotColor),
+                )
+            }
+        }
     }
 }
 
 @Composable
-private fun GpsHealthDot(health: GpsHealthState, sizeDp: Dp = 10.dp) {
+internal fun GpsHealthDot(health: GpsHealthState, sizeDp: Dp = 10.dp) {
     val color = when (health) {
         GpsHealthState.RACEBOX_LOCK -> AccentCyan
         GpsHealthState.SYSTEM_LOCK -> AccentGreen
@@ -3449,7 +2368,7 @@ private fun PslSignCard(
     }
 }
 
-private fun formatGpsBadge(state: EngineState): String {
+internal fun formatGpsBadge(state: EngineState): String {
     val hz = state.gpsRateHz.roundToInt()
     return when (state.health) {
         GpsHealthState.RACEBOX_LOCK -> if (hz >= 2) "RB ${hz}Hz" else "RB LOCK"
