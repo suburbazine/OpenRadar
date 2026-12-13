@@ -1185,7 +1185,7 @@ class RadarEngineController(private val appContext: Context) {
 
     fun setArCameraLens(lens: ArCameraLens) {
         updateSettings { it.copy(commaAr = it.commaAr.copy(cameraLens = lens)) }
-        refreshArModeAndLens()
+        refreshArModeAndLens(userRequestedLens = true)
     }
 
     fun testCommaArConnection() {
@@ -1202,7 +1202,10 @@ class RadarEngineController(private val appContext: Context) {
         }
     }
 
-    private fun refreshArModeAndLens(nowMs: Long = System.currentTimeMillis()) {
+    private fun refreshArModeAndLens(
+        nowMs: Long = System.currentTimeMillis(),
+        userRequestedLens: Boolean = false,
+    ) {
         val cfg = settings.value.commaAr
         val nav = _navigationState.value
         val mode = arModeArbiter.effectiveDisplayMode(
@@ -1223,7 +1226,7 @@ class RadarEngineController(private val appContext: Context) {
             navState = nav,
             currentCameraName = commaArState.value.activeCamera,
         )
-        commaArClient.setCamera(desiredCam)
+        commaArClient.setCamera(desiredCam, userRequested = userRequestedLens)
     }
 
     // =========================================================================

@@ -151,7 +151,10 @@ class CommaArClient(
     private var fpsWindowStartMs: Long = 0L
     private var fpsFrameCount: Int = 0
     private var currentFps: Float = 0f
-    private var hevcFailedOnDevice: Boolean = false
+    @Volatile private var hevcEverSucceeded: Boolean = false
+    @Volatile private var consecutiveHevcConfigFailures: Int = 0
+    @Volatile private var hevcUnsupportedOnDevice: Boolean = false
+    @Volatile private var lastRecoveryKeyframeReqMs: Long = 0L
 
     fun configure(settings: CommaArSettings, shouldRun: Boolean) {
         val prev = currentSettings
@@ -235,17 +238,24 @@ class CommaArClient(
      * Sends `set_camera` immediately over the active WebSocket; the server bursts the cached
      * IDR GOP for <50 ms lens switching.
      */
-    fun setCamera(cameraName: String) {
+    fun setCamera(cameraName: String, userRequested: Boolean = false) {
         val normalized = when (cameraName.trim().lowercase()) {
             "narrow", "road", "fcam" -> "narrow"
             "qcam" -> "qcam"
             else -> "wide"
         }
-        val effective = if (hevcFailedOnDevice && normalized != "qcam") "qcam" else normalized
+        if (userRequested) {
+            consecutiveHevcConfigFailures = 0
+            if (hevcEverSucceeded) {
+                hevcUnsupportedOnDevice = false
+            }
+        }
+        val effective = if (hevcUnsupportedOnDevice && normalized != "qcam") "qcam" else normalized
         desiredCamera = effective
 
         val ws = activeWebSocket
-        if (ws != null && wsConnected.get() && activeServerCamera != effective) {
+        val forceResend = userRequested && (mediaCodec == null || awaitingKeyframe)
+        if (ws != null && wsConnected.get() && (activeServerCamera != effective || forceResend)) {
             activeServerCamera = effective
             val sent = runCatching {
                 ws.send("""{"cmd":"set_camera","cam":"$effective"}""")
@@ -266,8 +276,8 @@ class CommaArClient(
      * Passing `null` releases the hardware `MediaCodec` while keeping the WebSocket telemetry alive.
      */
     fun attachSurface(surface: Surface?) {
-        decoderExecutor.execute {
-            if (outputSurface === surface) return@execute
+        val future = decoderExecutor.submit {
+            if (outputSurface === surface) return@submit
             outputSurface = surface
             if (surface == null || !surface.isValid) {
                 releaseCodecLocked()
@@ -287,6 +297,11 @@ class CommaArClient(
                     runCatching { ws.send("""{"cmd":"set_camera","cam":"$cam"}""") }
                 }
             }
+        }
+        // On Surface detach (e.g., TextureView destroyed during mode switch), wait briefly so
+        // MediaCodec stops before the underlying SurfaceTexture is freed (prevents OMX NO_INIT -19).
+        if (surface == null) {
+            runCatching { future.get(120, TimeUnit.MILLISECONDS) }
         }
     }
 
@@ -772,9 +787,13 @@ class CommaArClient(
             Log.w(TAG, "MediaCodec decode error (${hdr.codecName} ${hdr.width}x${hdr.height}): ${err.message}")
             releaseCodecLocked()
             awaitingKeyframe = true
-            if (mime == MediaFormat.MIMETYPE_VIDEO_HEVC && !hevcFailedOnDevice) {
-                hevcFailedOnDevice = true
-                setCamera(ArCameraLens.QCAM.wireName)
+            // Transient runtime decode errors (e.g. Surface transition or frame drop) must NEVER
+            // permanently blacklist HEVC; request a fresh IDR burst on the active camera instead.
+            val nowElapsed = SystemClock.elapsedRealtime()
+            val ws = activeWebSocket
+            if (ws != null && wsConnected.get() && (nowElapsed - lastRecoveryKeyframeReqMs) >= 1_500L) {
+                lastRecoveryKeyframeReqMs = nowElapsed
+                runCatching { ws.send("""{"cmd":"set_camera","cam":"$desiredCamera"}""") }
             }
         }
     }
@@ -933,6 +952,9 @@ class CommaArClient(
 
     private fun reconfigureCodecLocked(mime: String, width: Int, height: Int, surface: Surface?): Boolean {
         releaseCodecLocked()
+        if (surface != null && !surface.isValid) {
+            return false
+        }
         return try {
             val codec = MediaCodec.createDecoderByType(mime)
             val format = MediaFormat.createVideoFormat(mime, width, height)
@@ -952,14 +974,23 @@ class CommaArClient(
             configuredWidth = width
             configuredHeight = height
             configuredSurface = surface
+            if (mime == MediaFormat.MIMETYPE_VIDEO_HEVC) {
+                hevcEverSucceeded = true
+                consecutiveHevcConfigFailures = 0
+                hevcUnsupportedOnDevice = false
+            }
             true
         } catch (err: Exception) {
             Log.w(TAG, "Failed to configure MediaCodec ($mime ${width}x$height): ${err.message}")
             releaseCodecLocked()
-            if (mime == MediaFormat.MIMETYPE_VIDEO_HEVC && !hevcFailedOnDevice) {
-                hevcFailedOnDevice = true
-                _state.update { it.copy(lastError = "HEVC unsupported on T-Box; falling back to Qcam H.264") }
-                setCamera(ArCameraLens.QCAM.wireName)
+            val surfaceHealthy = surface == null || surface.isValid
+            if (mime == MediaFormat.MIMETYPE_VIDEO_HEVC && !hevcEverSucceeded && surfaceHealthy) {
+                consecutiveHevcConfigFailures++
+                if (consecutiveHevcConfigFailures >= 3 && !hevcUnsupportedOnDevice) {
+                    hevcUnsupportedOnDevice = true
+                    _state.update { it.copy(lastError = "HEVC unsupported on device; falling back to Qcam H.264") }
+                    setCamera(ArCameraLens.QCAM.wireName)
+                }
             } else {
                 _state.update { it.copy(lastError = "Video decoder error: ${err.message}") }
             }
