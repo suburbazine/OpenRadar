@@ -580,12 +580,21 @@ fun CommaArCameraSurface(
                 val plotAllowed = arSettings.visionEntityPathPlotEnabled && thermalState.pathPlotAllowed
                 for (ent in multiEntityState.entities) {
                     if (!ent.confirmed && ent.conf < 0.44f) continue
+                    // Only skip entity box when THIS specific entity matches a drawn primary Comma lead bracket;
+                    // adjacent-lane & farther 32-track radar-anchored vehicles MUST render their own brackets!
+                    val isDrawnPrimaryLead = arSettings.showLeadBrackets && scene.leads.isNotEmpty() && (
+                        ent.radarLeadIndex in 0..1 ||
+                            scene.leads.any { ld ->
+                                kotlin.math.abs(ld.dRel - ent.xFwdM) <= 3.0 &&
+                                    kotlin.math.abs((-ld.yRel) - ent.yRightM) <= 1.35
+                            }
+                        )
                     drawTrackedEntityPathAndTag(
                         entity = ent,
                         camera = cameraModel,
                         viewport = viewport,
                         plotPath = plotAllowed && ent.confirmed,
-                        skipBoxIfRadarLead = arSettings.showLeadBrackets && ent.radarAnchored && scene.leads.isNotEmpty(),
+                        skipBoxIfRadarLead = isDrawnPrimaryLead,
                         pulse = pulsePhase,
                         scaleFactor = scaleFactor,
                         unitMetric = unitMetric,
@@ -1460,6 +1469,10 @@ private fun DrawScope.drawTrackedEntityPathAndTag(
     }
     val tag = if (entity.timeToIntersectSec != null && entity.threatLevel != TrackThreatLevel.CALM) {
         "${entity.intersectKind.shortLabel} ${String.format(Locale.US, "%.1fs", entity.timeToIntersectSec)}"
+    } else if (entity.radarOnly) {
+        "RDR $distLabel"
+    } else if (entity.radarAnchored) {
+        "${entity.kind.label} $distLabel · R"
     } else {
         "${entity.kind.label} $distLabel"
     }
@@ -1561,6 +1574,26 @@ private fun CommaArTopBar(
                         Text(
                             text = if (telem.hbaHigh) "HI" else "HBA",
                             color = if (telem.hbaHigh) Obsidian.Cyan else Obsidian.TextSecondary,
+                            fontSize = if (compact) 9.sp else 10.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                        )
+                    }
+                    if (telem.radarAvailable && telem.radarErrors.isEmpty()) {
+                        val rdrCount = telem.radarTracks.size
+                        Text(
+                            text = if (rdrCount > 0) "RDR:$rdrCount" else "RDR",
+                            color = Obsidian.Emerald,
+                            fontSize = if (compact) 9.sp else 10.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                        )
+                    } else if (telem.radarErrors.isNotEmpty()) {
+                        Text(
+                            text = "RDR!",
+                            color = Obsidian.Amber,
                             fontSize = if (compact) 9.sp else 10.sp,
                             fontWeight = FontWeight.ExtraBold,
                             fontFamily = FontFamily.Monospace,

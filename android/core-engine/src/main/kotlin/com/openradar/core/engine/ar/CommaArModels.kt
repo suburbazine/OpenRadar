@@ -11,6 +11,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import java.util.Locale
+import kotlin.math.abs
 
 @Serializable
 enum class ArDisplayMode {
@@ -162,6 +163,40 @@ data class CommaArLead(
 )
 
 /**
+ * Native millimeter-wave radar track exported by Comma AR Link v1 (`radarTracks` shim, up to 32 tracks at 20 Hz).
+ *
+ * Coordinate convention matches [CommaArLead] 1:1:
+ * - [dRel]: meters forward from front bumper
+ * - [yRel]: meters lateral **positive-LEFT** (negate to `yRight = -yRel` in OpenRadar car frame)
+ * - [vRel]: relative longitudinal velocity (m/s; negative = closing)
+ * - [vLead]: absolute longitudinal velocity (`vEgo + vRel`, m/s)
+ * - [aRel]: relative longitudinal acceleration (m/s²)
+ * - [yvRel]: lateral velocity **positive-LEFT** (negate to `vyRight = -yvRel`)
+ * - [leadIndex]: `0` (`leadOne`), `1` (`leadTwo`), or `-1` (adjacent / non-lead track)
+ */
+@Serializable
+data class CommaArRadarTrack(
+    val trackId: Int = -1,
+    val dRel: Double = 0.0,
+    val yRel: Double = 0.0,
+    val vRel: Double = 0.0,
+    val vLead: Double = 0.0,
+    val aRel: Double = 0.0,
+    val yvRel: Double = 0.0,
+    val leadIndex: Int = -1,
+) {
+    /** Lateral offset in OpenRadar car frame (meters positive-RIGHT). */
+    val yRightM: Double get() = -yRel
+
+    /** Lateral velocity in OpenRadar car frame (m/s positive-RIGHT). */
+    val vyRightMps: Double get() = -yvRel
+
+    /** Resolved absolute longitudinal speed (m/s), falling back to `vEgo + vRel` if `vLead` is zeroed. */
+    fun resolvedWorldSpeedMps(vEgoMps: Double): Double =
+        if (vLead.isFinite() && abs(vLead) > 1e-3) vLead else (vEgoMps + vRel)
+}
+
+/**
  * Real-time telemetry frame sent over WebSocket text messages in Comma AR Link v1.
  */
 @Serializable
@@ -198,9 +233,34 @@ data class CommaArTelemetry(
     val lanes: List<CommaArLane> = emptyList(),
     val edges: List<@Serializable(with = FlexibleCommaArLaneSerializer::class) CommaArLane> = emptyList(),
     val leads: List<CommaArLead> = emptyList(),
+    /** True when native vehicle millimeter-wave radar is configured/active with zero errors. */
+    val radarAvailable: Boolean = false,
+    /** Active flags from `RadarData.Error` (e.g. `canError`, `radarFault`, `radarUnavailableTemporary`). */
+    val radarErrors: List<String> = emptyList(),
+    /** Up to 32 nearest active native radar tracks sorted by `(dRel, |yRel|, trackId)` at 20 Hz. */
+    val radarTracks: List<CommaArRadarTrack> = emptyList(),
     /** Optional 3-axis Comma Four windshield IMU acceleration `[ax, ay, az]` in m/s² (`accelerometer.acceleration.v`). */
     val accelMps2: List<Double> = emptyList(),
-)
+) {
+    /**
+     * Returns finite-checked, in-bounds native radar tracks ONLY when hardware radar is available
+     * with zero active errors; returns an empty list on older C4 builds or radar faults.
+     */
+    fun activeRadarTracks(): List<CommaArRadarTrack> {
+        if (!radarAvailable || radarErrors.isNotEmpty() || radarTracks.isEmpty()) return emptyList()
+        return radarTracks.filter {
+            it.dRel.isFinite() &&
+                it.yRel.isFinite() &&
+                it.vRel.isFinite() &&
+                it.vLead.isFinite() &&
+                it.aRel.isFinite() &&
+                it.yvRel.isFinite() &&
+                it.dRel in 0.5..200.0 &&
+                abs(it.yRel) <= 40.0 &&
+                abs(it.vRel) <= 100.0
+        }
+    }
+}
 
 /**
  * Exact 28-byte little-endian binary header for Comma AR Link v1 video packets (`<4sBBBBHHIQI`).

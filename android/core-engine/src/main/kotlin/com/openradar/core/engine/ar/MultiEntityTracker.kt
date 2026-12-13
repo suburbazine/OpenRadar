@@ -54,6 +54,9 @@ data class RawEntityObservation(
     val y1: Float,
     val x2: Float,
     val y2: Float,
+    val radarTrackId: Int? = null,
+    val radarLeadIndex: Int = -1,
+    val radarOnly: Boolean = false,
 )
 
 data class TrackedEntityState(
@@ -76,6 +79,9 @@ data class TrackedEntityState(
     val y1: Float,
     val x2: Float,
     val y2: Float,
+    val radarTrackId: Int? = null,
+    val radarLeadIndex: Int = -1,
+    val radarOnly: Boolean = false,
 )
 
 data class PathIntersectAlert(
@@ -123,6 +129,9 @@ class MultiEntityTracker {
         val yRightM: Double,
         val radarAnchored: Boolean,
         val radarVxRelMps: Double?,
+        val radarVyRightMps: Double?,
+        val radarTrackId: Int?,
+        val radarLeadIndex: Int,
         val measVarX: Double,
         val measVarY: Double,
     )
@@ -141,6 +150,9 @@ class MultiEntityTracker {
         var y2: Float,
         var lastSeenMs: Long,
         var radarAnchored: Boolean = false,
+        var radarTrackId: Int? = null,
+        var radarLeadIndex: Int = -1,
+        var radarOnly: Boolean = false,
         var ageFrames: Int = 1,
         var missedFrames: Int = 0,
         var convergingStreak: Int = 0,
@@ -236,6 +248,16 @@ class MultiEntityTracker {
                 p[10] = ((1.0 - k) * p[10]).coerceAtLeast(0.08)
             }
         }
+
+        fun fuseRadarLateralVelocity(radarVyRight: Double) {
+            val varVy = 0.35
+            val s = p[15] + varVy
+            if (s > 1e-6) {
+                val k = p[15] / s
+                vy = (vy + k * (radarVyRight - vy)).coerceIn(-16.0, 16.0)
+                p[15] = ((1.0 - k) * p[15]).coerceAtLeast(0.06)
+            }
+        }
     }
 
     private val tracks = ArrayList<TrackState>()
@@ -283,6 +305,8 @@ class MultiEntityTracker {
         val camHeightM = telemetry?.camHeightM?.takeIf { it.isFinite() && it > 0.4 }
             ?: ArSceneBuilder.DEFAULT_CAM_HEIGHT_M
         val leads = telemetry?.leads.orEmpty().filter { it.prob >= 0.45 && it.dRel in 2.0..115.0 }
+        val activeRadarTracks = telemetry?.activeRadarTracks().orEmpty()
+        val claimedRadarTrackIds = HashSet<Int>()
         val (leftRoadEdgePts, rightRoadEdgePts) = extractRoadEdgeBounds(telemetry)
         val egoPathPts = extractEgoPathPoints(telemetry)
         val egoChangingLane = telemetry != null && (
@@ -297,7 +321,7 @@ class MultiEntityTracker {
             tr.predict(dtSec)
         }
 
-        // 2. Lift raw 2D detections into calibrated 3D car-frame measurements
+        // 2. Lift raw 2D detections into calibrated 3D car-frame measurements (anchored to native 32-track radar + leads)
         val projected = ArrayList<ProjectedObservation>(observations.size)
         for (obs in observations) {
             projectObservation3d(
@@ -306,34 +330,43 @@ class MultiEntityTracker {
                 camHeightM = camHeightM,
                 vEgoMps = safeVEgo,
                 leads = leads,
+                radarTracks = activeRadarTracks,
+                claimedRadarTrackIds = claimedRadarTrackIds,
                 leftRoadEdgePts = leftRoadEdgePts,
                 rightRoadEdgePts = rightRoadEdgePts,
                 viewportForCroppedInput = viewportForCroppedInput,
             )?.let { projected.add(it) }
         }
 
-        // 3. Greedy global-best association combining 3D Mahalanobis-like distance + 2D IoU
+        // 3. Greedy global-best association combining 3D Mahalanobis-like distance + 2D IoU + persistent radarTrackId
         val matchedTrackIds = HashSet<Int>()
         val matchedObsIdx = HashSet<Int>()
         data class PairScore(val trackIdx: Int, val obsIdx: Int, val cost: Double)
         val candidates = ArrayList<PairScore>()
         for (ti in tracks.indices) {
             val tr = tracks[ti]
+            val trHasBox = tr.x2 > tr.x1 + 0.005f && tr.y2 > tr.y1 + 0.005f
             for (oi in projected.indices) {
                 val po = projected[oi]
                 if (!tr.kind.isCompatibleWith(po.raw.kind)) continue
+                val sameRadarId = tr.radarTrackId != null && po.radarTrackId != null && tr.radarTrackId == po.radarTrackId
                 val dx = po.xFwdM - tr.x
                 val dy = po.yRightM - tr.y
                 val isTruckPair = tr.kind.isHeavyVehicle || po.raw.kind.isHeavyVehicle
                 val maxDx = if (isTruckPair) max(9.5, tr.x * 0.36) else max(5.5, tr.x * 0.28)
                 val maxDy = if (isTruckPair) max(2.5, tr.x * 0.12) else max(2.2, tr.x * 0.11)
-                if (abs(dx) > maxDx || abs(dy) > maxDy) continue
+                if (!sameRadarId && (abs(dx) > maxDx || abs(dy) > maxDy)) continue
                 val normDist = hypot(dx / maxDx, dy / maxDy)
-                val iou = boxIoU(tr.x1, tr.y1, tr.x2, tr.y2, po.raw.x1, po.raw.y1, po.raw.x2, po.raw.y2)
-                val ioMin = boxIoMin(tr.x1, tr.y1, tr.x2, tr.y2, po.raw.x1, po.raw.y1, po.raw.x2, po.raw.y2)
-                val overlapBonus = max(iou * 0.55, if (isTruckPair) ioMin * 0.42 else 0.0)
-                val cost = normDist - overlapBonus
-                if (cost <= 1.18) {
+                val overlapBonus = if (trHasBox) {
+                    val iou = boxIoU(tr.x1, tr.y1, tr.x2, tr.y2, po.raw.x1, po.raw.y1, po.raw.x2, po.raw.y2)
+                    val ioMin = boxIoMin(tr.x1, tr.y1, tr.x2, tr.y2, po.raw.x1, po.raw.y1, po.raw.x2, po.raw.y2)
+                    max(iou * 0.55, if (isTruckPair) ioMin * 0.42 else 0.0)
+                } else {
+                    0.0
+                }
+                val radarIdBonus = if (sameRadarId) 0.65 else 0.0
+                val cost = normDist - overlapBonus - radarIdBonus
+                if (sameRadarId || cost <= 1.18) {
                     candidates.add(PairScore(ti, oi, cost))
                 }
             }
@@ -345,11 +378,18 @@ class MultiEntityTracker {
             matchedTrackIds.add(tr.id)
             matchedObsIdx.add(c.obsIdx)
             val po = projected[c.obsIdx]
+            val prevHadBox = tr.x2 > tr.x1 + 0.005f && tr.y2 > tr.y1 + 0.005f
             tr.updatePosition(po.xFwdM, po.yRightM, po.measVarX, po.measVarY)
             if (po.radarAnchored && po.radarVxRelMps != null && po.radarVxRelMps.isFinite()) {
                 tr.fuseRadarVelocity(po.radarVxRelMps)
             }
+            if (po.radarAnchored && po.radarVyRightMps != null && po.radarVyRightMps.isFinite()) {
+                tr.fuseRadarLateralVelocity(po.radarVyRightMps)
+            }
             tr.radarAnchored = po.radarAnchored
+            tr.radarTrackId = po.radarTrackId ?: tr.radarTrackId.takeIf { po.radarAnchored }
+            tr.radarLeadIndex = po.radarLeadIndex
+            tr.radarOnly = false
             tr.conf = (tr.conf * 0.45f + po.raw.conf * 0.55f).coerceIn(0f, 1f)
 
             // Truck-sticky class promotion & hysteresis:
@@ -372,58 +412,43 @@ class MultiEntityTracker {
                 tr.carDowngradeStreak = 0
             }
 
-            // Smooth visual box gently; when a confirmed TRUCK/BUS matches a lower-bumper CAR sub-box
-            // (e.g. during alternating zoom or taillight-only frames), preserve the tall trailer roof top!
-            val clippedOrLowerSubBox = tr.kind.isHeavyVehicle &&
-                !po.raw.kind.isHeavyVehicle &&
-                po.raw.y1 > tr.y1 + 0.035f &&
-                abs(po.raw.y2 - tr.y2) <= 0.065f
-            val targetY1 = if (clippedOrLowerSubBox) {
-                val estTruckH = ((po.raw.x2 - po.raw.x1).coerceAtLeast(0.03f) * 2.15f).coerceIn(0.06f, 0.58f)
-                min(tr.y1, (po.raw.y2 - estTruckH).coerceAtLeast(0.04f))
-            } else if (po.raw.kind.isHeavyVehicle && po.raw.y1 < tr.y1) {
-                po.raw.y1
+            // Smooth visual box gently; snap cleanly when upgrading a former radar-only track to camera+radar.
+            if (!prevHadBox) {
+                tr.x1 = po.raw.x1
+                tr.y1 = po.raw.y1
+                tr.x2 = po.raw.x2
+                tr.y2 = po.raw.y2
             } else {
-                po.raw.y1
+                // When a confirmed TRUCK/BUS matches a lower-bumper CAR sub-box (e.g. during alternating
+                // zoom or taillight-only frames), preserve the tall trailer roof top!
+                val clippedOrLowerSubBox = tr.kind.isHeavyVehicle &&
+                    !po.raw.kind.isHeavyVehicle &&
+                    po.raw.y1 > tr.y1 + 0.035f &&
+                    abs(po.raw.y2 - tr.y2) <= 0.065f
+                val targetY1 = if (clippedOrLowerSubBox) {
+                    val estTruckH = ((po.raw.x2 - po.raw.x1).coerceAtLeast(0.03f) * 2.15f).coerceIn(0.06f, 0.58f)
+                    min(tr.y1, (po.raw.y2 - estTruckH).coerceAtLeast(0.04f))
+                } else {
+                    po.raw.y1
+                }
+                tr.x1 = tr.x1 * 0.35f + po.raw.x1 * 0.65f
+                tr.y1 = tr.y1 * 0.35f + targetY1 * 0.65f
+                tr.x2 = tr.x2 * 0.35f + po.raw.x2 * 0.65f
+                tr.y2 = tr.y2 * 0.35f + po.raw.y2 * 0.65f
             }
-            tr.x1 = tr.x1 * 0.35f + po.raw.x1 * 0.65f
-            tr.y1 = tr.y1 * 0.35f + targetY1 * 0.65f
-            tr.x2 = tr.x2 * 0.35f + po.raw.x2 * 0.65f
-            tr.y2 = tr.y2 * 0.35f + po.raw.y2 * 0.65f
 
-            // Update Frenet road-following lateral offset/velocity & depth-independent angular bearing rate
-            // (eliminates curve-induced phantom vy AND depth-settling fake cut-ins on newly spotted side-lane cars!)
-            val curRoadLat = po.yRightM - sampleEgoPathY(egoPathPts, po.xFwdM)
-            val curBearing = curRoadLat / po.xFwdM.coerceAtLeast(2.0)
-            val obsDtSec = ((nowMs - tr.lastSeenMs).coerceIn(80L, 1_500L)) / 1000.0
-            val instRoadVy = ((curRoadLat - tr.prevRoadLatM) / obsDtSec).coerceIn(-12.0, 12.0)
-            val instBetaRate = ((curBearing - tr.prevBearingRad) / obsDtSec).coerceIn(-2.0, 2.0)
-            if (tr.roadLatUpdates == 0) {
-                tr.roadLatVelMps = instRoadVy
-                tr.bearingRateRadPerSec = instBetaRate
-            } else {
-                tr.roadLatVelMps = tr.roadLatVelMps * 0.55 + instRoadVy * 0.45
-                tr.bearingRateRadPerSec = tr.bearingRateRadPerSec * 0.55 + instBetaRate * 0.45
-            }
-            // Track outer lateral watermark on the same side of ego path to verify genuine net inward travel
-            val sameSide = (curRoadLat >= 0.0 && tr.outerRoadLatM >= 0.0) || (curRoadLat <= 0.0 && tr.outerRoadLatM <= 0.0)
-            if (!sameSide || abs(curRoadLat) > abs(tr.outerRoadLatM)) {
-                tr.outerRoadLatM = curRoadLat
-            }
-            tr.prevRoadLatM = curRoadLat
-            tr.prevBearingRad = curBearing
-            tr.roadLatUpdates++
-
+            updateTrackFrenetKinematics(tr, po.xFwdM, po.yRightM, egoPathPts, nowMs)
             tr.ageFrames++
             tr.missedFrames = 0
             tr.lastSeenMs = nowMs
         }
 
-        // 4. Spawn new tracks for unmatched observations
+        // 4. Spawn new tracks for unmatched camera observations
         for (oi in projected.indices) {
             if (oi in matchedObsIdx) continue
             val po = projected[oi]
             val initVx = po.radarVxRelMps?.takeIf { it.isFinite() } ?: 0.0
+            val initVy = po.radarVyRightMps?.takeIf { it.isFinite() } ?: 0.0
             val initRoadLat = po.yRightM - sampleEgoPathY(egoPathPts, po.xFwdM)
             val initBearing = initRoadLat / po.xFwdM.coerceAtLeast(2.0)
             val newId = nextTrackId++
@@ -436,18 +461,125 @@ class MultiEntityTracker {
                     x = po.xFwdM,
                     y = po.yRightM,
                     vx = initVx,
-                    vy = 0.0,
+                    vy = initVy,
                     x1 = po.raw.x1,
                     y1 = po.raw.y1,
                     x2 = po.raw.x2,
                     y2 = po.raw.y2,
                     lastSeenMs = nowMs,
                     radarAnchored = po.radarAnchored,
+                    radarTrackId = po.radarTrackId,
+                    radarLeadIndex = po.radarLeadIndex,
+                    radarOnly = false,
                     outerRoadLatM = initRoadLat,
                     prevRoadLatM = initRoadLat,
                     prevBearingRad = initBearing,
                 ),
             )
+        }
+
+        // 4b. Fuse unclaimed native 32-track Mando radar targets (moving traffic & confirmed leads):
+        //     - Strictly rejects stationary guardrails/bridges/signposts (|vLead| < 3.5 m/s unless leadIndex in 0..1)
+        //     - Updates existing radar-only or temporarily dark/occluded camera tracks by persistent trackId or 3D gate
+        //     - Spawns clean radar-only vehicle tracks beyond night camera range (up to 120 m) & in adjacent lanes!
+        if (activeRadarTracks.isNotEmpty()) {
+            for (trk in activeRadarTracks) {
+                val rId = trk.trackId.takeIf { it >= 0 }
+                if (rId != null && rId in claimedRadarTrackIds) continue
+                if (trk.dRel < RADAR_ONLY_MIN_DIST_M || trk.dRel > RADAR_ONLY_MAX_DIST_M) continue
+
+                val yRight = trk.yRightM
+                val latFromPath = abs(yRight - sampleEgoPathY(egoPathPts, trk.dRel))
+                val isConfirmedLead = trk.leadIndex in 0..1
+                val worldSpeedX = abs(trk.resolvedWorldSpeedMps(safeVEgo))
+                if (!isConfirmedLead && (worldSpeedX < RADAR_ONLY_MIN_WORLD_SPEED_MPS || latFromPath > RADAR_ONLY_MAX_LAT_M)) {
+                    continue
+                }
+                if (!isConfirmedLead && safeVEgo >= ROAD_EDGE_FILTER_MIN_SPEED_MPS) {
+                    if (leftRoadEdgePts.size >= 2 && trk.dRel <= leftRoadEdgePts.last().first + 15.0) {
+                        val yLeftEdge = sampleEgoPathY(leftRoadEdgePts, trk.dRel)
+                        if (yRight < yLeftEdge - ROAD_EDGE_SHOULDER_MARGIN_M) continue
+                    }
+                    if (rightRoadEdgePts.size >= 2 && trk.dRel <= rightRoadEdgePts.last().first + 15.0) {
+                        val yRightEdge = sampleEgoPathY(rightRoadEdgePts, trk.dRel)
+                        if (yRight > yRightEdge + ROAD_EDGE_SHOULDER_MARGIN_M) continue
+                    }
+                }
+
+                // Match against any existing unmatched track (persistent radarTrackId first, then tight 3D gate)
+                var matchedTrack: TrackState? = null
+                if (rId != null) {
+                    matchedTrack = tracks.firstOrNull { it.id !in matchedTrackIds && it.radarTrackId == rId }
+                }
+                if (matchedTrack == null) {
+                    var bestScore = Double.MAX_VALUE
+                    for (tr in tracks) {
+                        if (tr.id in matchedTrackIds || !tr.kind.isMotorVehicle) continue
+                        val dx = abs(tr.x - trk.dRel)
+                        val dy = abs(tr.y - yRight)
+                        val dxGate = max(4.5, trk.dRel * 0.18)
+                        if (dx <= dxGate && dy <= 1.55) {
+                            val sc = dy * 2.5 + dx * 0.35
+                            if (sc < bestScore) {
+                                bestScore = sc
+                                matchedTrack = tr
+                            }
+                        }
+                    }
+                }
+
+                val radarVy = trk.vyRightMps.takeIf { abs(it) >= 0.05 }
+                if (matchedTrack != null) {
+                    val tr = matchedTrack
+                    matchedTrackIds.add(tr.id)
+                    if (rId != null) claimedRadarTrackIds.add(rId)
+                    tr.updatePosition(trk.dRel, yRight, 0.25, 0.20)
+                    tr.fuseRadarVelocity(trk.vRel)
+                    if (radarVy != null) tr.fuseRadarLateralVelocity(radarVy)
+                    tr.radarAnchored = true
+                    tr.radarTrackId = rId ?: tr.radarTrackId
+                    tr.radarLeadIndex = trk.leadIndex
+                    // If this was previously camera-boxed, let HUD project live 3D radar bracket instead of stale 2D box
+                    if (tr.radarOnly || (nowMs - tr.lastSeenMs) > 450L) {
+                        tr.x1 = 0f; tr.y1 = 0f; tr.x2 = 0f; tr.y2 = 0f
+                        tr.radarOnly = true
+                    }
+                    tr.conf = max(tr.conf, if (isConfirmedLead) 0.92f else 0.78f)
+                    updateTrackFrenetKinematics(tr, trk.dRel, yRight, egoPathPts, nowMs)
+                    tr.ageFrames++
+                    tr.missedFrames = 0
+                    tr.lastSeenMs = nowMs
+                } else {
+                    if (rId != null) claimedRadarTrackIds.add(rId)
+                    val initRoadLat = yRight - sampleEgoPathY(egoPathPts, trk.dRel)
+                    val initBearing = initRoadLat / trk.dRel.coerceAtLeast(2.0)
+                    val newId = nextTrackId++
+                    matchedTrackIds.add(newId)
+                    tracks.add(
+                        TrackState(
+                            id = newId,
+                            kind = TrackedEntityKind.CAR,
+                            conf = if (isConfirmedLead) 0.92f else 0.78f,
+                            x = trk.dRel,
+                            y = yRight,
+                            vx = trk.vRel,
+                            vy = radarVy ?: 0.0,
+                            x1 = 0f,
+                            y1 = 0f,
+                            x2 = 0f,
+                            y2 = 0f,
+                            lastSeenMs = nowMs,
+                            radarAnchored = true,
+                            radarTrackId = rId,
+                            radarLeadIndex = trk.leadIndex,
+                            radarOnly = true,
+                            outerRoadLatM = initRoadLat,
+                            prevRoadLatM = initRoadLat,
+                            prevBearingRad = initBearing,
+                        ),
+                    )
+                }
+            }
         }
 
         // 5. Increment miss counter & prune stale/behind tracks
@@ -458,10 +590,15 @@ class MultiEntityTracker {
         while (it.hasNext()) {
             val tr = it.next()
             if (tr.id !in matchedTrackIds) {
-                val cx = (tr.x1 + tr.x2) * 0.5f
-                val cy = (tr.y1 + tr.y2) * 0.5f
-                if (activeRoi.coversPoint(cx, cy)) {
+                if (tr.radarOnly) {
+                    // Mando radar covers the full forward FOV every update (independent of camera zoom ROI)
                     tr.missedFrames++
+                } else {
+                    val cx = (tr.x1 + tr.x2) * 0.5f
+                    val cy = (tr.y1 + tr.y2) * 0.5f
+                    if (activeRoi.coversPoint(cx, cy)) {
+                        tr.missedFrames++
+                    }
                 }
             }
             val staleMs = nowMs - tr.lastSeenMs
@@ -480,15 +617,21 @@ class MultiEntityTracker {
             for (i in 0 until tracks.size) {
                 val a = tracks[i]
                 if (a.id in dropIds || !a.kind.isMotorVehicle) continue
+                val aHasBox = a.x2 > a.x1 + 0.005f && a.y2 > a.y1 + 0.005f
                 for (j in (i + 1) until tracks.size) {
                     val b = tracks[j]
                     if (b.id in dropIds || !b.kind.isMotorVehicle || !a.kind.isCompatibleWith(b.kind)) continue
-                    val iou = boxIoU(a.x1, a.y1, a.x2, a.y2, b.x1, b.y1, b.x2, b.y2)
-                    val ioMin = boxIoMin(a.x1, a.y1, a.x2, a.y2, b.x1, b.y1, b.x2, b.y2)
+                    val bHasBox = b.x2 > b.x1 + 0.005f && b.y2 > b.y1 + 0.005f
+                    val bothHaveBoxes = aHasBox && bHasBox
+                    val sameRadarId = a.radarTrackId != null && b.radarTrackId != null && a.radarTrackId == b.radarTrackId
+                    val iou = if (bothHaveBoxes) boxIoU(a.x1, a.y1, a.x2, a.y2, b.x1, b.y1, b.x2, b.y2) else 0.0
+                    val ioMin = if (bothHaveBoxes) boxIoMin(a.x1, a.y1, a.x2, a.y2, b.x1, b.y1, b.x2, b.y2) else 0.0
                     val acx = (a.x1 + a.x2) * 0.5f; val acy = (a.y1 + a.y2) * 0.5f
                     val bcx = (b.x1 + b.x2) * 0.5f; val bcy = (b.y1 + b.y2) * 0.5f
-                    val nested = (acx in b.x1..b.x2 && acy in b.y1..b.y2) ||
-                        (bcx in a.x1..a.x2 && bcy in a.y1..a.y2)
+                    val nested = bothHaveBoxes && (
+                        (acx in b.x1..b.x2 && acy in b.y1..b.y2) ||
+                            (bcx in a.x1..a.x2 && bcy in a.y1..a.y2)
+                        )
                     val minX = min(a.x, b.x)
                     val close3d = abs(a.x - b.x) <= max(4.5, minX * 0.20) && abs(a.y - b.y) <= 1.65
 
@@ -501,7 +644,7 @@ class MultiEntityTracker {
                     val minH = min(a.y2 - a.y1, b.y2 - b.y1).coerceAtLeast(1e-4f)
 
                     // Split tractor-trailer / lower-bumper sub-box consolidation when at least one track is TRUCK/BUS
-                    val truckSubBoxMatch = if (hasHeavy && truckTrack != null) {
+                    val truckSubBoxMatch = if (bothHaveBoxes && hasHeavy && truckTrack != null) {
                         val sameOrHigherBottom = otherTrack.kind.isHeavyVehicle || otherTrack.y2 <= truckTrack.y2 + 0.040f
                         val sameLaneRigSpan = abs(a.y - b.y) <= 1.90 && abs(a.x - b.x) <= max(18.0, minX * 0.40)
                         val overlapping2d = iou >= 0.14 ||
@@ -512,8 +655,9 @@ class MultiEntityTracker {
                         false
                     }
 
-                    if (iou >= 0.25 || nested || close3d || truckSubBoxMatch) {
+                    if (sameRadarId || iou >= 0.25 || nested || close3d || truckSubBoxMatch) {
                         val keepA = when {
+                            aHasBox != bHasBox -> aHasBox // Prefer camera-boxed track and transfer radar lock onto it
                             a.radarAnchored != b.radarAnchored -> a.radarAnchored
                             a.ageFrames != b.ageFrames -> a.ageFrames > b.ageFrames
                             a.kind.isHeavyVehicle != b.kind.isHeavyVehicle -> a.kind.isHeavyVehicle
@@ -521,12 +665,18 @@ class MultiEntityTracker {
                         }
                         val winner = if (keepA) a else b
                         val loser = if (keepA) b else a
+                        // Preserve radar lock & trackId if loser carried millimeter-wave anchoring
+                        if (loser.radarAnchored && !winner.radarAnchored) {
+                            winner.radarAnchored = true
+                            winner.radarTrackId = loser.radarTrackId ?: winner.radarTrackId
+                            if (loser.radarLeadIndex >= 0) winner.radarLeadIndex = loser.radarLeadIndex
+                        }
                         // Always preserve TRUCK/BUS identity & full vehicle+trailer bounding envelope!
                         if (loser.kind.isHeavyVehicle && !winner.kind.isHeavyVehicle) {
                             winner.kind = loser.kind
                             winner.carDowngradeStreak = 0
                         }
-                        if (winner.kind.isHeavyVehicle) {
+                        if (bothHaveBoxes && winner.kind.isHeavyVehicle) {
                             winner.x1 = min(winner.x1, loser.x1)
                             winner.y1 = min(winner.y1, loser.y1)
                             winner.x2 = max(winner.x2, loser.x2)
@@ -653,6 +803,9 @@ class MultiEntityTracker {
                     y1 = tr.y1,
                     x2 = tr.x2,
                     y2 = tr.y2,
+                    radarTrackId = tr.radarTrackId,
+                    radarLeadIndex = tr.radarLeadIndex,
+                    radarOnly = tr.radarOnly,
                 ),
             )
         }
@@ -681,12 +834,45 @@ class MultiEntityTracker {
         )
     }
 
+    private fun updateTrackFrenetKinematics(
+        tr: TrackState,
+        measXFwdM: Double,
+        measYRightM: Double,
+        egoPathPts: List<Pair<Double, Double>>,
+        nowMs: Long,
+    ) {
+        // Update Frenet road-following lateral offset/velocity & depth-independent angular bearing rate
+        // (eliminates curve-induced phantom vy AND depth-settling fake cut-ins on newly spotted side-lane cars!)
+        val curRoadLat = measYRightM - sampleEgoPathY(egoPathPts, measXFwdM)
+        val curBearing = curRoadLat / measXFwdM.coerceAtLeast(2.0)
+        val obsDtSec = ((nowMs - tr.lastSeenMs).coerceIn(80L, 1_500L)) / 1000.0
+        val instRoadVy = ((curRoadLat - tr.prevRoadLatM) / obsDtSec).coerceIn(-12.0, 12.0)
+        val instBetaRate = ((curBearing - tr.prevBearingRad) / obsDtSec).coerceIn(-2.0, 2.0)
+        if (tr.roadLatUpdates == 0) {
+            tr.roadLatVelMps = instRoadVy
+            tr.bearingRateRadPerSec = instBetaRate
+        } else {
+            tr.roadLatVelMps = tr.roadLatVelMps * 0.55 + instRoadVy * 0.45
+            tr.bearingRateRadPerSec = tr.bearingRateRadPerSec * 0.55 + instBetaRate * 0.45
+        }
+        // Track outer lateral watermark on the same side of ego path to verify genuine net inward travel
+        val sameSide = (curRoadLat >= 0.0 && tr.outerRoadLatM >= 0.0) || (curRoadLat <= 0.0 && tr.outerRoadLatM <= 0.0)
+        if (!sameSide || abs(curRoadLat) > abs(tr.outerRoadLatM)) {
+            tr.outerRoadLatM = curRoadLat
+        }
+        tr.prevRoadLatM = curRoadLat
+        tr.prevBearingRad = curBearing
+        tr.roadLatUpdates++
+    }
+
     private fun projectObservation3d(
         obs: RawEntityObservation,
         camera: ArCameraModel,
         camHeightM: Double,
         vEgoMps: Double,
         leads: List<CommaArLead>,
+        radarTracks: List<CommaArRadarTrack>,
+        claimedRadarTrackIds: MutableSet<Int>,
         leftRoadEdgePts: List<Pair<Double, Double>>,
         rightRoadEdgePts: List<Pair<Double, Double>>,
         viewportForCroppedInput: ArViewport?,
@@ -752,8 +938,16 @@ class MultiEntityTracker {
         val scaledX = (rawX * slopeScaleFactor).coerceIn(2.0, 120.0)
         val scaledY = (scaledX * (ray.yRight / ray.xFwd)).coerceIn(-35.0, 35.0)
 
-        // Reject pedestrian observations that coincide with a fast-moving millimeter-wave radar vehicle lead
+        // Reject pedestrian observations that coincide with a fast-moving millimeter-wave radar vehicle
         if (obs.kind == TrackedEntityKind.PEDESTRIAN) {
+            for (trk in radarTracks) {
+                val worldSpeed = abs(trk.resolvedWorldSpeedMps(vEgoMps))
+                if (worldSpeed < 4.5 && trk.leadIndex !in 0..1) continue
+                val trkYRight = trk.yRightM
+                if (abs(scaledY - trkYRight) <= 1.85 && abs(scaledX - trk.dRel) <= max(6.5, trk.dRel * 0.34)) {
+                    return null
+                }
+            }
             for (lead in leads) {
                 if (!lead.radar) continue
                 val leadWorldSpeed = abs(vEgoMps + lead.vRel)
@@ -765,10 +959,37 @@ class MultiEntityTracker {
             }
         }
 
-        // Check if this vehicle aligns with a Comma millimeter-wave radar lead for gold-standard anchoring
+        // First try gold-standard anchoring against ALL 32 active native Mando front radar tracks
+        // (anchored vehicles across ALL lanes get exact 77 GHz range, lateral offset, and Doppler velocity!)
+        var matchedRadarTrack: CommaArRadarTrack? = null
+        var bestRadarScore = Double.MAX_VALUE
+        if (obs.kind.isMotorVehicle && radarTracks.isNotEmpty()) {
+            for (trk in radarTracks) {
+                val rId = trk.trackId.takeIf { it >= 0 }
+                if (rId != null && rId in claimedRadarTrackIds) continue
+                val isConfirmedLead = trk.leadIndex in 0..1
+                val worldSpeed = abs(trk.resolvedWorldSpeedMps(vEgoMps))
+                // At cruising speed, ignore stationary guardrail clutter behind a moving camera vehicle
+                if (!isConfirmedLead && vEgoMps >= 6.0 && worldSpeed < 2.5) continue
+                val trkYRight = trk.yRightM
+                val dy = abs(scaledY - trkYRight)
+                val dx = abs(scaledX - trk.dRel)
+                val dxGate = max(6.5, trk.dRel * 0.34)
+                if (dy <= 1.85 && dx <= dxGate) {
+                    val leadBonus = if (isConfirmedLead) -0.4 else 0.0
+                    val sc = dy * 2.5 + dx * 0.25 + leadBonus
+                    if (sc < bestRadarScore) {
+                        bestRadarScore = sc
+                        matchedRadarTrack = trk
+                    }
+                }
+            }
+        }
+
+        // Fallback to openpilot `leads` when native 32-track radar isn't available or didn't match
         var matchedLead: CommaArLead? = null
         var bestLeadScore = Double.MAX_VALUE
-        if (obs.kind.isMotorVehicle) {
+        if (matchedRadarTrack == null && obs.kind.isMotorVehicle) {
             for (lead in leads) {
                 // Comma yRel is positive-LEFT -> negate for car-frame yRight (positive-RIGHT)
                 val leadYRight = -lead.yRel
@@ -787,7 +1008,7 @@ class MultiEntityTracker {
 
         // Comma 3D Road-Edge Corridor Filter (active while cruising >= 18 mph):
         // Highway road signs sit 2.5-6m outside the paved road edges; real traffic & shoulder cars sit inside +1.85m.
-        if (matchedLead == null && obs.kind.isMotorVehicle && vEgoMps >= ROAD_EDGE_FILTER_MIN_SPEED_MPS) {
+        if (matchedRadarTrack == null && matchedLead == null && obs.kind.isMotorVehicle && vEgoMps >= ROAD_EDGE_FILTER_MIN_SPEED_MPS) {
             if (leftRoadEdgePts.size >= 2 && scaledX <= leftRoadEdgePts.last().first + 15.0) {
                 val yLeftEdge = sampleEgoPathY(leftRoadEdgePts, scaledX)
                 if (scaledY < yLeftEdge - ROAD_EDGE_SHOULDER_MARGIN_M) {
@@ -802,34 +1023,64 @@ class MultiEntityTracker {
             }
         }
 
-        return if (matchedLead != null) {
-            val leadYRight = -matchedLead.yRel
-            // Gently learn road slope calibration factor when radar confirms exact distance
-            if (rawX in 6.0..65.0 && matchedLead.dRel in 6.0..65.0 && matchedLead.radar) {
-                val obsScale = (matchedLead.dRel / rawX).coerceIn(0.82, 1.22)
-                slopeScaleFactor = (slopeScaleFactor * 0.92 + obsScale * 0.08).coerceIn(0.82, 1.22)
+        return when {
+            matchedRadarTrack != null -> {
+                val rId = matchedRadarTrack.trackId.takeIf { it >= 0 }
+                if (rId != null) claimedRadarTrackIds.add(rId)
+                val trkYRight = matchedRadarTrack.yRightM
+                if (rawX in 6.0..65.0 && matchedRadarTrack.dRel in 6.0..65.0) {
+                    val obsScale = (matchedRadarTrack.dRel / rawX).coerceIn(0.82, 1.22)
+                    slopeScaleFactor = (slopeScaleFactor * 0.92 + obsScale * 0.08).coerceIn(0.82, 1.22)
+                }
+                ProjectedObservation(
+                    raw = obs,
+                    xFwdM = matchedRadarTrack.dRel,
+                    yRightM = trkYRight,
+                    radarAnchored = true,
+                    radarVxRelMps = matchedRadarTrack.vRel,
+                    radarVyRightMps = matchedRadarTrack.vyRightMps.takeIf { abs(it) >= 0.05 },
+                    radarTrackId = rId,
+                    radarLeadIndex = matchedRadarTrack.leadIndex,
+                    measVarX = 0.25,
+                    measVarY = 0.20,
+                )
             }
-            ProjectedObservation(
-                raw = obs,
-                xFwdM = matchedLead.dRel,
-                yRightM = leadYRight,
-                radarAnchored = true,
-                radarVxRelMps = matchedLead.vRel,
-                measVarX = if (matchedLead.radar) 0.35 else 1.2,
-                measVarY = if (matchedLead.radar) 0.25 else 0.55,
-            )
-        } else {
-            val distSigma = (0.085 * scaledX).coerceAtLeast(0.8)
-            val latSigma = (0.045 * scaledX).coerceAtLeast(0.35)
-            ProjectedObservation(
-                raw = obs,
-                xFwdM = scaledX,
-                yRightM = scaledY,
-                radarAnchored = false,
-                radarVxRelMps = null,
-                measVarX = distSigma * distSigma,
-                measVarY = latSigma * latSigma,
-            )
+            matchedLead != null -> {
+                val leadYRight = -matchedLead.yRel
+                // Gently learn road slope calibration factor when radar confirms exact distance
+                if (rawX in 6.0..65.0 && matchedLead.dRel in 6.0..65.0 && matchedLead.radar) {
+                    val obsScale = (matchedLead.dRel / rawX).coerceIn(0.82, 1.22)
+                    slopeScaleFactor = (slopeScaleFactor * 0.92 + obsScale * 0.08).coerceIn(0.82, 1.22)
+                }
+                ProjectedObservation(
+                    raw = obs,
+                    xFwdM = matchedLead.dRel,
+                    yRightM = leadYRight,
+                    radarAnchored = true,
+                    radarVxRelMps = matchedLead.vRel,
+                    radarVyRightMps = null,
+                    radarTrackId = null,
+                    radarLeadIndex = 0,
+                    measVarX = if (matchedLead.radar) 0.35 else 1.2,
+                    measVarY = if (matchedLead.radar) 0.25 else 0.55,
+                )
+            }
+            else -> {
+                val distSigma = (0.085 * scaledX).coerceAtLeast(0.8)
+                val latSigma = (0.045 * scaledX).coerceAtLeast(0.35)
+                ProjectedObservation(
+                    raw = obs,
+                    xFwdM = scaledX,
+                    yRightM = scaledY,
+                    radarAnchored = false,
+                    radarVxRelMps = null,
+                    radarVyRightMps = null,
+                    radarTrackId = null,
+                    radarLeadIndex = -1,
+                    measVarX = distSigma * distSigma,
+                    measVarY = latSigma * latSigma,
+                )
+            }
         }
     }
 
@@ -1217,6 +1468,10 @@ class MultiEntityTracker {
         private const val ROAD_EDGE_FILTER_MIN_SPEED_MPS = 8.0 // ~18 mph (preserves parking lots & driveways)
         private const val ROAD_EDGE_MIN_PROB = 0.35
         private const val ROAD_EDGE_SHOULDER_MARGIN_M = 1.85
+        private const val RADAR_ONLY_MIN_DIST_M = 2.5
+        private const val RADAR_ONLY_MAX_DIST_M = 120.0
+        private const val RADAR_ONLY_MIN_WORLD_SPEED_MPS = 3.5 // ~8 mph (rejects stationary guardrails/bridges/signposts!)
+        private const val RADAR_ONLY_MAX_LAT_M = 8.5 // ~2 adjacent lanes left/right of ego path
         private const val PATH_STEP_SEC = 0.25
         private const val PATH_STEPS = 10 // 2.5 seconds horizon
     }

@@ -1,6 +1,8 @@
 package com.openradar.core.engine
 
+import com.openradar.core.engine.ar.CommaArCodec
 import com.openradar.core.engine.ar.CommaArLead
+import com.openradar.core.engine.ar.CommaArRadarTrack
 import com.openradar.core.engine.ar.CommaArSettings
 import com.openradar.core.engine.ar.CommaArTelemetry
 import com.openradar.core.engine.ar.CommaLeadAssistEngine
@@ -309,5 +311,120 @@ class CommaLeadAssistEngineTests {
         )
         assertNotNull("In-path closing lead on a curved road must trigger", inCurve.activeAlert)
         assertEquals(LeadAssistAlertKind.CLOSING_FAST, inCurve.activeAlert!!.kind)
+    }
+
+    @Test
+    fun nativeRadarShimContract_deserializesExactJsonAndGatesErrors() {
+        val rawJson = """
+            {
+              "type": "telemetry",
+              "started": true,
+              "vEgoMps": 22.4,
+              "radarAvailable": true,
+              "radarErrors": [],
+              "radarTracks": [
+                {
+                  "trackId": 101,
+                  "dRel": 42.51,
+                  "yRel": -0.31,
+                  "vRel": -1.2,
+                  "vLead": 21.2,
+                  "aRel": -0.4,
+                  "yvRel": 0.15,
+                  "leadIndex": 0
+                },
+                {
+                  "trackId": 108,
+                  "dRel": 28.0,
+                  "yRel": 3.4,
+                  "vRel": 1.5,
+                  "vLead": 23.9,
+                  "aRel": 0.0,
+                  "yvRel": 0.0,
+                  "leadIndex": -1
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsed = CommaArCodec.parseTelemetry(rawJson).getOrThrow()
+        assertTrue(parsed.radarAvailable)
+        assertTrue(parsed.radarErrors.isEmpty())
+        assertEquals(2, parsed.activeRadarTracks().size)
+        assertEquals(101, parsed.radarTracks[0].trackId)
+        assertEquals(0.31, parsed.radarTracks[0].yRightM, 1e-6) // +LEFT negated to +RIGHT
+        assertEquals(-0.15, parsed.radarTracks[0].vyRightMps, 1e-6)
+        assertEquals(0, parsed.radarTracks[0].leadIndex)
+        assertEquals(-3.4, parsed.radarTracks[1].yRightM, 1e-6)
+
+        // Active radar error MUST suppress all stale tracks
+        val faulted = parsed.copy(radarErrors = listOf("radarUnavailableTemporary"))
+        assertTrue("Active radar error must suppress stale radarTracks", faulted.activeRadarTracks().isEmpty())
+
+        // Legacy C4 telemetry without radar fields stays 100% compatible
+        val legacy = CommaArCodec.parseTelemetry("""{"type":"telemetry","started":true,"vEgoMps":25.0}""").getOrThrow()
+        assertFalse(legacy.radarAvailable)
+        assertTrue(legacy.activeRadarTracks().isEmpty())
+    }
+
+    @Test
+    fun nativeRadarTracks_persistentTrackIdDetectsAdjacentCutInAndIgnoresStationaryClutter() {
+        val engine = CommaLeadAssistEngine()
+
+        // 1. Stationary guardrail metal post (vLead = 0.0, vRel = -30.0, leadIndex = -1) in corridor -> NEVER triggers!
+        val guardrail = CommaArRadarTrack(
+            trackId = 201,
+            dRel = 18.0,
+            yRel = 0.0,
+            vRel = -30.0,
+            vLead = 0.0,
+            leadIndex = -1,
+        )
+        for (i in 0 until 6) {
+            val st = engine.evaluate(
+                telemetry = CommaArTelemetry(
+                    started = true,
+                    vEgoMps = 30.0,
+                    radarAvailable = true,
+                    radarTracks = listOf(guardrail.copy(dRel = 24.0 - i * 1.2)),
+                ),
+                commaConnected = true,
+                settings = defaultSettings,
+                nowMs = 1_000L + i * 50L,
+            )
+            assertTrue(st.nativeRadarAvailable)
+            assertEquals(1, st.nativeRadarTrackCount)
+            assertNull("Stationary radar guardrail clutter must NEVER trigger FCW or CUT_IN", st.activeAlert)
+        }
+
+        // 2. Adjacent-lane vehicle (trackId=107, leadIndex=-1 — NOT even in leads yet!) moves smoothly
+        //    from right lane (yRel = -2.6m -> yRight = +2.6m) into ego lane (yRel = -0.95m) over 600ms -> CUT_IN!
+        var cutInAlert: com.openradar.core.engine.ar.LeadAssistAlert? = null
+        val yRelSteps = doubleArrayOf(-2.6, -2.4, -2.15, -1.9, -1.65, -1.4, -1.15, -0.95)
+        for (i in yRelSteps.indices) {
+            val trk = CommaArRadarTrack(
+                trackId = 107,
+                dRel = 19.0 - i * 0.25,
+                yRel = yRelSteps[i],
+                vRel = -3.0,
+                vLead = 27.0,
+                leadIndex = -1,
+            )
+            val st = engine.evaluate(
+                telemetry = CommaArTelemetry(
+                    started = true,
+                    vEgoMps = 30.0,
+                    radarAvailable = true,
+                    radarTracks = listOf(trk),
+                ),
+                commaConnected = true,
+                settings = defaultSettings,
+                nowMs = 2_000L + i * 100L,
+            )
+            if (st.activeAlert?.kind == LeadAssistAlertKind.CUT_IN) {
+                cutInAlert = st.activeAlert
+            }
+        }
+        assertNotNull("Persistent-trackId adjacent radar cut-in must trigger CUT_IN before leadOne promotion", cutInAlert)
+        assertTrue("Native radar cut-in must report radarConfirmed=true", cutInAlert!!.radarConfirmed)
     }
 }

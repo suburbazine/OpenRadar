@@ -231,6 +231,8 @@ class RadarEngineController(private val appContext: Context) {
     private val arModeArbiter = ArModeArbiter()
     private val leadAssistLock = Any()
     private val leadAssistEngine = CommaLeadAssistEngine()
+    private var lastLoggedNativeRadarAvailable: Boolean? = null
+    private var lastLoggedNativeRadarErrors: List<String> = emptyList()
     private var leadAssistPreviewJob: Job? = null
     private val bridgeLock = Any()
     private val enforcementHoldTracker = EnforcementPostPassHoldTracker()
@@ -687,6 +689,15 @@ class RadarEngineController(private val appContext: Context) {
 
     private fun handleCommaTelemetrySample(telem: CommaArTelemetry, nowMs: Long) {
         val cfg = settings.value
+        val radarOnline = telem.radarAvailable && telem.radarErrors.isEmpty()
+        if (lastLoggedNativeRadarAvailable != radarOnline || lastLoggedNativeRadarErrors != telem.radarErrors) {
+            lastLoggedNativeRadarAvailable = radarOnline
+            lastLoggedNativeRadarErrors = telem.radarErrors
+            Log.i(
+                "CommaArRadar",
+                "Native radar state: available=${telem.radarAvailable} tracks=${telem.radarTracks.size} errors=${telem.radarErrors}",
+            )
+        }
         val nextState = synchronized(leadAssistLock) {
             leadAssistEngine.evaluate(
                 telemetry = telem,
@@ -1133,6 +1144,8 @@ class RadarEngineController(private val appContext: Context) {
         synchronized(leadAssistLock) {
             leadAssistEngine.reset()
         }
+        lastLoggedNativeRadarAvailable = null
+        lastLoggedNativeRadarErrors = emptyList()
         tboxVisionEngine.reset()
         multiEntityTracker.reset()
         enforcementHoldTracker.reset()

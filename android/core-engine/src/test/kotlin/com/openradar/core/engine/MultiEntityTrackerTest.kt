@@ -3,6 +3,7 @@ package com.openradar.core.engine
 import com.openradar.core.engine.ar.ArCameraModel
 import com.openradar.core.engine.ar.CommaArLane
 import com.openradar.core.engine.ar.CommaArLead
+import com.openradar.core.engine.ar.CommaArRadarTrack
 import com.openradar.core.engine.ar.CommaArSettings
 import com.openradar.core.engine.ar.CommaArTelemetry
 import com.openradar.core.engine.ar.EfficientDetRawDecoder
@@ -465,5 +466,92 @@ class MultiEntityTrackerTest {
             val snap = trackerBlink.update(obs, camera, blinkTelem, vEgoMps = 22.0, settings = settings, nowMs = 5_000L + frame * 200L)
             assertNull("Own signaled lane change must suppress cut-in alert", snap.activeAlert)
         }
+    }
+
+    @Test
+    fun native32TrackRadarAnchorsAdjacentCarsSpawnsLongRangeMovingAndRejectsGuardrailClutter() {
+        val tracker = MultiEntityTracker()
+        val settings = CommaArSettings()
+
+        // Adjacent right-lane car (camera + Mando radar trackId=105, yRel=-3.5 -> yRight=+3.5m)
+        val adjTrack = CommaArRadarTrack(
+            trackId = 105,
+            dRel = 26.0,
+            yRel = -3.5,
+            vRel = -2.5,
+            vLead = 25.5,
+            leadIndex = -1,
+        )
+        // Far left-lane moving car beyond night camera detection (trackId=109, yRel=+3.6 -> yRight=-3.6m, dRel=78m)
+        val farMovingTrack = CommaArRadarTrack(
+            trackId = 109,
+            dRel = 78.0,
+            yRel = 3.6,
+            vRel = -4.0,
+            vLead = 24.0,
+            leadIndex = -1,
+        )
+        // Stationary metal guardrail clutter (trackId=202, vLead=0.0, leadIndex=-1) -> MUST BE IGNORED!
+        val guardrailTrack = CommaArRadarTrack(
+            trackId = 202,
+            dRel = 30.0,
+            yRel = -5.2,
+            vRel = -28.0,
+            vLead = 0.0,
+            leadIndex = -1,
+        )
+
+        val telem = CommaArTelemetry(
+            camWidth = camWidth,
+            camHeight = camHeight,
+            focalPx = 567.0,
+            camHeightM = camHeightM,
+            vEgoMps = 28.0,
+            radarAvailable = true,
+            radarTracks = listOf(adjTrack, farMovingTrack, guardrailTrack),
+        )
+
+        var lastSnap = tracker.update(emptyList(), camera, telem, vEgoMps = 28.0, settings = settings, nowMs = 1_000L)
+        for (frame in 1..4) {
+            val obs = listOf(synthObs(TrackedEntityKind.CAR, xFwdM = 27.5, yRightM = 3.6))
+            lastSnap = tracker.update(obs, camera, telem, vEgoMps = 28.0, settings = settings, nowMs = 1_000L + frame * 200L)
+        }
+
+        // Guardrail (202) rejected; exactly 2 real vehicles tracked (105 camera+radar, 109 radar-only)!
+        assertEquals("Expected 2 real vehicles (camera+radar 105 & radar-only 109; guardrail 202 rejected)", 2, lastSnap.entities.size)
+        val fusedAdj = lastSnap.entities.firstOrNull { it.radarTrackId == 105 }
+        assertNotNull("Adjacent right-lane camera car must anchor to Mando trackId=105", fusedAdj)
+        assertTrue(fusedAdj!!.radarAnchored)
+        assertFalse("Camera-matched radar car must have radarOnly=false", fusedAdj.radarOnly)
+        assertEquals(26.0, fusedAdj.xFwdM, 0.8)
+        assertEquals(3.5, fusedAdj.yRightM, 0.5)
+        assertEquals(-2.5, fusedAdj.vxRelMps, 0.8)
+
+        val farRadarOnly = lastSnap.entities.firstOrNull { it.radarTrackId == 109 }
+        assertNotNull("Long-range moving Mando trackId=109 must materialize as radar-only track", farRadarOnly)
+        assertTrue(farRadarOnly!!.radarAnchored)
+        assertTrue(farRadarOnly.radarOnly)
+        assertTrue(farRadarOnly.confirmed)
+        assertEquals(78.0, farRadarOnly.xFwdM, 0.8)
+        assertEquals(-3.6, farRadarOnly.yRightM, 0.5)
+        assertNull("Stationary guardrail trackId=202 must never spawn a vehicle", lastSnap.entities.firstOrNull { it.radarTrackId == 202 })
+
+        // Now camera spots the far left-lane car too -> seamless handoff from radarOnly=true to camera+radar (no duplicate!)
+        val handoffSnap = tracker.update(
+            observations = listOf(
+                synthObs(TrackedEntityKind.CAR, xFwdM = 26.0, yRightM = 3.5),
+                synthObs(TrackedEntityKind.CAR, xFwdM = 76.0, yRightM = -3.6),
+            ),
+            camera = camera,
+            telemetry = telem,
+            vEgoMps = 28.0,
+            settings = settings,
+            nowMs = 2_000L,
+        )
+        assertEquals("Camera acquiring radar-only track must fuse into 2 tracks with zero duplicates", 2, handoffSnap.entities.size)
+        val upgraded109 = handoffSnap.entities.firstOrNull { it.radarTrackId == 109 }
+        assertNotNull(upgraded109)
+        assertFalse("Upgraded trackId=109 must flip radarOnly=false once camera locks on", upgraded109!!.radarOnly)
+        assertTrue("Upgraded trackId=109 must carry crisp camera 2D box", upgraded109.x2 > upgraded109.x1 + 0.01f)
     }
 }

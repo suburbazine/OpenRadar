@@ -81,6 +81,9 @@ data class CommaLeadAssistState(
     val leadTimeHeadwaySec: Double? = null,
     val leadTtcSec: Double? = null,
     val leadRadarConfirmed: Boolean = false,
+    val nativeRadarAvailable: Boolean = false,
+    val nativeRadarTrackCount: Int = 0,
+    val nativeRadarErrors: List<String> = emptyList(),
     val activeAlert: LeadAssistAlert? = null,
 )
 
@@ -103,10 +106,19 @@ class CommaLeadAssistEngine {
         val lateralToPathM: Double,
         val vRel: Double,
         val radar: Boolean,
+        val trackId: Int = -1,
+    )
+
+    private data class RadarTrackHistorySample(
+        val tsMs: Long,
+        val dRel: Double,
+        val signedLatToPathM: Double,
+        val vRel: Double,
     )
 
     private var prevInPathLead: LeadObservation? = null
     private val recentNearestHistory = ArrayDeque<LeadObservation>(24)
+    private val radarTrackHistory = HashMap<Int, ArrayDeque<RadarTrackHistorySample>>()
     private var lastSampleMs: Long = 0L
     private var streamWarmupSamples: Int = 0
     private var closingCautionFrames: Int = 0
@@ -122,6 +134,7 @@ class CommaLeadAssistEngine {
     fun reset() {
         prevInPathLead = null
         recentNearestHistory.clear()
+        radarTrackHistory.clear()
         lastSampleMs = 0L
         streamWarmupSamples = 0
         closingCautionFrames = 0
@@ -152,6 +165,7 @@ class CommaLeadAssistEngine {
         if (lastSampleMs > 0L && (nowMs - lastSampleMs) > STALE_GAP_MS) {
             prevInPathLead = null
             recentNearestHistory.clear()
+            radarTrackHistory.clear()
             streamWarmupSamples = 0
             closingCautionFrames = 0
             closingCriticalFrames = 0
@@ -161,13 +175,23 @@ class CommaLeadAssistEngine {
         while (recentNearestHistory.isNotEmpty() && (nowMs - recentNearestHistory.first().tsMs) > CUT_IN_HISTORY_WINDOW_MS) {
             recentNearestHistory.removeFirst()
         }
+        val histIt = radarTrackHistory.entries.iterator()
+        while (histIt.hasNext()) {
+            val deque = histIt.next().value
+            while (deque.isNotEmpty() && (nowMs - deque.first().tsMs) > CUT_IN_HISTORY_WINDOW_MS) {
+                deque.removeFirst()
+            }
+            if (deque.isEmpty()) histIt.remove()
+        }
 
         val vEgoMps = telemetry.vEgoMps.coerceAtLeast(0.0)
         val vEgoMph = vEgoMps * MPS_TO_MPH
         val minSpeedMph = settings.leadAssistMinSpeedMph.coerceIn(5, 45).toDouble()
         val egoChangingLane = telemetry.leftBlinker || telemetry.rightBlinker || abs(telemetry.steerDeg) >= EGO_LANE_CHANGE_STEER_DEG
+        val activeRadarTracks = telemetry.activeRadarTracks()
 
-        // Score all valid leads relative to the live predicted ego path (handles curved highways accurately!)
+        // Score all valid leads relative to the live predicted ego path (handles curved highways accurately!),
+        // augmented with any active in-path moving/confirmed native 32-track Mando radar targets.
         val validLeads = telemetry.leads.mapNotNull { lead ->
             if (!lead.dRel.isFinite() || !lead.yRel.isFinite() || !lead.vRel.isFinite()) return@mapNotNull null
             if (lead.dRel < MIN_LEAD_DIST_M || lead.dRel > MAX_LEAD_DIST_M) return@mapNotNull null
@@ -182,6 +206,30 @@ class CommaLeadAssistEngine {
                 vRel = lead.vRel,
                 radar = lead.radar,
             )
+        }.toMutableList()
+
+        if (activeRadarTracks.isNotEmpty()) {
+            for (trk in activeRadarTracks) {
+                if (trk.dRel < MIN_LEAD_DIST_M || trk.dRel > MAX_LEAD_DIST_M) continue
+                val isConfirmedLead = trk.leadIndex in 0..1
+                val worldSpeed = abs(trk.resolvedWorldSpeedMps(vEgoMps))
+                if (!isConfirmedLead && worldSpeed < RADAR_TRACK_MIN_WORLD_SPEED_MPS) continue
+                val pathYRight = interpolatePathYRight(telemetry.path, trk.dRel)
+                val latErr = abs(trk.yRightM - pathYRight)
+                val alreadyInLeads = validLeads.any {
+                    abs(it.dRel - trk.dRel) <= 2.5 && abs(it.lateralToPathM - latErr) <= 1.0
+                }
+                if (!alreadyInLeads) {
+                    validLeads += LeadObservation(
+                        tsMs = nowMs,
+                        dRel = trk.dRel,
+                        lateralToPathM = latErr,
+                        vRel = trk.vRel,
+                        radar = true,
+                        trackId = trk.trackId,
+                    )
+                }
+            }
         }
 
         val primaryInPath = validLeads
@@ -334,6 +382,78 @@ class CommaLeadAssistEngine {
             }
         }
 
+        // 2b. Signature C: Persistent-trackId 20 Hz Native Mando Radar Adjacent-Lane Cut-In Detection!
+        // Catches any tracked adjacent vehicle actively crossing into our ego corridor by its exact
+        // persistent radar trackId (zero cross-vehicle confusion, works even before leadOne promotion!).
+        if (activeRadarTracks.isNotEmpty()) {
+            val t = thresholdsFor(settings.leadAssistSensitivity)
+            val maxCutInDistM = max(t.cutInBaseDistM, vEgoMps * t.cutInMaxHeadwaySec)
+            for (trk in activeRadarTracks) {
+                if (trk.trackId < 0 || trk.dRel < MIN_LEAD_DIST_M || trk.dRel > MAX_LEAD_DIST_M) continue
+                val isConfirmedLead = trk.leadIndex in 0..1
+                val worldSpeed = abs(trk.resolvedWorldSpeedMps(vEgoMps))
+                if (!isConfirmedLead && worldSpeed < RADAR_TRACK_MIN_WORLD_SPEED_MPS) continue
+
+                val pathYRight = interpolatePathYRight(telemetry.path, trk.dRel)
+                val signedLat = trk.yRightM - pathYRight
+                val absLat = abs(signedLat)
+                val deque = radarTrackHistory.getOrPut(trk.trackId) { ArrayDeque(24) }
+
+                if (settings.cutInWarningEnabled &&
+                    warmedUp &&
+                    vEgoMph >= minSpeedMph &&
+                    !egoChangingLane &&
+                    trk.dRel <= maxCutInDistM &&
+                    trk.vRel <= CUT_IN_MAX_PULLAWAY_MPS &&
+                    absLat <= CUT_IN_INSIDE_LAT_M
+                ) {
+                    var matchedCutIn = false
+                    for (old in deque) {
+                        val elapsedMs = nowMs - old.tsMs
+                        if (elapsedMs < 80L || elapsedMs > CUT_IN_HISTORY_WINDOW_MS) continue
+                        val oldAbsLat = abs(old.signedLatToPathM)
+                        if (oldAbsLat < CUT_IN_OUTSIDE_LAT_M) continue
+                        val inwardDeltaM = oldAbsLat - absLat
+                        val inwardSpeedMps = inwardDeltaM / (elapsedMs / 1000.0)
+                        if (inwardDeltaM >= 0.55 && inwardSpeedMps >= CUT_IN_MIN_LAT_SPEED_MPS) {
+                            matchedCutIn = true
+                            break
+                        }
+                    }
+                    if (matchedCutIn) {
+                        deque.clear()
+                        val trkClosingMps = max(0.0, -trk.vRel)
+                        val trkTtc = if (trkClosingMps > 0.3) trk.dRel / trkClosingMps else null
+                        val trkHeadway = if (vEgoMps > 1.0) trk.dRel / vEgoMps else null
+                        val trkReqDecel = if (trkClosingMps > 0.3) computeRequiredDecelMps2(trk.dRel, trkClosingMps) else 0.0
+                        val isCrit = (trkHeadway ?: Double.POSITIVE_INFINITY) <= t.cutInCritHeadwaySec ||
+                            trk.dRel <= t.cutInCritDistM ||
+                            (trkClosingMps >= 2.5 && (trkTtc ?: Double.POSITIVE_INFINITY) <= t.critTtcSec + 0.6)
+                        val candidate = LeadAssistAlert(
+                            kind = LeadAssistAlertKind.CUT_IN,
+                            severity = if (isCrit) LeadAssistSeverity.CRITICAL else LeadAssistSeverity.CAUTION,
+                            distanceMeters = trk.dRel,
+                            closingSpeedMps = trkClosingMps,
+                            ttcSeconds = trkTtc,
+                            timeHeadwaySeconds = trkHeadway,
+                            requiredDecelMps2 = trkReqDecel,
+                            radarConfirmed = true,
+                            triggeredAtMs = nowMs,
+                        )
+                        if (cutInCandidate == null ||
+                            candidate.severity.ordinal > cutInCandidate.severity.ordinal ||
+                            (candidate.severity == cutInCandidate.severity && candidate.distanceMeters < cutInCandidate.distanceMeters)
+                        ) {
+                            cutInCandidate = candidate
+                        }
+                    }
+                }
+
+                if (deque.size >= 24) deque.removeFirst()
+                deque.addLast(RadarTrackHistorySample(nowMs, trk.dRel, signedLat, trk.vRel))
+            }
+        }
+
         // Update history for next frame
         prevInPathLead = primaryInPath
         if (nearestAny != null) {
@@ -393,6 +513,9 @@ class CommaLeadAssistEngine {
             leadTimeHeadwaySec = primaryHeadway,
             leadTtcSec = primaryTtc,
             leadRadarConfirmed = primaryInPath?.radar == true,
+            nativeRadarAvailable = telemetry.radarAvailable && telemetry.radarErrors.isEmpty(),
+            nativeRadarTrackCount = activeRadarTracks.size,
+            nativeRadarErrors = telemetry.radarErrors,
             activeAlert = resolvedAlert,
         )
     }
@@ -500,6 +623,7 @@ class CommaLeadAssistEngine {
         private const val CUT_IN_OUTSIDE_LAT_M = 1.65
         private const val CUT_IN_INSIDE_LAT_M = 1.28
         private const val CUT_IN_MIN_LAT_SPEED_MPS = 0.85
+        private const val RADAR_TRACK_MIN_WORLD_SPEED_MPS = 3.5 // ~8 mph (ignores stationary guardrails/bridges)
 
         private const val CLOSING_HOLD_MS = 1_400L
         private const val CUT_IN_HOLD_MS = 2_200L
