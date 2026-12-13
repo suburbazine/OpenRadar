@@ -303,6 +303,10 @@ class EmergencyStrobeDetector {
         val workZone: Boolean,
         val workZoneConf: Float,
         val workZoneBox: VisionDetectionBox?,
+        val bestEmergencyScore: Float = 0f,
+        val peakBlue: Float = 0f,
+        val peakRed: Float = 0f,
+        val emergencyMode: String = "NONE",
     )
 
     private val redHist = Array(HISTORY_LEN) { FloatArray(GRID_CELLS) }
@@ -315,6 +319,10 @@ class EmergencyStrobeDetector {
 
     private var emergencyStreak: Int = 0
     private var workZoneStreak: Int = 0
+    private var lastEmergencyLatchMs: Long = 0L
+    private var lastEmergencyConf: Float = 0f
+    private var lastEmergencyBox: VisionDetectionBox? = null
+    private var lastEmergencyMode: String = "NONE"
 
     fun reset() {
         for (k in 0 until HISTORY_LEN) {
@@ -328,6 +336,10 @@ class EmergencyStrobeDetector {
         lastFrameMs = 0L
         emergencyStreak = 0
         workZoneStreak = 0
+        lastEmergencyLatchMs = 0L
+        lastEmergencyConf = 0f
+        lastEmergencyBox = null
+        lastEmergencyMode = "NONE"
     }
 
     fun analyzeArgb(
@@ -381,20 +393,23 @@ class EmergencyStrobeDetector {
                 val b = px and 0xFF
                 val maxC = max(r, max(g, b))
                 val minC = min(r, min(g, b))
-                if (maxC >= 180) {
+                if (maxC >= 165) {
                     val delta = maxC - minC
                     val sat = delta.toFloat() / maxC.toFloat()
                     if (r >= 232 && g >= 228 && b >= 220 && sat <= 0.14f) {
                         // Blinding white strobe flash bloom (fire trucks & ambulances alternating Red <-> White)
                         whiteGrid[cell] += (maxC / 255f)
                         totalWhiteHits++
-                    } else if (sat >= 0.46f) {
+                    } else if (sat >= 0.14f) {
                         val hue = TrafficLightColorClassifier.computeHueDeg(r, g, b, maxC, delta)
                         val intensity = (maxC / 255f) * sat
                         when {
-                            // High-intensity emergency LED BLUE strobe (rejects painted signs & twilight sky)
-                            hue in 198.0..256.0 && b >= 185 && r <= 145 && sat >= 0.48f -> {
-                                blueGrid[cell] += intensity
+                            // High-intensity emergency LED BLUE strobe:
+                            // 1) Saturated royal-blue LED & nighttime road/cruiser halo (b >= 165, b-r >= 52, sat >= 0.34)
+                            // 2) Overexposed night Comma Four cyan-blue LED core (b >= 225, g >= 145, b-r >= 35)
+                            (hue in 190.0..264.0 && b >= 165 && (b - r) >= 52 && sat >= 0.34f) ||
+                                (hue in 182.0..252.0 && b >= 225 && g >= 145 && (b - r) >= 35) -> {
+                                blueGrid[cell] += (b / 255f) * max(sat, 0.45f)
                                 totalBlueHits++
                             }
                             // High-intensity emergency LED RED strobe (matches Comma Four night crimson LED halos)
@@ -418,6 +433,8 @@ class EmergencyStrobeDetector {
         }
 
         // Normalize per-cell densities
+        var framePeakBlue = 0f
+        var framePeakRed = 0f
         for (i in 0 until GRID_CELLS) {
             val n = cellSamples[i].coerceAtLeast(1).toFloat()
             redGrid[i] /= n
@@ -425,6 +442,8 @@ class EmergencyStrobeDetector {
             whiteGrid[i] /= n
             amberGrid[i] /= n
             orangeConeGrid[i] /= n
+            if (blueGrid[i] > framePeakBlue) framePeakBlue = blueGrid[i]
+            if (redGrid[i] > framePeakRed) framePeakRed = redGrid[i]
         }
 
         val skyBlueDominated = (totalBlueHits.toFloat() / totalSamples.coerceAtLeast(1).toFloat()) > 0.16f
@@ -435,6 +454,7 @@ class EmergencyStrobeDetector {
 
         var bestEmergencyScore = 0f
         var bestEmergencyCell = -1
+        var bestEmergencyMode = "NONE"
         var bestWorkZoneScore = 0f
         var bestWorkZoneCell = -1
 
@@ -442,58 +462,93 @@ class EmergencyStrobeDetector {
             val oldestIdx = (histWriteIdx - histCount + HISTORY_LEN) % HISTORY_LEN
             val rSeries = FloatArray(histCount)
             val bSeries = FloatArray(histCount)
+            val singleRSeries = FloatArray(histCount)
+            val singleBSeries = FloatArray(histCount)
             val wSeries = FloatArray(histCount)
             val aSeries = FloatArray(histCount)
 
             for (gy in 0 until GRID_H) {
-                // Skip extreme outer 6% left/right borders where tall roadside business signs sit
-                for (gx in 1 until (GRID_W - 1)) {
+                // Include ALL 16 horizontal columns for true oscillating strobes so police cruisers
+                // pulled over on the far right shoulder or left median are never clipped while passing.
+                for (gx in 0 until GRID_W) {
                     val cell = gy * GRID_W + gx
-                    // 3x3 spatial neighborhood pooling keeps fast-approaching highway emergency lightbars
-                    // (at 70-80 mph) locked across consecutive frames as they sweep across adjacent grid cells.
+                    // Keep BOTH single-cell AND 3x3-neighborhood series:
+                    // - 3x3 pooling tracks fast-approaching 78 mph strobes sweeping across cell boundaries
+                    // - Single-cell catches dual-sided alternating Left-Blue <-> Right-Blue trooper lightbars
+                    //   whose left/right halves alternate inside the same 3x3 neighborhood!
                     for (k in 0 until histCount) {
                         val hIdx = (oldestIdx + k) % HISTORY_LEN
                         rSeries[k] = maxNeighborhood3x3(redHist[hIdx], gx, gy)
                         bSeries[k] = maxNeighborhood3x3(blueHist[hIdx], gx, gy)
+                        singleRSeries[k] = redHist[hIdx][cell]
+                        singleBSeries[k] = blueHist[hIdx][cell]
                         wSeries[k] = maxNeighborhood3x3(whiteHist[hIdx], gx, gy)
                         aSeries[k] = maxNeighborhood3x3(amberHist[hIdx], gx, gy)
                     }
 
-                    // 1. Police/EMS anti-phase Red<->Blue alternation
-                    val rbScore = scoreAntiPhaseRedBlue(rSeries, bSeries, histCount, minPeak = 0.020f)
-                    // 2. Blue-only trooper strobe oscillation
-                    val blueScore = if (!skyBlueDominated) scoreOscillatingStrobe(bSeries, histCount, minPeak = 0.022f) else 0f
+                    // 1. Police/EMS anti-phase Red<->Blue alternation (single-cell or 3x3 neighborhood)
+                    val rbScore = max(
+                        scoreAntiPhaseRedBlue(rSeries, bSeries, histCount, minPeak = 0.016f),
+                        scoreAntiPhaseRedBlue(singleRSeries, singleBSeries, histCount, minPeak = 0.014f),
+                    )
+                    // 2. Blue-only trooper strobe oscillation (both single-cell for Left<->Right alternating bars
+                    //    and 3x3 neighborhood for sweeping all-blue flashes; rejects static/PWM signs via 0.44 ratio)
+                    val blueScore = if (!skyBlueDominated) {
+                        max(
+                            scoreOscillatingStrobe(singleBSeries, histCount, minPeak = 0.012f, maxMinRatio = 0.44f, gain = 4.2f),
+                            scoreOscillatingStrobe(bSeries, histCount, minPeak = 0.014f, maxMinRatio = 0.44f, gain = 4.2f),
+                        )
+                    } else 0f
                     // 3. Fire-truck / EMS anti-phase Red<->White strobe alternation
                     val rwScore = if (!glareWhiteDominated) {
-                        scoreAntiPhaseRedBlue(rSeries, wSeries, histCount, minPeak = 0.032f)
+                        scoreAntiPhaseRedBlue(rSeries, wSeries, histCount, minPeak = 0.028f)
                     } else 0f
                     // 4. High-intensity Fire-truck / EMS Red-only strobe (rejects steady brake/tail lights via deep
-                    //    ON<->OFF modulation + >=2 reversals, and rejects small single turn-signal lamps via 0.040 peak)
-                    val redOnlyScore = scoreOscillatingStrobe(rSeries, histCount, minPeak = 0.040f)
+                    //    ON<->OFF modulation + >=2 reversals, and rejects small single turn-signal lamps via 0.038 peak)
+                    val redOnlyScore = max(
+                        scoreOscillatingStrobe(singleRSeries, histCount, minPeak = 0.036f, maxMinRatio = 0.32f, gain = 3.0f),
+                        scoreOscillatingStrobe(rSeries, histCount, minPeak = 0.038f, maxMinRatio = 0.32f, gain = 3.0f),
+                    )
 
-                    val eScore = max(max(rbScore, blueScore), max(rwScore, redOnlyScore))
+                    var eScore = rbScore
+                    var eMode = if (rbScore > 0f) "RB" else "NONE"
+                    if (blueScore > eScore) {
+                        eScore = blueScore
+                        eMode = "BLUE"
+                    }
+                    if (rwScore > eScore) {
+                        eScore = rwScore
+                        eMode = "RW"
+                    }
+                    if (redOnlyScore > eScore) {
+                        eScore = redOnlyScore
+                        eMode = "RED"
+                    }
                     if (eScore > bestEmergencyScore) {
                         bestEmergencyScore = eScore
                         bestEmergencyCell = cell
+                        bestEmergencyMode = eMode
                     }
 
-                    // 5. Work-zone: oscillating amber strobe OR multi-cell road-surface cone cluster (lower band only)
-                    val amberStrobeScore = scoreOscillatingStrobe(aSeries, histCount, minPeak = 0.028f)
-                    val coneClusterScore = if (gy >= 3 && orangeConeGrid[cell] >= 0.065f) {
-                        val leftCone = orangeConeGrid[cell - 1]
-                        val rightCone = orangeConeGrid[cell + 1]
-                        if (max(leftCone, rightCone) >= 0.045f) {
-                            (orangeConeGrid[cell] + max(leftCone, rightCone)) * 1.15f
+                    // 5. Work-zone: oscillating amber strobe OR multi-cell road-surface cone cluster (interior road band)
+                    if (gx in 1 until (GRID_W - 1)) {
+                        val amberStrobeScore = scoreOscillatingStrobe(aSeries, histCount, minPeak = 0.028f)
+                        val coneClusterScore = if (gy >= 3 && orangeConeGrid[cell] >= 0.065f) {
+                            val leftCone = orangeConeGrid[cell - 1]
+                            val rightCone = orangeConeGrid[cell + 1]
+                            if (max(leftCone, rightCone) >= 0.045f) {
+                                (orangeConeGrid[cell] + max(leftCone, rightCone)) * 1.15f
+                            } else {
+                                0f
+                            }
                         } else {
                             0f
                         }
-                    } else {
-                        0f
-                    }
-                    val wScore = max(amberStrobeScore, coneClusterScore)
-                    if (wScore > bestWorkZoneScore) {
-                        bestWorkZoneScore = wScore
-                        bestWorkZoneCell = cell
+                        val wScore = max(amberStrobeScore, coneClusterScore)
+                        if (wScore > bestWorkZoneScore) {
+                            bestWorkZoneScore = wScore
+                            bestWorkZoneCell = cell
+                        }
                     }
                 }
             }
@@ -513,13 +568,25 @@ class EmergencyStrobeDetector {
 
         // Unmistakable high-energy strobe fires immediately once temporal oscillation completes (cuts 78 mph alert lag);
         // weaker distant strobes still require 2 consecutive streaks for zero false alarms.
-        val emergDetected = emergencyStreak >= 2 || (emergencyStreak >= 1 && bestEmergencyScore >= EMERGENCY_FAST_THRESHOLD)
-        val emergConf = if (emergDetected) {
-            (0.58f + (bestEmergencyScore / 0.30f).coerceAtMost(0.39f)).coerceIn(0f, 0.97f)
+        val rawEmergDetected = emergencyStreak >= 2 || (emergencyStreak >= 1 && bestEmergencyScore >= EMERGENCY_FAST_THRESHOLD)
+        val rawEmergConf = if (rawEmergDetected) {
+            (0.60f + (bestEmergencyScore / 0.28f).coerceAtMost(0.37f)).coerceIn(0f, 0.97f)
         } else 0f
-        val emergBox = if (emergDetected && bestEmergencyCell >= 0) {
-            cellToNormalizedBox(bestEmergencyCell, "emergency", "STROBE", emergConf)
+        val rawEmergBox = if (rawEmergDetected && bestEmergencyCell >= 0) {
+            cellToNormalizedBox(bestEmergencyCell, "emergency", "STROBE", rawEmergConf)
         } else null
+
+        if (rawEmergDetected) {
+            lastEmergencyLatchMs = nowMs
+            lastEmergencyConf = rawEmergConf
+            lastEmergencyBox = rawEmergBox
+            lastEmergencyMode = bestEmergencyMode
+        }
+        val latched = !rawEmergDetected && lastEmergencyLatchMs > 0L && (nowMs - lastEmergencyLatchMs) <= EMERGENCY_HOLD_MS
+        val emergDetected = rawEmergDetected || latched
+        val emergConf = if (rawEmergDetected) rawEmergConf else if (latched) lastEmergencyConf else 0f
+        val emergBox = if (rawEmergDetected) rawEmergBox else if (latched) lastEmergencyBox else null
+        val finalMode = if (rawEmergDetected) bestEmergencyMode else if (latched) lastEmergencyMode else "NONE"
 
         val wzDetected = workZoneStreak >= 3
         val wzConf = if (wzDetected) {
@@ -536,6 +603,10 @@ class EmergencyStrobeDetector {
             workZone = wzDetected,
             workZoneConf = wzConf,
             workZoneBox = wzBox,
+            bestEmergencyScore = bestEmergencyScore,
+            peakBlue = framePeakBlue,
+            peakRed = framePeakRed,
+            emergencyMode = finalMode,
         )
     }
 
@@ -610,7 +681,13 @@ class EmergencyStrobeDetector {
      * sign reversals (`UP->DOWN->UP` or `DOWN->UP->DOWN`), rejecting passing static signs (max 1
      * reversal) and steady LED signs with minor PWM flicker.
      */
-    private fun scoreOscillatingStrobe(v: FloatArray, n: Int, minPeak: Float): Float {
+    private fun scoreOscillatingStrobe(
+        v: FloatArray,
+        n: Int,
+        minPeak: Float,
+        maxMinRatio: Float = 0.32f,
+        gain: Float = 2.8f,
+    ): Float {
         var vMax = 0f
         var vMin = Float.POSITIVE_INFINITY
         for (k in 0 until n) {
@@ -618,9 +695,9 @@ class EmergencyStrobeDetector {
             if (v[k] < vMin) vMin = v[k]
         }
         if (vMax < minPeak) return 0f
-        if (vMin > vMax * 0.32f) return 0f
+        if (vMin > vMax * maxMinRatio) return 0f
 
-        val edgeThresh = max(0.016f, vMax * 0.40f)
+        val edgeThresh = max(minPeak * 0.65f, vMax * 0.34f)
         var lastSign = 0
         var reversals = 0
         for (k in 1 until n) {
@@ -633,7 +710,7 @@ class EmergencyStrobeDetector {
                 lastSign = sign
             }
         }
-        return if (reversals >= 2) (vMax - vMin) * 2.8f else 0f
+        return if (reversals >= 2) (vMax - vMin) * gain else 0f
     }
 
     private fun cellToNormalizedBox(cellIdx: Int, cls: String, sub: String, conf: Float): VisionDetectionBox {
@@ -658,13 +735,14 @@ class EmergencyStrobeDetector {
         private const val GRID_W = 16
         private const val GRID_H = 6
         private const val GRID_CELLS = GRID_W * GRID_H
-        private const val HISTORY_LEN = 6
+        private const val HISTORY_LEN = 8
         private const val MIN_OSCILLATION_FRAMES = 4
         private const val STALE_RESET_MS = 2_600L
-        private const val HORIZON_Y1 = 0.34f
-        private const val HORIZON_Y2 = 0.74f
-        private const val EMERGENCY_CELL_THRESHOLD = 0.075f
-        private const val EMERGENCY_FAST_THRESHOLD = 0.16f
+        private const val EMERGENCY_HOLD_MS = 2_400L
+        private const val HORIZON_Y1 = 0.28f
+        private const val HORIZON_Y2 = 0.76f
+        private const val EMERGENCY_CELL_THRESHOLD = 0.065f
+        private const val EMERGENCY_FAST_THRESHOLD = 0.12f
         private const val WORK_ZONE_CELL_THRESHOLD = 0.090f
     }
 }

@@ -196,6 +196,65 @@ class TboxAssistEngineTests {
             }
         }
         assertTrue("Flashing blue-only trooper strobe must trigger emergencyVehicle", blueTriggered)
+
+        // 5. Nighttime overexposed cyan-blue core police LED (high-gain Comma Four night bloom, r=165, g=225, b=255)
+        val det5 = EmergencyStrobeDetector()
+        var nightCyanBlueTriggered = false
+        for (i in 0 until 8) {
+            val px = IntArray(w * h) { rgb(14, 16, 22) }
+            if (i % 2 == 0) {
+                for (y in 46..54) {
+                    for (x in 102..110) {
+                        px[y * w + x] = rgb(165, 225, 255) // Clipped night blue LED core
+                    }
+                }
+            }
+            val res = det5.analyzeArgb(px, w, h, nowMs = 1_000L + i * 100L)
+            if (res.emergencyVehicle) {
+                nightCyanBlueTriggered = true
+                break
+            }
+        }
+        assertTrue("Nighttime overexposed cyan-blue police strobe core must trigger emergencyVehicle", nightCyanBlueTriggered)
+
+        // 6. Dual-sided alternating Left-Blue <-> Right-Blue trooper bar inside adjacent cells (Alabama/GA/TN style)
+        val det6 = EmergencyStrobeDetector()
+        var dualAltBlueTriggered = false
+        for (i in 0 until 8) {
+            val px = IntArray(w * h) { rgb(12, 15, 20) }
+            val xRange = if (i % 2 == 0) 70..76 else 82..88 // Left cell (gx=7) vs Right cell (gx=8)
+            for (y in 46..52) {
+                for (x in xRange) {
+                    px[y * w + x] = rgb(40, 120, 245)
+                }
+            }
+            val res = det6.analyzeArgb(px, w, h, nowMs = 1_000L + i * 100L)
+            if (res.emergencyVehicle) {
+                dualAltBlueTriggered = true
+                break
+            }
+        }
+        assertTrue("Alternating Left-Blue <-> Right-Blue trooper bar must trigger via single-cell oscillation", dualAltBlueTriggered)
+
+        // 7. Right-shoulder police cruiser at outer right column (gx = 15) passing at highway speed
+        val det7 = EmergencyStrobeDetector()
+        var shoulderBlueTriggered = false
+        for (i in 0 until 8) {
+            val px = IntArray(w * h) { rgb(12, 15, 20) }
+            if (i % 2 == 0) {
+                for (y in 48..56) {
+                    for (x in 151..158) {
+                        px[y * w + x] = rgb(35, 110, 250)
+                    }
+                }
+            }
+            val res = det7.analyzeArgb(px, w, h, nowMs = 1_000L + i * 100L)
+            if (res.emergencyVehicle) {
+                shoulderBlueTriggered = true
+                break
+            }
+        }
+        assertTrue("Right-shoulder flashing blue cruiser at outer edge must trigger emergencyVehicle", shoulderBlueTriggered)
     }
 
     @Test

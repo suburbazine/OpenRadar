@@ -125,7 +125,14 @@ class TboxVisionEngine(
 
     // Temporal filters
     private val trafficLightFilter = TrafficLightTemporalFilter()
+    private val strobeLock = Any()
     private val strobeDetector = EmergencyStrobeDetector()
+    @Volatile private var latestStrobeResult = EmergencyStrobeDetector.Result(false, 0f, null, false, 0f, null)
+    @Volatile private var latestStrobeAtMs: Long = 0L
+    @Volatile private var strobeFramesInWindow: Int = 0
+    @Volatile private var windowPeakBlue: Float = 0f
+    @Volatile private var windowPeakRed: Float = 0f
+    @Volatile private var lastLoggedEmergencyActive: Boolean = false
     private val speedSignFilter = SpeedSignTemporalFilter()
 
     // FPS tracking
@@ -140,7 +147,15 @@ class TboxVisionEngine(
     fun reset() {
         executor.execute {
             trafficLightFilter.reset()
-            strobeDetector.reset()
+            synchronized(strobeLock) {
+                strobeDetector.reset()
+                latestStrobeResult = EmergencyStrobeDetector.Result(false, 0f, null, false, 0f, null)
+                latestStrobeAtMs = 0L
+                strobeFramesInWindow = 0
+                windowPeakBlue = 0f
+                windowPeakRed = 0f
+                lastLoggedEmergencyActive = false
+            }
             speedSignFilter.reset()
             latestRawOcrBlocks = null
             fpsWindowStartMs = 0L
@@ -149,6 +164,61 @@ class TboxVisionEngine(
             val idle = TboxVisionSnapshot(delegate = if (interpreter != null) activeDelegateName else "IDLE")
             _snapshot.value = idle
             onSnapshotUpdated?.invoke(idle)
+        }
+    }
+
+    /**
+     * Lightweight ~10 FPS dedicated emergency strobe & work-zone pass (<0.5 ms on 160x90 full frame).
+     * Runs independently of EfficientDet's 76 ms CPU cadence and HORIZON_ZOOM alternation so 2–4 Hz
+     * police blue/red/white LED lightbars never suffer temporal aliasing or 2-second highway lag.
+     */
+    fun submitStrobeArgb(
+        argb: IntArray,
+        width: Int,
+        height: Int,
+        settings: CommaArSettings,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        if (closed || !settings.enabled || !settings.tboxVisionEnabled || !settings.visionEmergencyLightsEnabled) return
+        if (width < 32 || height < 32 || argb.size < width * height) return
+
+        val res = synchronized(strobeLock) {
+            val r = strobeDetector.analyzeArgb(argb, width, height, nowMs)
+            latestStrobeResult = r
+            latestStrobeAtMs = nowMs
+            strobeFramesInWindow++
+            if (r.peakBlue > windowPeakBlue) windowPeakBlue = r.peakBlue
+            if (r.peakRed > windowPeakRed) windowPeakRed = r.peakRed
+            if (r.emergencyVehicle && !lastLoggedEmergencyActive) {
+                Log.i(
+                    TAG,
+                    "EMERGENCY STROBE DETECTED: mode=${r.emergencyMode} conf=${"%.2f".format(r.emergencyConf)} " +
+                        "score=${"%.3f".format(r.bestEmergencyScore)} peakB=${"%.3f".format(r.peakBlue)} peakR=${"%.3f".format(r.peakRed)}",
+                )
+            }
+            lastLoggedEmergencyActive = r.emergencyVehicle
+            r
+        }
+
+        val prev = _snapshot.value
+        val emergChanged = res.emergencyVehicle != prev.emergencyVehicle
+        val wzChanged = res.workZone && !prev.workZone
+        if (emergChanged || wzChanged || res.emergencyVehicle) {
+            val filteredBoxes = prev.boxes.filterNot { it.cls == "emergency" || it.cls == "work_zone" }.toMutableList()
+            res.emergencyBox?.let { filteredBoxes.add(0, it) }
+            res.workZoneBox?.let { filteredBoxes.add(it) }
+            val updated = prev.copy(
+                emergencyVehicle = res.emergencyVehicle,
+                emergencyConf = res.emergencyConf,
+                workZone = res.workZone || prev.signWorkZone,
+                workZoneConf = max(res.workZoneConf, if (prev.signWorkZone) prev.signConf else 0f),
+                boxes = filteredBoxes.take(8),
+                updatedAtMs = nowMs,
+            )
+            _snapshot.value = updated
+            if (emergChanged || wzChanged) {
+                onSnapshotUpdated?.invoke(updated)
+            }
         }
     }
 
@@ -215,6 +285,17 @@ class TboxVisionEngine(
             if (scaled !== bitmap) scaled.recycle()
             effectiveRoi = VisionRoi.FULL
         } else {
+            // Also feed lightweight 160x90 full-frame strobe pass on zoom turns so AR TextureView mode
+            // never drops strobe cadence to half FPS while alternating HORIZON_ZOOM!
+            if (settings.visionEmergencyLightsEnabled) {
+                val strobeScaled = runCatching { Bitmap.createScaledBitmap(bitmap, 160, 90, false) }.getOrNull()
+                if (strobeScaled != null) {
+                    val sPx = IntArray(160 * 90)
+                    runCatching { strobeScaled.getPixels(sPx, 0, 160, 0, 0, 160, 90) }
+                    if (strobeScaled !== bitmap) strobeScaled.recycle()
+                    submitStrobeArgb(sPx, 160, 90, settings, nowMs)
+                }
+            }
             // Horizon-band zoom crop extracted directly from higher-res TextureView bitmap with exact sub-pixel ROI mapping
             val bw = bitmap.width
             val bh = bitmap.height
@@ -979,9 +1060,30 @@ class TboxVisionEngine(
             TrafficLightTemporalFilter.Result(TrafficLightState.NONE, 0f, false)
         }
 
-        // 2. Run Multi-Frame Emergency Strobe & Work-Zone Detector (<1 ms!)
+        // 2. Multi-Frame Emergency Strobe & Work-Zone Detector (<0.5 ms):
+        // Reuse the dedicated ~10 FPS headless strobe result when fresh (<180 ms) to avoid double-feeding.
         val strobe = if (settings.visionEmergencyLightsEnabled) {
-            strobeDetector.analyzeArgb(argb, width, height, nowMs)
+            synchronized(strobeLock) {
+                if (latestStrobeAtMs > 0L && (nowMs - latestStrobeAtMs) <= 180L) {
+                    latestStrobeResult
+                } else {
+                    val r = strobeDetector.analyzeArgb(argb, width, height, nowMs)
+                    latestStrobeResult = r
+                    latestStrobeAtMs = nowMs
+                    strobeFramesInWindow++
+                    if (r.peakBlue > windowPeakBlue) windowPeakBlue = r.peakBlue
+                    if (r.peakRed > windowPeakRed) windowPeakRed = r.peakRed
+                    if (r.emergencyVehicle && !lastLoggedEmergencyActive) {
+                        Log.i(
+                            TAG,
+                            "EMERGENCY STROBE DETECTED: mode=${r.emergencyMode} conf=${"%.2f".format(r.emergencyConf)} " +
+                                "score=${"%.3f".format(r.bestEmergencyScore)} peakB=${"%.3f".format(r.peakBlue)} peakR=${"%.3f".format(r.peakRed)}",
+                        )
+                    }
+                    lastLoggedEmergencyActive = r.emergencyVehicle
+                    r
+                }
+            }
         } else {
             EmergencyStrobeDetector.Result(false, 0f, null, false, 0f, null)
         }
@@ -1010,9 +1112,15 @@ class TboxVisionEngine(
             val zFrames = windowZoomFrames
             val zEnt = windowZoomEntities
             val tlHits = windowTaillightPairs
+            val strobeCnt = strobeFramesInWindow
+            val pBlue = windowPeakBlue
+            val pRed = windowPeakRed
             windowZoomFrames = 0
             windowZoomEntities = 0
             windowTaillightPairs = 0
+            strobeFramesInWindow = 0
+            windowPeakBlue = 0f
+            windowPeakRed = 0f
             Log.i(
                 TAG,
                 "Vision heartbeat #$totalInferredFrames: delegate=$activeDelegateName infer=${inferMs}ms " +
@@ -1021,7 +1129,7 @@ class TboxVisionEngine(
                     "raw=$rawDecodedCount peak=${"%.2f".format(peakTargetScore)}(c$peakTargetClass) " +
                     "any=${"%.2f".format(peakAnyScore)} veh=$nearbyVehicleCount boxes=${boxes.size} " +
                     "entities=${rawEntities.size} tlPairs=$taillightPairCount " +
-                    "emerg=${strobe.emergencyVehicle}(${"%.2f".format(strobe.emergencyConf)}) " +
+                    "emerg=${strobe.emergencyVehicle}(${strobe.emergencyMode}:${"%.2f".format(strobe.emergencyConf)} sf=$strobeCnt pB=${"%.3f".format(pBlue)} pR=${"%.3f".format(pRed)}) " +
                     "winZoom=${zEnt}/${zFrames}f winTl=$tlHits thermal=${thermal.tier.name}",
             )
         }

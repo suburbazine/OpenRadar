@@ -72,6 +72,7 @@ class CommaArClient(
     private val onTelemetrySample: ((CommaArTelemetry, Long) -> Unit)? = null,
     private val onConnectionLost: (() -> Unit)? = null,
     private val onVisionArgbFrame: ((IntArray, Int, Int, VisionRoi, Long) -> Unit)? = null,
+    private val onStrobeArgbFrame: ((IntArray, Int, Int, Long) -> Unit)? = null,
     private val onVisionSignOcrArgb: ((IntArray, Int, Int, Long) -> Unit)? = null,
     private val onAssistAck: ((Long, String, Double) -> Unit)? = null,
 ) {
@@ -124,6 +125,7 @@ class CommaArClient(
     private var outputSurface: Surface? = null
     private var configuredHeadless: Boolean = false
     private var visionArgbScratch: IntArray = IntArray(VISION_SAMPLE_SIZE * VISION_SAMPLE_SIZE)
+    private var strobeArgbScratch: IntArray = IntArray(STROBE_SAMPLE_W * STROBE_SAMPLE_H)
     private var signOcrScratch: IntArray = IntArray(SIGN_OCR_MAX_W * SIGN_OCR_MAX_H)
     @Volatile private var dynamicVisionIntervalMs: Long = VISION_MIN_INTERVAL_MS
     @Volatile private var dynamicSignOcrIntervalMs: Long = SIGN_OCR_MIN_INTERVAL_MS
@@ -136,6 +138,7 @@ class CommaArClient(
     }
 
     private var lastVisionEmitMs: Long = 0L
+    private var lastStrobeEmitMs: Long = 0L
     private var lastSignOcrEmitMs: Long = 0L
     private var signOcrSlotIndex: Int = 0
     private val signLumaHistScratch: IntArray = IntArray(256)
@@ -718,15 +721,36 @@ class CommaArClient(
                     outIdx >= 0 -> {
                         if (useHeadlessVision) {
                             val wantVision = (nowMs - lastVisionEmitMs) >= dynamicVisionIntervalMs
+                            val wantStrobe = onStrobeArgbFrame != null &&
+                                currentSettings.visionEmergencyLightsEnabled &&
+                                (nowMs - lastStrobeEmitMs) >= STROBE_MIN_INTERVAL_MS
                             val wantSignOcr = onVisionSignOcrArgb != null &&
                                 currentSettings.visionSpeedSignOcrEnabled &&
                                 dynamicSignOcrAllowed &&
                                 (nowMs - lastSignOcrEmitMs) >= dynamicSignOcrIntervalMs
-                            if (wantVision || wantSignOcr) {
+                            if (wantVision || wantStrobe || wantSignOcr) {
                                 val outImg = runCatching { codec.getOutputImage(outIdx) }.getOrNull()
                                 if (outImg != null) {
                                     val wallNow = System.currentTimeMillis()
                                     try {
+                                        if (wantStrobe) {
+                                            lastStrobeEmitMs = nowMs
+                                            val strobeRoi = subsampleYuv420ToArgb(
+                                                image = outImg,
+                                                outArgb = strobeArgbScratch,
+                                                dstW = STROBE_SAMPLE_W,
+                                                dstH = STROBE_SAMPLE_H,
+                                                roi = VisionRoi.FULL,
+                                            )
+                                            if (strobeRoi != null) {
+                                                onStrobeArgbFrame?.invoke(
+                                                    strobeArgbScratch,
+                                                    STROBE_SAMPLE_W,
+                                                    STROBE_SAMPLE_H,
+                                                    wallNow,
+                                                )
+                                            }
+                                        }
                                         if (wantVision) {
                                             lastVisionEmitMs = nowMs
                                             val wantZoom = currentSettings.visionMultiEntityTrackingEnabled &&
@@ -1154,6 +1178,9 @@ class CommaArClient(
         private const val INPUT_DEQUEUE_TIMEOUT_US = 8_000L
         private const val VISION_SAMPLE_SIZE = 320
         private const val VISION_MIN_INTERVAL_MS = 200L // 5 FPS thermal-safe NPU budget
+        private const val STROBE_SAMPLE_W = 160
+        private const val STROBE_SAMPLE_H = 90
+        private const val STROBE_MIN_INTERVAL_MS = 100L // ~10 FPS dedicated emergency strobe pass (<0.4 ms)
         private const val SIGN_OCR_MIN_INTERVAL_MS = 320L // ~3.1 Hz native-res highway sign OCR
         private const val SIGN_OCR_MAX_W = 800
         private const val SIGN_OCR_MAX_H = 440

@@ -223,6 +223,7 @@ class RadarEngineController(private val appContext: Context) {
         onTelemetrySample = ::handleCommaTelemetrySample,
         onConnectionLost = ::handleCommaDisconnected,
         onVisionArgbFrame = ::handleHeadlessVisionArgbFrame,
+        onStrobeArgbFrame = ::handleHeadlessStrobeArgbFrame,
         onVisionSignOcrArgb = ::handleHeadlessSignOcrArgbFrame,
         onAssistAck = ::handleBridgeAssistAck,
     )
@@ -735,6 +736,18 @@ class RadarEngineController(private val appContext: Context) {
 
         // Pump bidirectional Tactical + Vision advisory bridge back to Comma (2 Hz steady / instant on change)
         maybeSendTboxAssistUplink(nowMs, force = false)
+    }
+
+    private fun handleHeadlessStrobeArgbFrame(argb: IntArray, width: Int, height: Int, nowMs: Long) {
+        val cfg = settings.value.commaAr
+        if (!cfg.enabled || !cfg.tboxVisionEnabled || !cfg.visionEmergencyLightsEnabled) return
+        tboxVisionEngine.submitStrobeArgb(
+            argb = argb,
+            width = width,
+            height = height,
+            settings = cfg,
+            nowMs = nowMs,
+        )
     }
 
     private fun handleHeadlessVisionArgbFrame(argb: IntArray, width: Int, height: Int, roi: VisionRoi, nowMs: Long) {
