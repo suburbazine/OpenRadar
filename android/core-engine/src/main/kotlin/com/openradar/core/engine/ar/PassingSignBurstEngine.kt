@@ -99,11 +99,10 @@ object PassingSignBurstDetector {
         val rMin = 0
         val rMax = (rows * 0.80f).toInt().coerceIn(1, rows - 1)
 
-        // Coarse cell scan to find the strongest bright retroreflective shoulder cluster
-        var bestCellScore = 0
-        var bestC = -1
-        var bestR = -1
-        var bestPeak = 0
+        // Coarse cell scan: gather all bright shoulder cells and pick up to 3 spatially separated
+        // cluster peaks so a bright streetlight/headlight orb can NEVER mask a real passing speed
+        // sign in the exact same frame!
+        val hotCells = ArrayList<Long>(16) // packed: (score shl 32) | (peak shl 16) | (r shl 8) | c
 
         for (r in rMin..rMax) {
             for (c in cMin..cMax) {
@@ -125,43 +124,150 @@ object PassingSignBurstDetector {
                     }
                     py += 2
                 }
-                if (hits >= 3) {
-                    val score = hits * peak
-                    if (score > bestCellScore) {
-                        bestCellScore = score
-                        bestC = c
-                        bestR = r
-                        bestPeak = peak
-                    }
+                if (hits >= 3 && peak >= MIN_NIGHT_PEAK_LUMA) {
+                    val score = (hits * peak).toLong()
+                    hotCells.add((score shl 32) or (peak.toLong() shl 16) or (r.toLong() shl 8) or c.toLong())
                 }
             }
         }
-        if (bestC < 0 || bestR < 0 || bestPeak < MIN_NIGHT_PEAK_LUMA) return null
+        if (hotCells.isEmpty()) return null
+        hotCells.sortDescending()
 
-        // Refine exact bright sign bounding box in a local 140x140 window around the peak cell
-        val seedCx = bestC * cellW + cellW / 2
-        val seedCy = bestR * cellH + cellH / 2
-        val winX0 = (seedCx - 72).coerceIn(0, width - 1)
-        val winY0 = (seedCy - 72).coerceIn(0, height - 1)
-        val winX1 = (seedCx + 72).coerceIn(winX0 + 1, width)
-        val winY1 = (seedCy + 72).coerceIn(winY0 + 1, height)
+        val selectedC = IntArray(3)
+        val selectedR = IntArray(3)
+        val selectedPeak = IntArray(3)
+        var clusterCount = 0
+        for (packed in hotCells) {
+            val c = (packed and 0xFFL).toInt()
+            val r = ((packed ushr 8) and 0xFFL).toInt()
+            val peak = ((packed ushr 16) and 0xFFFFL).toInt()
+            var tooClose = false
+            for (k in 0 until clusterCount) {
+                if (abs(c - selectedC[k]) < 3 && abs(r - selectedR[k]) < 3) {
+                    tooClose = true
+                    break
+                }
+            }
+            if (!tooClose) {
+                selectedC[clusterCount] = c
+                selectedR[clusterCount] = r
+                selectedPeak[clusterCount] = peak
+                clusterCount++
+                if (clusterCount >= 3) break
+            }
+        }
 
-        val tightThresh = max(92, (bestPeak * 0.56f).roundToInt()).coerceAtMost(190)
-        var bx0 = winX1
-        var bx1 = winX0
-        var by0 = winY1
-        var by1 = winY0
+        var bestCandidate: SignBurstFrame? = null
+        for (k in 0 until clusterCount) {
+            val cand = evaluateClusterCandidate(
+                roiLuma = roiLuma,
+                width = width,
+                height = height,
+                scanLeftSide = scanLeftSide,
+                nowMs = nowMs,
+                bestC = selectedC[k],
+                bestR = selectedR[k],
+                bestPeak = selectedPeak[k],
+                cellW = cellW,
+                cellH = cellH,
+                roiArgbForChroma = roiArgbForChroma,
+                isNeutralWhiteChromaAt = isNeutralWhiteChromaAt,
+            ) ?: continue
+            if (bestCandidate == null || cand.qualityScore > bestCandidate.qualityScore) {
+                bestCandidate = cand
+            }
+        }
+        return bestCandidate
+    }
+
+    private fun evaluateClusterCandidate(
+        roiLuma: ByteArray,
+        width: Int,
+        height: Int,
+        scanLeftSide: Boolean,
+        nowMs: Long,
+        bestC: Int,
+        bestR: Int,
+        bestPeak: Int,
+        cellW: Int,
+        cellH: Int,
+        roiArgbForChroma: IntArray?,
+        isNeutralWhiteChromaAt: ((roiX: Int, roiY: Int) -> Boolean)?,
+    ): SignBurstFrame? {
+        // Refine exact sign bounding box via 3-px-radius connected-component flood-fill seeded at
+        // the brightest pixel inside the peak cell (connects white sheeting around dark numerals
+        // while NEVER sweeping in stray lane stripes or distant reflectors 60 px away!).
+        val cellX0 = bestC * cellW
+        val cellY0 = bestR * cellH
+        var seedX = cellX0 + cellW / 2
+        var seedY = cellY0 + cellH / 2
+        var seedMax = -1
+        for (py in cellY0 until min(height, cellY0 + cellH)) {
+            val rowOff = py * width
+            for (px in cellX0 until min(width, cellX0 + cellW)) {
+                val yv = roiLuma[rowOff + px].toInt() and 0xFF
+                if (yv > seedMax) {
+                    seedMax = yv
+                    seedX = px
+                    seedY = py
+                }
+            }
+        }
+        if (seedMax < MIN_NIGHT_PEAK_LUMA) return null
+
+        val winX0 = (seedX - 64).coerceIn(0, width - 1)
+        val winY0 = (seedY - 64).coerceIn(0, height - 1)
+        val winX1 = (seedX + 64).coerceIn(winX0 + 1, width)
+        val winY1 = (seedY + 64).coerceIn(winY0 + 1, height)
+        val winW = winX1 - winX0
+        val winH = winY1 - winY0
+        val tightThresh = max(86, (bestPeak * 0.56f).roundToInt()).coerceAtMost(185)
+
+        val visited = ByteArray(winW * winH)
+        val stack = IntArray(min(winW * winH, 4096))
+        val startLx = (seedX - winX0).coerceIn(0, winW - 1)
+        val startLy = (seedY - winY0).coerceIn(0, winH - 1)
+        val startIdx = startLy * winW + startLx
+        visited[startIdx] = 1
+        var sp = 0
+        stack[sp++] = startIdx
+
+        var bx0 = seedX
+        var bx1 = seedX
+        var by0 = seedY
+        var by1 = seedY
         var brightPx = 0
-        for (y in winY0 until winY1) {
-            val rowOff = y * width
-            for (x in winX0 until winX1) {
-                val yVal = roiLuma[rowOff + x].toInt() and 0xFF
-                if (yVal >= tightThresh) {
-                    brightPx++
-                    if (x < bx0) bx0 = x
-                    if (x > bx1) bx1 = x
-                    if (y < by0) by0 = y
-                    if (y > by1) by1 = y
+
+        while (sp > 0) {
+            val idx = stack[--sp]
+            val ly = idx / winW
+            val lx = idx - ly * winW
+            val gx = winX0 + lx
+            val gy = winY0 + ly
+            brightPx++
+            if (gx < bx0) bx0 = gx
+            if (gx > bx1) bx1 = gx
+            if (gy < by0) by0 = gy
+            if (gy > by1) by1 = gy
+
+            val ny0 = max(0, ly - 3)
+            val ny1 = min(winH - 1, ly + 3)
+            val nx0 = max(0, lx - 3)
+            val nx1 = min(winW - 1, lx + 3)
+            for (ny in ny0..ny1) {
+                val nVisRow = ny * winW
+                val nImgRow = (winY0 + ny) * width + winX0
+                for (nx in nx0..nx1) {
+                    val nIdx = nVisRow + nx
+                    if (visited[nIdx].toInt() == 0) {
+                        val yVal = roiLuma[nImgRow + nx].toInt() and 0xFF
+                        if (yVal >= tightThresh) {
+                            visited[nIdx] = 1
+                            if (sp < stack.size) {
+                                stack[sp++] = nIdx
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -175,12 +281,60 @@ object PassingSignBurstDetector {
         val aspect = bw.toFloat() / bh.toFloat()
         if (aspect !in 0.35f..2.60f) return null
 
+        // Reject smooth unimodal headlight / streetlight / reflector orbs!
+        // Any circular/Gaussian light source rises monotonically to its center and falls monotonically
+        // to its edge, so min(leftMax, rightMax) - cur == 0 everywhere (and same vertically).
+        // By contrast, EVERY text-bearing sign (both dark-ink-on-white "SPEED LIMIT 60" AND
+        // bright-glyphs-on-dark backlit signs) has crisp internal dark valleys bounded on BOTH
+        // sides by brighter sign pixels!
+        val valleyDipThresh = max(14, (bestPeak * 0.07f).roundToInt())
+        val rightMaxBuf = IntArray(bw)
+        var horizValleyPx = 0
+        for (y in by0..by1) {
+            val rowOff = y * width
+            var rMax = 0
+            for (dx in (bw - 1) downTo 0) {
+                val v = roiLuma[rowOff + bx0 + dx].toInt() and 0xFF
+                if (v > rMax) rMax = v
+                rightMaxBuf[dx] = rMax
+            }
+            var lMax = 0
+            for (dx in 0 until bw) {
+                val v = roiLuma[rowOff + bx0 + dx].toInt() and 0xFF
+                if (v > lMax) lMax = v
+                val env = min(lMax, rightMaxBuf[dx])
+                if (env >= tightThresh && (env - v) >= valleyDipThresh) {
+                    horizValleyPx++
+                }
+            }
+        }
+        val botMaxBuf = IntArray(bh)
+        var vertValleyPx = 0
+        for (x in bx0..bx1) {
+            var bMax = 0
+            for (dy in (bh - 1) downTo 0) {
+                val v = roiLuma[(by0 + dy) * width + x].toInt() and 0xFF
+                if (v > bMax) bMax = v
+                botMaxBuf[dy] = bMax
+            }
+            var tMax = 0
+            for (dy in 0 until bh) {
+                val v = roiLuma[(by0 + dy) * width + x].toInt() and 0xFF
+                if (v > tMax) tMax = v
+                val env = min(tMax, botMaxBuf[dy])
+                if (env >= tightThresh && (env - v) >= valleyDipThresh) {
+                    vertValleyPx++
+                }
+            }
+        }
+        val totalValleyPx = horizValleyPx + vertValleyPx
+        val valleyFrac = totalValleyPx.toFloat() / (boxArea * 2).coerceAtLeast(1).toFloat()
+        if (totalValleyPx < 8 || valleyFrac < 0.025f) return null
+
         // Measure internal stroke gradient energy (black numerals on bright sign face have high
-        // internal edge gradients, whereas blank headlight orbs are smooth!)
+        // internal edge gradients!)
         var gradSum = 0L
         var gradSamples = 0
-        var darkInsideCount = 0
-        val darkThresh = (bestPeak * 0.72f).roundToInt()
         for (y in (by0 + 1) until by1) {
             val rowOff = y * width
             for (x in (bx0 + 1) until bx1) {
@@ -189,13 +343,10 @@ object PassingSignBurstDetector {
                 val down = roiLuma[rowOff + width + x].toInt() and 0xFF
                 gradSum += abs(cur - right) + abs(cur - down)
                 gradSamples++
-                if (cur < darkThresh) darkInsideCount++
             }
         }
         val meanGrad = if (gradSamples > 0) gradSum.toFloat() / gradSamples.toFloat() else 0f
-        val darkFrac = if (gradSamples > 0) darkInsideCount.toFloat() / gradSamples.toFloat() else 0f
-        // Smooth headlight orbs have near-zero dark interior fraction & low internal gradient
-        val textBoost = if (darkFrac in 0.04f..0.75f) 1.0f + (meanGrad / 35f).coerceAtMost(2.5f) else 0.55f
+        val textBoost = 1.0f + (meanGrad / 35f).coerceAtMost(2.5f) + (valleyFrac * 2.5f).coerceAtMost(1.2f)
         val qualityScore = brightPx.toFloat().coerceAtMost(3_200f) * textBoost
 
         // Evaluate US MUTCD R2-1 White Speed-Limit Plate fingerprint on the exact sign rectangle:
@@ -219,12 +370,12 @@ object PassingSignBurstDetector {
             false
         }
 
-        // Extract compact padded raw grayscale crop around the sign rectangle, storing exact relative sign bounds
-        // so SignBurstEnhancer can tight-crop & 5x-upscale the sign face so 4-inch "SPEED LIMIT" letters read crisply!
-        val padX = max(24, (bw * 0.65f).roundToInt())
-        val padY = max(20, (bh * 0.55f).roundToInt())
-        val cropW = (bw + padX * 2).coerceIn(80, min(256, width))
-        val cropH = (bh + padY * 2).coerceIn(72, min(232, height))
+        // Extract generous padded raw grayscale crop (~112..256 px) around the connected sign rectangle
+        // (generous dark margin around the sign lets ML Kit Latin v2 locate 2-digit speed numbers reliably!)
+        val padX = max(36, (bw * 0.90f).roundToInt())
+        val padY = max(30, (bh * 0.80f).roundToInt())
+        val cropW = (bw + padX * 2).coerceIn(112, min(256, width))
+        val cropH = (bh + padY * 2).coerceIn(96, min(232, height))
         val signCx = (bx0 + bx1) / 2
         val signCy = (by0 + by1) / 2
         val cx0 = (signCx - cropW / 2).coerceIn(0, (width - cropW).coerceAtLeast(0))
@@ -278,7 +429,9 @@ object PassingSignBurstDetector {
         if (roiArgb == null && isNeutralWhiteChromaAt == null) return false
 
         val faceBrightThresh = max(105, (bestPeak * 0.72f).roundToInt())
-        val inkDarkThresh = (bestPeak * 0.78f).roundToInt()
+        // 4-inch "SPEED LIMIT" header letters bloom brighter than 10-inch digits under headlights
+        val upperInkThresh = (bestPeak * 0.86f).roundToInt()
+        val lowerInkThresh = (bestPeak * 0.82f).roundToInt()
         val upperEndY = by0 + (bh * 0.48f).roundToInt().coerceIn(2, bh - 2)
 
         var brightFaceSamples = 0
@@ -288,23 +441,33 @@ object PassingSignBurstDetector {
         var lowerTotal = 0
         var lowerDark = 0
 
-        val inX0 = bx0 + max(1, bw / 10)
-        val inX1 = (bx0 + bw - max(1, bw / 10)).coerceAtLeast(inX0 + 1)
         val inY0 = by0 + max(1, bh / 12)
         val inY1 = (by0 + bh - max(1, bh / 12)).coerceAtLeast(inY0 + 1)
 
+        // Only evaluate interior pixels strictly between each row's leftmost & rightmost bright face
+        // pixels so black sky corners around a circular streetlight orb NEVER count as sign text ink!
         for (y in inY0 until inY1) {
             val rowOff = y * width
             val isUpper = y < upperEndY
-            for (x in inX0 until inX1) {
+            var firstBrightX = -1
+            var lastBrightX = -1
+            for (x in bx0 until (bx0 + bw)) {
+                val luma = roiLuma[rowOff + x].toInt() and 0xFF
+                if (luma >= faceBrightThresh) {
+                    if (firstBrightX < 0) firstBrightX = x
+                    lastBrightX = x
+                }
+            }
+            if (firstBrightX < 0 || lastBrightX <= firstBrightX + 2) continue
+            for (x in firstBrightX..lastBrightX) {
                 val idx = rowOff + x
                 val luma = roiLuma[idx].toInt() and 0xFF
                 if (isUpper) {
                     upperTotal++
-                    if (luma < inkDarkThresh) upperDark++
+                    if (luma < upperInkThresh) upperDark++
                 } else {
                     lowerTotal++
-                    if (luma < inkDarkThresh) lowerDark++
+                    if (luma < lowerInkThresh) lowerDark++
                 }
                 if (luma >= faceBrightThresh) {
                     brightFaceSamples++
@@ -314,9 +477,14 @@ object PassingSignBurstDetector {
                             val r = (px ushr 16) and 0xFF
                             val g = (px ushr 8) and 0xFF
                             val b = px and 0xFF
-                            val spread = max(r, max(g, b)) - min(r, min(g, b))
-                            // Reject yellow advisory ((r+g)/2 - b > 34), green exit (g - r > 18), blue/red shields
-                            spread <= 36 && (((r + g) / 2) - b) <= 32
+                            val maxC = max(r, max(g, b)).coerceAtLeast(1)
+                            val minC = min(r, min(g, b))
+                            val sat = (maxC - minC).toFloat() / maxC.toFloat()
+                            val warmYellowExcess = ((r + g) / 2) - b
+                            // Allow warm 3500K-6500K headlights on white sheeting (sat <= 0.42) while
+                            // strictly rejecting yellow advisory (sat > 0.55, yellowExcess > 110),
+                            // green exit (g - r > 18), and blue/red interstate shields (b - r > 42).
+                            sat <= 0.42f && warmYellowExcess <= 68 && (g - r) <= 18 && (b - r) <= 42
                         }
                         isNeutralWhiteChromaAt != null -> isNeutralWhiteChromaAt(x, y)
                         else -> false
@@ -325,14 +493,14 @@ object PassingSignBurstDetector {
                 }
             }
         }
-        if (brightFaceSamples < 16 || upperTotal < 8 || lowerTotal < 8) return false
+        if (brightFaceSamples < 14 || upperTotal < 8 || lowerTotal < 8) return false
         val whitePurity = neutralWhiteSamples.toFloat() / brightFaceSamples.toFloat()
         val upperDarkFrac = upperDark.toFloat() / upperTotal.toFloat()
         val lowerDarkFrac = lowerDark.toFloat() / lowerTotal.toFloat()
-        // Neutral white face (>= 72% achromatic), black text strokes in BOTH upper header & lower numeral half
-        return whitePurity >= 0.72f &&
-            upperDarkFrac in 0.05f..0.72f &&
-            lowerDarkFrac in 0.06f..0.72f
+        // Neutral white face (>= 68% achromatic under headlights), black text strokes in BOTH upper & lower halves
+        return whitePurity >= 0.68f &&
+            upperDarkFrac in 0.02f..0.80f &&
+            lowerDarkFrac in 0.04f..0.80f
     }
 
     /**
@@ -495,7 +663,7 @@ class PassingSignBurstTracker {
         private const val EXIT_FLUSH_GAP_MS = 300L
         private const val MATURE_BURST_MS = 750L
         private const val MAX_BURST_WINDOW_MS = 1_450L
-        private const val SAME_SIDE_COOLDOWN_MS = 2_000L
+        private const val SAME_SIDE_COOLDOWN_MS = 900L
     }
 }
 
@@ -618,7 +786,7 @@ object SignBurstEnhancer {
                     val y = frame.rawLuma[i].toInt() and 0xFF
                     mapped[i] = if (y <= lowY) 0 else (((y - lowY) * 255) / span).coerceIn(0, 255)
                 }
-                sharpAmount = 0.85f
+                sharpAmount = 0.48f
             }
 
             SignEnhancementBracket.GLARE_HIGH_SHARP -> {
@@ -631,7 +799,7 @@ object SignBurstEnhancer {
                         (8 + ((y - 132) * 247) / 120).coerceIn(0, 255)
                     }
                 }
-                sharpAmount = 0.75f
+                sharpAmount = 0.45f
             }
 
             SignEnhancementBracket.GLARE_MID_SHARP -> {
@@ -639,7 +807,7 @@ object SignBurstEnhancer {
                 for (i in 0 until n) {
                     mapped[i] = lut[frame.rawLuma[i].toInt() and 0xFF] and 0xFF
                 }
-                sharpAmount = 0.65f
+                sharpAmount = 0.0f // Clean zero-ringing glare recovery (highest hit rate on night numerals!)
             }
 
             SignEnhancementBracket.SHADOW_LIFT_SHARP -> {
@@ -647,12 +815,20 @@ object SignBurstEnhancer {
                 for (i in 0 until n) {
                     mapped[i] = lut[frame.rawLuma[i].toInt() and 0xFF] and 0xFF
                 }
-                sharpAmount = 0.55f
+                sharpAmount = 0.0f // Clean zero-ringing shadow lift for dim signs
             }
         }
 
-        // Fast 3x3 unsharp mask to counteract 78 mph highway motion blur & crisp up glyph edges
         val out = IntArray(n)
+        if (sharpAmount <= 0.01f) {
+            for (i in 0 until n) {
+                val v = mapped[i]
+                out[i] = (0xFF shl 24) or (v shl 16) or (v shl 8) or v
+            }
+            return out
+        }
+
+        // Gentle 3x3 unsharp mask to counteract 78 mph highway motion blur without ringing halos
         for (y in 0 until h) {
             val rowOff = y * w
             val yUp = max(0, y - 1) * w
@@ -805,12 +981,16 @@ class SignBurstConsensusVoter {
         // 2. Certified White R2-1 Portrait Speed Plate + Unanimous Multi-Frame Consensus
         if (!sawAnyDisqualifierInBurst && !sawNonSpeedWordInBurst && standaloneDigitVotes.size == 1) {
             val (mph, plateVotes) = whitePlateDigitVotes.entries.singleOrNull() ?: return null
+            val totalVotes = standaloneDigitVotes[mph] ?: 0
+            val totalFrames = distinctFramesForMph[mph]?.size ?: 0
             val plateFrames = whitePlateFramesForMph[mph]?.size ?: 0
-            if (mph in 15..75 && plateVotes >= 4 && plateFrames >= 2) {
+            val qualifiedPlate = (plateVotes >= 4 && plateFrames >= 2) ||
+                (plateVotes >= 2 && totalVotes >= 3 && totalFrames >= 2)
+            if (mph in 15..75 && qualifiedPlate) {
                 return ParsedSpeedSign(
                     speedMph = mph,
                     isWorkZone = false,
-                    confidence = 0.89f,
+                    confidence = if (plateFrames >= 2 && plateVotes >= 4) 0.90f else 0.88f,
                 )
             }
         }

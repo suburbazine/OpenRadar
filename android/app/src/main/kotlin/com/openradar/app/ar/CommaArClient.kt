@@ -970,9 +970,9 @@ class CommaArClient(
                     if (uPos in 0 until uLim && vPos in 0 until vLim) {
                         val u = (uBuf.get(uPos).toInt() and 0xFF) - 128
                         val v = (vBuf.get(vPos).toInt() and 0xFF) - 128
-                        // Neutral white sheeting stays near (0, 0) chroma; yellow advisory (u << -22),
-                        // green exit (u < -15, v < -15), and red/blue shields fall well outside!
-                        abs(u) <= 20 && abs(v) <= 20 && u >= -16
+                        // Neutral white sheeting under warm/cool headlights stays near (0, 0) chroma;
+                        // yellow advisory (u << -32), green exit (u < -22, v < -22), and blue/red shields fail!
+                        abs(u) <= 28 && abs(v) <= 28 && u >= -24
                     } else {
                         false
                     }

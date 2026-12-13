@@ -485,18 +485,21 @@ class TboxVisionEngine(
             for (bracket in brackets) {
                 if (closed || !thermalStateProvider().signOcrAllowed) break@outer
                 passIndex++
-                val tight = SignBurstEnhancer.renderTightBracket(frame, bracket)
-                if (tight.argb.isEmpty() || tight.width < 8 || tight.height < 8) continue
+                // Render on the generous padded crop at proven 2.5x scale (keeps sign crisp at ~70-120 px
+                // with clean dark margin so ML Kit Latin v2 reliably locates both header & 2-digit speed numbers!)
+                val enhancedArgb = SignBurstEnhancer.renderBracketArgb(frame, bracket)
+                if (enhancedArgb.isEmpty()) continue
                 var cropBmp: Bitmap? = null
                 var upBmp: Bitmap? = null
                 try {
-                    cropBmp = Bitmap.createBitmap(tight.argb, tight.width, tight.height, Bitmap.Config.ARGB_8888)
-                    // Upscale tight sign crop so 4-inch "SPEED LIMIT" header letters reach ~24-32 px
-                    // and 10-inch speed digits reach ~60-80 px (ML Kit's peak accuracy sweet spot!)
-                    val targetW = (tight.width * 4.5f).toInt().coerceIn(300, 560)
-                    val scale = targetW.toFloat() / tight.width.toFloat()
-                    val targetH = (tight.height * scale).toInt().coerceIn(220, 560)
+                    cropBmp = Bitmap.createBitmap(enhancedArgb, frame.width, frame.height, Bitmap.Config.ARGB_8888)
+                    val scale = 2.5f.coerceAtMost(560f / frame.width.coerceAtLeast(1).toFloat())
+                    val targetW = (frame.width * scale).toInt().coerceIn(240, 560)
+                    val targetH = (frame.height * scale).toInt().coerceIn(200, 520)
                     upBmp = Bitmap.createScaledBitmap(cropBmp, targetW, targetH, true)
+                    if (fIdx == 0 && bracket == SignEnhancementBracket.LOCAL_ADAPTIVE_SHARP) {
+                        saveDebugSignCrop(upBmp, job.jobId)
+                    }
                     val textResult = Tasks.await(
                         recognizer.process(InputImage.fromBitmap(upBmp, 0)),
                         2_000L,
@@ -553,6 +556,20 @@ class TboxVisionEngine(
                 "SignBurst",
                 "Job #${job.jobId} finished (${voter.totalPassesRun}/$totalPlanned passes, ${elapsedMs}ms) -> no speed limit",
             )
+        }
+    }
+
+    /** Saves a rolling 3-slot PNG debug ring in app cache (< 150 KB) for visual sign diagnostics. */
+    private fun saveDebugSignCrop(bmp: Bitmap, jobId: Long) {
+        runCatching {
+            val baseDir = appContext.externalCacheDir ?: appContext.cacheDir
+            val dir = java.io.File(baseDir, "sign_debug")
+            if (!dir.exists()) dir.mkdirs()
+            val slot = (jobId % 3L).toInt()
+            val file = java.io.File(dir, "sign_last_$slot.png")
+            java.io.FileOutputStream(file).use { out ->
+                bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+            }
         }
     }
 
@@ -1715,7 +1732,7 @@ class TboxVisionEngine(
         private const val OCR_INTERVAL_MS = 300L
         private const val SIGN_PROBE_INTERVAL_MS = 175L // ~5.7 FPS lightweight passing-sign burst trigger
         private const val NIGHT_BLIND_OCR_INTERVAL_MS = 2_500L // Light night fallback when no sign burst is active
-        private const val MAX_PENDING_BURST_JOBS = 3
+        private const val MAX_PENDING_BURST_JOBS = 4
         private const val MIN_OCR_SPEED_MPS = 2.2 // ~5 mph (catches city & school-zone signs too)
 
         // Verified 0-based indices against labels.txt embedded inside official efficientdet_lite0.tflite

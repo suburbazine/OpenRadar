@@ -49,7 +49,7 @@ class PassingSignBurstEngineTests {
     }
 
     @Test
-    fun detectorExtractsCompactSignCropAndScoresTextBearingSignHigherThanBlankOrb() {
+    fun detectorExtractsCompactSignCropAndRejectsBlankStreetlightOrb() {
         val w = 480
         val h = 260
         val stats = SignOcrToneMapper.LumaStats(meanLuma = 24, p95Luma = 52, maxLuma = 235)
@@ -61,15 +61,54 @@ class PassingSignBurstEngineTests {
         val candOrb = PassingSignBurstDetector.extractCandidateFromLuma(blankOrb, w, h, stats, scanLeftSide = false, nowMs = 1_000L)
 
         assertNotNull("Expected retroreflective shoulder sign candidate to be detected", candText)
-        assertNotNull(candOrb)
+        assertNull("Smooth unimodal blank headlight/streetlight orb must be rejected outright", candOrb)
         assertEquals("R", candText!!.side)
         assertTrue("Sign crop should be centered on shoulder sign (got ${candText.signCenterXNorm})", candText.signCenterXNorm in 0.65f..0.78f)
-        assertTrue("Text-bearing sign quality (${candText.qualityScore}) should beat smooth blank orb (${candOrb!!.qualityScore})", candText.qualityScore > candOrb.qualityScore)
 
         // Empty dark highway must return null
         val emptyDark = ByteArray(w * h) { 14.toByte() }
         val darkStats = SignOcrToneMapper.LumaStats(meanLuma = 14, p95Luma = 16, maxLuma = 22)
         assertNull(PassingSignBurstDetector.extractCandidateFromLuma(emptyDark, w, h, darkStats, scanLeftSide = false, nowMs = 1_200L))
+    }
+
+    @Test
+    fun detectorSkipsBrightGaussianStreetlightOrbAndCapturesCoexisting60MphSign() {
+        val w = 480
+        val h = 260
+        fun packRgb(r: Int, g: Int, b: Int): Int =
+            (0xFF shl 24) or ((r and 0xFF) shl 16) or ((g and 0xFF) shl 8) or (b and 0xFF)
+
+        val buf = IntArray(w * h) { packRgb(12, 12, 14) }
+        // 1. Brighter Gaussian round streetlight orb at (240, 60) -> peak=255!
+        val orbCx = 240; val orbCy = 60
+        for (y in (orbCy - 16)..(orbCy + 16)) {
+            for (x in (orbCx - 16)..(orbCx + 16)) {
+                val distSq = (x - orbCx) * (x - orbCx) + (y - orbCy) * (y - orbCy)
+                val v = (255.0 * kotlin.math.exp(-distSq / 64.0)).toInt().coerceIn(12, 255)
+                buf[y * w + x] = packRgb(v, v, v)
+            }
+        }
+        // Only the streetlight orb -> MUST return null!
+        val orbStats = SignOcrToneMapper.LumaStats(meanLuma = 22, p95Luma = 48, maxLuma = 255)
+        assertNull(
+            "Gaussian streetlight orb alone must NEVER queue a SignBurst job",
+            PassingSignBurstDetector.extractCandidateFromArgb(buf, w, h, orbStats, scanLeftSide = false, nowMs = 1_000L),
+        )
+
+        // 2. Add a real dimmer 26x34 white 60 mph sign at (370, 95) in the exact same frame!
+        val sx0 = 370; val sy0 = 95; val sw = 26; val sh = 34
+        for (y in sy0 until (sy0 + sh)) {
+            for (x in sx0 until (sx0 + sw)) {
+                val rx = x - sx0; val ry = y - sy0
+                val isUpper = (ry in 5..11) && (rx in 4..(sw - 5)) && ((rx % 3) == 0)
+                val isLower = (ry in 17..29) && (rx in 5..(sw - 6)) && ((rx % 4) in 1..2)
+                buf[y * w + x] = if (isUpper || isLower) packRgb(90, 88, 84) else packRgb(215, 208, 195)
+            }
+        }
+        val cand = PassingSignBurstDetector.extractCandidateFromArgb(buf, w, h, orbStats, scanLeftSide = false, nowMs = 1_100L)
+        assertNotNull("Detector must skip brighter streetlight orb and capture coexisting 60 mph sign", cand)
+        assertTrue("Selected candidate must be centered on the 60 mph sign at x~0.80 (got ${cand!!.signCenterXNorm})", cand.signCenterXNorm in 0.74f..0.85f)
+        assertTrue("Coexisting 60 mph sign must certify isWhiteR21Plate=true", cand.isWhiteR21Plate)
     }
 
     @Test
@@ -244,5 +283,79 @@ class PassingSignBurstEngineTests {
         if (greenCand != null) {
             assertTrue("Green exit sign must NOT certify as White R2-1 plate", !greenCand.isWhiteR21Plate)
         }
+
+        // 4. Warm-headlight white R2-1 speed limit sign (RGB 190, 170, 136) -> MUST certify White R2-1!
+        val warmWhiteArgb = makeColoredSignArgb(190, 170, 136)
+        val warmWhiteCand = PassingSignBurstDetector.extractCandidateFromArgb(warmWhiteArgb, w, h, stats, scanLeftSide = false, nowMs = 1_600L)
+        assertNotNull(warmWhiteCand)
+        assertTrue("Warm-headlight white R2-1 sign must certify isWhiteR21Plate=true", warmWhiteCand!!.isWhiteR21Plate)
+
+        // 5. Washed-out yellow curve advisory (RGB 245, 225, 110) -> MUST still reject!
+        val washedYellowArgb = makeColoredSignArgb(245, 225, 110)
+        val washedYellowCand = PassingSignBurstDetector.extractCandidateFromArgb(washedYellowArgb, w, h, stats, scanLeftSide = false, nowMs = 1_800L)
+        if (washedYellowCand != null) {
+            assertTrue("Washed-out yellow advisory must NOT certify as White R2-1 plate", !washedYellowCand.isWhiteR21Plate)
+        }
+    }
+
+    @Test
+    fun connectedComponentIgnoresStrayLaneReflectorAndConsensusConfirms60MphSign() {
+        val w = 480
+        val h = 260
+        fun packRgb(r: Int, g: Int, b: Int): Int =
+            (0xFF shl 24) or ((r and 0xFF) shl 16) or ((g and 0xFF) shl 8) or (b and 0xFF)
+
+        val buf = IntArray(w * h) { packRgb(14, 14, 16) }
+        // Real 26x34 warm-white 60 mph sign at (330, 80)
+        val x0 = 330; val y0 = 80; val sw = 26; val sh = 34
+        for (y in y0 until (y0 + sh)) {
+            for (x in x0 until (x0 + sw)) {
+                val rx = x - x0
+                val ry = y - y0
+                // Glare-washed 4" header strokes (luma ~165 vs ~198 face = 0.83) + bold lower "60" strokes
+                val isUpperInk = (ry in 5..11) && (rx in 4..(sw - 5)) && ((rx % 3) == 0)
+                val isLowerInk = (ry in 17..29) && (rx in 5..(sw - 6)) && ((rx % 4) in 1..2)
+                buf[y * w + x] = when {
+                    isLowerInk -> packRgb(95, 90, 82)
+                    isUpperInk -> packRgb(162, 152, 134)
+                    else -> packRgb(205, 188, 158)
+                }
+            }
+        }
+        // Stray bright roadside reflector / lane-paint patch 42 px away (inside the old naive 144x144 sweep!)
+        for (y in 132 until 144) {
+            for (x in 280 until 318) {
+                buf[y * w + x] = packRgb(240, 235, 225)
+            }
+        }
+
+        val stats = SignOcrToneMapper.LumaStats(meanLuma = 24, p95Luma = 52, maxLuma = 240)
+        val cand = PassingSignBurstDetector.extractCandidateFromArgb(buf, w, h, stats, scanLeftSide = false, nowMs = 2_000L)
+        assertNotNull("Expected white 60 mph sign candidate", cand)
+        assertTrue(
+            "Connected-component bounds must stay tight around the 26x34 sign (got ${cand!!.signRelW}x${cand.signRelH})",
+            cand.signRelW in 24..28 && cand.signRelH in 32..36,
+        )
+        assertTrue(
+            "Padded crop must keep generous dark context (>= 112x96, got ${cand.width}x${cand.height})",
+            cand.width >= 112 && cand.height >= 96,
+        )
+        assertTrue("Connected-component warm-white sign with glare-washed header must certify White R2-1", cand.isWhiteR21Plate)
+
+        // Consensus: 2 passes on certified golden frame 0 + 1 corroborating pass on distant frame 1 -> CONFIRMS 60 mph!
+        val voter60 = SignBurstConsensusVoter()
+        voter60.recordPass(0, listOf("60"), isWhiteR21Plate = true)
+        voter60.recordPass(0, listOf("60"), isWhiteR21Plate = true)
+        voter60.recordPass(1, listOf("60"), isWhiteR21Plate = false)
+        val decision60 = voter60.finalizeDecision()
+        assertNotNull("Unanimous 3-pass/2-frame [60] anchored by certified White R2-1 frame must confirm 60 mph", decision60)
+        assertEquals(60, decision60!!.speedMph)
+
+        // Single-frame glitch (even 3 passes on frame 0 only) -> MUST NOT confirm!
+        val singleFrame = SignBurstConsensusVoter()
+        singleFrame.recordPass(0, listOf("60"), isWhiteR21Plate = true)
+        singleFrame.recordPass(0, listOf("60"), isWhiteR21Plate = true)
+        singleFrame.recordPass(0, listOf("60"), isWhiteR21Plate = true)
+        assertNull("Single-frame standalone [60] without multi-frame corroboration must NOT confirm", singleFrame.finalizeDecision())
     }
 }
