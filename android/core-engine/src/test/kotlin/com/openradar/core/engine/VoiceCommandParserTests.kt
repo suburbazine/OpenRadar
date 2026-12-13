@@ -78,6 +78,56 @@ class VoiceCommandParserTests {
     }
 
     @Test
+    fun parsesDirectNoPrefixReportsAndGuardsAgainstAccidentalNavigationHijack() {
+        // Direct natural driver speech (no mandatory "report" prefix)
+        assertEquals(VoiceCommand.Report("ACCIDENT_MAJOR", false), VoiceCommandParser.parse("accident"))
+        assertEquals(VoiceCommand.Report("ACCIDENT_MAJOR", false), VoiceCommandParser.parse("car accident ahead"))
+        assertEquals(VoiceCommand.Report("ACCIDENT_MAJOR", true), VoiceCommandParser.parse("wreck opposite side"))
+        assertEquals(VoiceCommand.Report("ACCIDENT_MAJOR", false), VoiceCommandParser.parse("port accident"))
+        assertEquals(VoiceCommand.Report("POLICE_VISIBLE", false), VoiceCommandParser.parse("police"))
+        assertEquals(VoiceCommand.Report("POLICE_HIDING", true), VoiceCommandParser.parse("hidden cop other side"))
+        assertEquals(VoiceCommand.Report("STOPPED_SHOULDER", false), VoiceCommandParser.parse("stopped car"))
+        assertEquals(VoiceCommand.Report("STOPPED_SHOULDER", false), VoiceCommandParser.parse("car on the shoulder"))
+        assertEquals(VoiceCommand.Report("POTHOLE", false), VoiceCommandParser.parse("pothole"))
+        assertEquals(VoiceCommand.Report("OBJECT_ON_ROAD", false), VoiceCommandParser.parse("debris"))
+        assertEquals(VoiceCommand.Report("OBJECT_ON_ROAD", false), VoiceCommandParser.parse("work zone"))
+        assertEquals(VoiceCommand.Report("ROADKILL", false), VoiceCommandParser.parse("deer"))
+        assertEquals(VoiceCommand.Report("WEATHER_HAZARD", false), VoiceCommandParser.parse("report bad weather"))
+        assertEquals(VoiceCommand.Report("WEATHER_HAZARD", false), VoiceCommandParser.parse("weather hazard"))
+        assertEquals(VoiceCommand.Report("WEATHER_HAZARD", false), VoiceCommandParser.parse("black ice"))
+        assertEquals(VoiceCommand.Report("WEATHER_HAZARD", false), VoiceCommandParser.parse("dense fog"))
+
+        // Explicit navigation still works even if destination contains a report word
+        assertEquals(VoiceCommand.NavigateTo("Police Station"), VoiceCommandParser.parse("navigate to Police Station"))
+        assertEquals(VoiceCommand.NavigateTo("Accident Maryland"), VoiceCommandParser.parse("take me to Accident Maryland"))
+
+        // Word-boundary safety: substrings like "cop" inside "Copperhead" or "ice" inside "Office Depot" must NOT report
+        assertNull(VoiceCommandParser.parse("Copperhead Road"))
+        assertNull(VoiceCommandParser.parse("Office Depot"))
+
+        // N-best selection: never let a low-ranked "go to ..." candidate hijack a clean report command
+        assertEquals(
+            "police",
+            VoiceCommandParser.selectBestCandidate(listOf("police", "go to police")),
+        )
+        assertEquals(
+            "navigate to 619 Oakwood Dr",
+            VoiceCommandParser.selectBestCandidate(listOf("navigate 2619 Oakwood Dr", "navigate to 619 Oakwood Dr")),
+        )
+
+        // Safe navigation fallback guard:
+        // Active route must NEVER be overwritten by unrecognized bare speech
+        assertFalse(VoiceCommandParser.isSafeNavigationFallback("something garbled", hasActiveNavigation = true))
+        // Bare command/report filler must NEVER trigger Google Places search
+        assertFalse(VoiceCommandParser.isSafeNavigationFallback("report", hasActiveNavigation = false))
+        assertFalse(VoiceCommandParser.isSafeNavigationFallback("never mind", hasActiveNavigation = false))
+        assertFalse(VoiceCommandParser.isSafeNavigationFallback("cancel", hasActiveNavigation = false))
+        // Genuine bare destination works when NOT already navigating
+        assertTrue(VoiceCommandParser.isSafeNavigationFallback("619 Oakwood Dr Starkville", hasActiveNavigation = false))
+        assertTrue(VoiceCommandParser.isSafeNavigationFallback("Buc-ee's", hasActiveNavigation = false))
+    }
+
+    @Test
     fun parsesOpenRadarGeoAndGoogleNavigationDeepLinks() {
         assertEquals(
             VoiceCommand.Report("POLICE_HIDING", true),

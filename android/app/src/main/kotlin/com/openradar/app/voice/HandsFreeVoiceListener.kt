@@ -10,6 +10,7 @@ import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import android.util.Log
 import androidx.core.content.ContextCompat
 import com.openradar.core.engine.voice.VoiceCommandParser
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -311,18 +312,8 @@ class HandsFreeVoiceListener(
 
                 if (awaitingCmd) {
                     activeCommandWindowUntilMs = 0L
-                    // Prefer an explicit clean command parse (e.g. "navigate to 619..." over "navigate 2619..."),
-                    // then any valid command parse, else fall back to top transcription.
-                    val explicitNav = matches.firstOrNull { candidate ->
-                        val lc = candidate.trim().lowercase()
-                        lc.startsWith("navigate to ") ||
-                            lc.startsWith("take me to ") ||
-                            lc.startsWith("directions to ") ||
-                            lc.startsWith("drive to ") ||
-                            lc.startsWith("route to ") ||
-                            lc.startsWith("go to ")
-                    }
-                    val best = explicitNav ?: matches.firstOrNull { VoiceCommandParser.parse(it) != null } ?: top
+                    val best = VoiceCommandParser.selectBestCandidate(matches) ?: top
+                    Log.i("VoiceCmd", "ASR results (manual=$wasManual): $matches -> chosen=\"$best\"")
                     onCommandText(best, wasManual)
                 } else {
                     val matchedWake = matches.firstNotNullOfOrNull { VoiceCommandParser.matchWakePhrase(it, wakePhrase) }

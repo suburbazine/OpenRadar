@@ -12,6 +12,7 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -227,8 +228,10 @@ object ThreatFusionEngine {
             }
 
             val inPath = pathEval.inPathOfTravel
-            // Keep off-path / parked alerts only as quiet nearby map markers; drop far behind-you clutter while moving
-            if (!inPath && !parked && (abs(relBearing) > 105.0 || dist > 1.2 * MILE_TO_METERS)) continue
+            // Keep off-path / parked alerts as quiet map markers within configured radius (closer cutoff behind)
+            // while keeping inPathOfTravel=false & muted=true so they never trigger audio or tactical rail banners.
+            val offPathMaxDist = if (abs(relBearing) > 120.0) 1.0 * MILE_TO_METERS else min(effPoliceRange, 4.0 * MILE_TO_METERS)
+            if (!inPath && !parked && dist > offPathMaxDist) continue
             // Learned potholes on opposite side of divided roads should never alert
             if (isLearnedPothole && isOpposite) continue
 
@@ -466,10 +469,17 @@ object ThreatFusionEngine {
                 val isOpp = explicitOpposite || (localHeadingDiff != null && localHeadingDiff >= 130.0)
                 val isPerpendicular = localHeadingDiff != null && localHeadingDiff in 50.0..130.0
 
-                // Must be ahead along our route/road (not behind us), inside the 55 m road corridor,
-                // not on a crossing street, and either same-direction or allowed opposite-side police
+                // Must be ahead along our route/road (not behind us), inside the road corridor,
+                // not on a crossing street, and either same-direction or allowed opposite-side police.
+                // Divided interstates often separate opposing carriageways by 60–110 m, so allow a wider
+                // lateral corridor specifically for opposite-side police when alertPoliceOpposite is enabled.
                 val aheadAlongPath = proj.alongPathMeters >= 15.0 && !(proj.alongPathMeters < 80.0 && absRel > 95.0)
-                val onRoadCorridor = proj.distToPathMeters <= ROUTE_CORRIDOR_WIDTH_METERS
+                val corridorWidth = if (isOpp && allowOpposite) {
+                    OPPOSITE_POLICE_CORRIDOR_WIDTH_METERS
+                } else {
+                    ROUTE_CORRIDOR_WIDTH_METERS
+                }
+                val onRoadCorridor = proj.distToPathMeters <= corridorWidth
                 val directionOk = !isPerpendicular && (!isOpp || allowOpposite)
                 return PathEvalResult(
                     inPathOfTravel = aheadAlongPath && onRoadCorridor && directionOk,
@@ -559,7 +569,8 @@ object ThreatFusionEngine {
         } else null
     }
 
-    private const val ROUTE_CORRIDOR_WIDTH_METERS = 55.0
+    private const val ROUTE_CORRIDOR_WIDTH_METERS = 65.0
+    private const val OPPOSITE_POLICE_CORRIDOR_WIDTH_METERS = 115.0
 
     private fun formatDistance(meters: Double, metric: Boolean): String {
         return if (metric) {

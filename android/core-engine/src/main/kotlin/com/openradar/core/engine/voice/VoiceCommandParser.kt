@@ -103,7 +103,7 @@ object VoiceCommandParser {
             return VoiceCommand.CancelNavigation
         }
 
-        // 2. Navigation destination ("navigate to ...", "take me to ...", "directions to ...", "drive to ...")
+        // 2. Explicit Navigation destination ("navigate to ...", "take me to ...", "directions to ...", "drive to ...")
         val navPrefixes = listOf(
             "navigate to ",
             "take me to ",
@@ -122,6 +122,7 @@ object VoiceCommandParser {
             "go 2 ",
             "head 2 ",
             "search for ",
+            "where is ",
             "navigate ",
             "directions ",
         )
@@ -136,7 +137,11 @@ object VoiceCommandParser {
             }
         }
 
-        // 3. WzSabre "Not There" / Discard votes (check before Confirm so "not still there" doesn't confirm!)
+        // 3. Explicit WzSabre Reports BEFORE weather/rally/mute toggles so "report bad weather" or
+        // "report stopped car" is never hijacked by map-overlay or cancel toggles.
+        parseReportCommand(lower, requireExplicitVerb = true)?.let { return it }
+
+        // 4. WzSabre "Not There" / Discard votes (check before Confirm so "not still there" doesn't confirm!)
         val discardTriggers = listOf(
             "not there",
             "no longer there",
@@ -152,6 +157,9 @@ object VoiceCommandParser {
             "cop gone",
             "police gone",
             "police is gone",
+            "accident cleared",
+            "accident gone",
+            "hazard cleared",
             "dismiss alert",
             "dismiss police",
             "clear alert",
@@ -162,7 +170,7 @@ object VoiceCommandParser {
             return VoiceCommand.DiscardNearestAlert
         }
 
-        // 4. WzSabre "Confirm / Still There" votes
+        // 5. WzSabre "Confirm / Still There" votes
         val confirmTriggers = listOf(
             "still there",
             "thumbs up",
@@ -172,6 +180,7 @@ object VoiceCommandParser {
             "confirm alert",
             "confirm report",
             "confirm hazard",
+            "confirm accident",
             "confirm cop",
             "he's there",
             "hes there",
@@ -182,19 +191,34 @@ object VoiceCommandParser {
             return VoiceCommand.ConfirmNearestAlert
         }
 
-        // 5. Rally Co-Pilot mode toggles
-        if (lower.contains("rally")) {
-            val turnOff = lower.contains("off") || lower.contains("stop") || lower.contains("disable") || lower.contains("cancel")
+        // 6. Rally Co-Pilot mode toggles
+        if (containsWord(lower, "rally")) {
+            val turnOff = containsAnyWord(lower, "off", "stop", "disable", "cancel")
             return VoiceCommand.SetRallyMode(enabled = !turnOff)
         }
 
-        // 6. Weather radar overlay toggles
-        if (lower.contains("weather") || lower.contains("precipitation")) {
-            val turnOff = lower.contains("off") || lower.contains("hide") || lower.contains("disable")
+        // 7. Weather radar overlay toggles (do NOT intercept "weather hazard" / "bad weather" reports)
+        val isWeatherHazardPhrase = lower.contains("weather hazard") ||
+            lower.contains("bad weather") ||
+            lower.contains("severe weather") ||
+            containsAnyWord(lower, "hazard", "fog", "flood", "flooding", "flooded", "ice", "icy", "snow", "hail", "blizzard")
+        if (!isWeatherHazardPhrase &&
+            (lower.contains("weather radar") ||
+                lower.contains("weather overlay") ||
+                lower.contains("weather layer") ||
+                lower.contains("show weather") ||
+                lower.contains("hide weather") ||
+                lower.contains("weather on") ||
+                lower.contains("weather off") ||
+                lower.contains("toggle weather") ||
+                containsWord(lower, "precipitation") ||
+                lower == "weather")
+        ) {
+            val turnOff = containsAnyWord(lower, "off", "hide", "disable")
             return VoiceCommand.SetWeatherOverlay(enabled = !turnOff)
         }
 
-        // 7. Detector lockout & mute controls
+        // 8. Detector lockout & mute controls
         if (lower.contains("lockout") || lower.contains("lock out") || lower.contains("mark false") || lower.contains("false alert")) {
             return VoiceCommand.LockoutBogey
         }
@@ -205,15 +229,78 @@ object VoiceCommandParser {
             return VoiceCommand.SetMute(muted = true)
         }
 
-        // 8. Map recenter
+        // 9. Map recenter
         if (lower == "recenter" || lower.contains("recenter") || lower.contains("center map") || lower.contains("follow me")) {
             return VoiceCommand.RecenterMap
         }
 
-        // 9. WzSabre Outbound Reports ("report police", "report hidden cop opposite side", "report pothole", ...)
-        parseReportCommand(lower)?.let { return it }
+        // 10. Direct (no-prefix!) WzSabre Outbound Reports:
+        // Drivers tapping mic can say simply "accident", "police", "hidden cop", "pothole",
+        // "stopped car on shoulder", "debris", "deer", "fog", "crash opposite side", etc.
+        parseReportCommand(lower, requireExplicitVerb = false)?.let { return it }
 
         return null
+    }
+
+    /**
+     * Picks the best ASR transcription from Android's N-best `RESULTS_RECOGNITION` list without
+     * letting a low-ranked navigation guess hijack a clean top-ranked report or control command.
+     */
+    fun selectBestCandidate(matches: List<String>): String? {
+        val cleaned = matches.map { it.trim() }.filter { it.isNotBlank() }
+        if (cleaned.isEmpty()) return null
+        val top = cleaned.first()
+        val topLower = top.lowercase(Locale.US)
+        val topParsed = parse(top)
+
+        // If top candidate is already a navigation command (e.g., "navigate 2619..."), prefer an
+        // N-best sibling that has a clean explicit "navigate to ..." phrasing.
+        if (topParsed is VoiceCommand.NavigateTo ||
+            topLower.startsWith("navigate ") ||
+            topLower.startsWith("take me ") ||
+            topLower.startsWith("directions ") ||
+            topLower.startsWith("drive ") ||
+            topLower.startsWith("route ") ||
+            topLower.startsWith("go ")
+        ) {
+            val cleanExplicitNav = cleaned.firstOrNull { candidate ->
+                val lc = candidate.lowercase(Locale.US)
+                lc.startsWith("navigate to ") ||
+                    lc.startsWith("take me to ") ||
+                    lc.startsWith("directions to ") ||
+                    lc.startsWith("drive to ") ||
+                    lc.startsWith("route to ") ||
+                    lc.startsWith("go to ")
+            }
+            if (cleanExplicitNav != null) return cleanExplicitNav
+        }
+
+        if (topParsed != null) return top
+
+        // Top candidate didn't parse directly (e.g., clipped/misheard word) — check N-best alternatives
+        return cleaned.firstOrNull { parse(it) != null } ?: top
+    }
+
+    /**
+     * Guards fallback-to-navigation when [parse] returned `null` so unrecognized speech, clipped
+     * report attempts ("report", "never mind"), or cabin noise NEVER silently wipe out an active
+     * route or route the driver to an unrelated business (e.g., "Accident Spine & Rehab").
+     */
+    fun isSafeNavigationFallback(rawInput: String?, hasActiveNavigation: Boolean): Boolean {
+        val clean = stripWakeWrappers(rawInput?.trim().orEmpty())
+        if (clean.length < 3) return false
+        // Never silently overwrite an active navigation route on an unrecognized utterance;
+        // driver must use an explicit navigation verb ("navigate to ...", "take me to ...", etc.).
+        if (hasActiveNavigation) return false
+
+        val lower = normalizeTokens(clean)
+        if (lower.length < 3) return false
+
+        // Reject bare report/command verbs or conversational filler that are never real destinations
+        if (lower in NON_NAV_FALLBACK_PHRASES) return false
+        val firstWord = lower.substringBefore(' ')
+        if (firstWord in NON_NAV_LEADING_VERBS) return false
+        return true
     }
 
     /**
@@ -285,36 +372,56 @@ object VoiceCommandParser {
         return null
     }
 
-    private fun parseReportCommand(lower: String): VoiceCommand.Report? {
+    private fun parseReportCommand(lower: String, requireExplicitVerb: Boolean): VoiceCommand.Report? {
         val explicitReportVerb = lower.startsWith("report ") ||
+            lower.startsWith("port ") || // Common clipped ASR start of "report ..."
+            lower.startsWith("a report ") ||
             lower.startsWith("mark ") ||
             lower.startsWith("log ") ||
             lower.startsWith("add ") ||
+            lower.startsWith("new ") ||
+            lower.startsWith("submit ") ||
+            lower.startsWith("call in ") ||
             lower.startsWith("spotted ") ||
+            lower.startsWith("i see ") ||
             lower.startsWith("there is ") ||
             lower.startsWith("there's ") ||
             lower.startsWith("theres ")
+
+        if (requireExplicitVerb && !explicitReportVerb) return null
 
         val isOpposite = lower.contains("opposite") ||
             lower.contains("other side") ||
             lower.contains("oncoming") ||
             lower.contains("opposing") ||
-            lower.contains("across")
+            containsWord(lower, "across")
 
-        val isHidden = lower.contains("hidden") ||
-            lower.contains("hiding") ||
-            lower.contains("concealed") ||
-            lower.contains("stealth")
+        val isHidden = containsAnyWord(lower, "hidden", "hiding", "concealed", "stealth", "unmarked", "undercover")
 
-        val isPolice = lower.contains("police") ||
-            lower.contains("cop") ||
-            lower.contains("trooper") ||
-            lower.contains("officer") ||
+        val isPolice = containsAnyWord(
+            lower,
+            "police",
+            "policing",
+            "cop",
+            "cops",
+            "trooper",
+            "troopers",
+            "officer",
+            "sheriff",
+            "cruiser",
+            "smokey",
+            "popo",
+        ) ||
             lower.contains("speed trap") ||
-            lower.contains("sheriff") ||
             lower.contains("state patrol") ||
+            lower.contains("highway patrol") ||
+            lower.contains("patrol car") ||
             lower.contains("radar trap") ||
-            lower.contains("laser trap")
+            lower.contains("laser trap") ||
+            lower.contains("po-po") ||
+            lower.contains("five oh") ||
+            lower.contains("5-0") ||
+            (explicitReportVerb && containsWord(lower, "bear"))
 
         if (isPolice) {
             return VoiceCommand.Report(
@@ -323,25 +430,134 @@ object VoiceCommandParser {
             )
         }
 
-        if (!explicitReportVerb) return null
+        // Bare "hidden" / "hiding" with an explicit report verb ("report hidden", "spotted hiding opposite side")
+        if (explicitReportVerb && isHidden) {
+            return VoiceCommand.Report(reportTypeName = "POLICE_HIDING", isOpposite = isOpposite)
+        }
 
         val typeName = when {
-            lower.contains("accident") || lower.contains("crash") || lower.contains("wreck") || lower.contains("collision") ->
+            containsAnyWord(
+                lower,
+                "accident",
+                "accidents",
+                "crash",
+                "crashed",
+                "wreck",
+                "wrecked",
+                "collision",
+                "pileup",
+                "rollover",
+            ) ||
+                lower.contains("pile up") ||
+                lower.contains("pile-up") ||
+                lower.contains("fender bender") ||
+                lower.contains("roll over") ||
+                lower.contains("car fire") ||
+                lower.contains("vehicle fire") ||
+                lower.contains("truck fire") ||
+                lower.contains("rear end") ->
                 "ACCIDENT_MAJOR"
-            lower.contains("stopped") || lower.contains("stalled") || lower.contains("shoulder") || lower.contains("broken down") ->
+
+            containsAnyWord(lower, "stalled", "breakdown", "stranded") ||
+                lower.contains("stopped car") ||
+                lower.contains("stopped vehicle") ||
+                lower.contains("stopped truck") ||
+                lower.contains("car stopped") ||
+                lower.contains("vehicle stopped") ||
+                lower.contains("broken down") ||
+                lower.contains("broke down") ||
+                lower.contains("disabled car") ||
+                lower.contains("disabled vehicle") ||
+                lower.contains("flat tire") ||
+                lower.contains("on shoulder") ||
+                lower.contains("on the shoulder") ||
+                (explicitReportVerb && containsAnyWord(lower, "stopped", "shoulder")) ||
+                lower == "stopped car" ||
+                lower == "shoulder" ->
                 "STOPPED_SHOULDER"
-            lower.contains("pothole") || lower.contains("pot hole") ->
+
+            containsAnyWord(lower, "pothole", "potholes") ||
+                lower.contains("pot hole") ||
+                lower.contains("pot holes") ->
                 "POTHOLE"
-            lower.contains("animal") || lower.contains("deer") || lower.contains("roadkill") || lower.contains("road kill") ->
+
+            containsAnyWord(lower, "roadkill", "deer", "moose", "elk", "carcass") ||
+                lower.contains("road kill") ||
+                lower.contains("dead animal") ||
+                lower.contains("animal on") ||
+                lower.contains("animal in") ||
+                (explicitReportVerb && containsWord(lower, "animal")) ||
+                lower == "animal" ->
                 "ROADKILL"
-            lower.contains("object") || lower.contains("debris") || lower.contains("tire") || lower.contains("ladder") ->
+
+            containsAnyWord(lower, "debris", "obstacle", "ladder", "mattress", "retread", "roadwork") ||
+                lower.contains("object on") ||
+                lower.contains("object in") ||
+                lower.contains("tire on") ||
+                lower.contains("tire in") ||
+                lower.contains("blown tire") ||
+                lower.contains("fallen tree") ||
+                lower.contains("tree limb") ||
+                lower.contains("tree in road") ||
+                lower.contains("something in the road") ||
+                lower.contains("work zone") ||
+                lower.contains("road work") ||
+                lower.contains("lane closed") ||
+                lower.contains("lane closure") ||
+                (explicitReportVerb && containsAnyWord(lower, "object", "tire", "construction", "branch")) ||
+                lower == "object" ||
+                lower == "construction" ->
                 "OBJECT_ON_ROAD"
-            lower.contains("weather") || lower.contains("fog") || lower.contains("flood") || lower.contains("ice") || lower.contains("snow") || lower.contains("hazard") ->
+
+            containsAnyWord(
+                lower,
+                "fog",
+                "flood",
+                "flooding",
+                "flooded",
+                "hydroplane",
+                "hydroplaning",
+                "icy",
+                "blizzard",
+                "whiteout",
+                "hail",
+                "downpour",
+                "hazard",
+            ) ||
+                lower.contains("weather hazard") ||
+                lower.contains("bad weather") ||
+                lower.contains("severe weather") ||
+                lower.contains("black ice") ||
+                lower.contains("slick road") ||
+                lower.contains("slippery road") ||
+                lower.contains("standing water") ||
+                lower.contains("heavy rain") ||
+                lower.contains("heavy snow") ||
+                lower.contains("low visibility") ||
+                (explicitReportVerb && containsAnyWord(lower, "weather", "ice", "snow", "rain", "slippery")) ->
                 "WEATHER_HAZARD"
+
             else -> return null
         }
         return VoiceCommand.Report(reportTypeName = typeName, isOpposite = isOpposite)
     }
+
+    private fun containsWord(lower: String, word: String): Boolean =
+        Regex("\\b${Regex.escape(word)}\\b").containsMatchIn(lower)
+
+    private fun containsAnyWord(lower: String, vararg words: String): Boolean =
+        words.any { containsWord(lower, it) }
+
+    private val NON_NAV_FALLBACK_PHRASES = setOf(
+        "report", "mark", "log", "add", "alert", "warning", "cancel", "stop", "abort",
+        "never mind", "nevermind", "forget it", "dismiss", "clear", "close", "exit", "back",
+        "help", "sorry", "please", "thanks", "thank you", "hello", "hey", "what", "huh",
+        "yes", "yeah", "nope", "okay", "test", "testing", "wait", "hold on", "never",
+    )
+
+    private val NON_NAV_LEADING_VERBS = setOf(
+        "report", "mark", "log", "spotted", "confirm", "dismiss", "cancel", "stop", "nevermind",
+    )
 
     private fun normalizeReportTypeName(raw: String): String {
         val u = raw.trim().uppercase(Locale.US)

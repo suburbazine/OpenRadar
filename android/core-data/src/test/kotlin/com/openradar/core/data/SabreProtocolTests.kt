@@ -171,4 +171,48 @@ class SabreProtocolTests {
         )
         assertFalse(threatsHideOpp.any { it.sabreAlertId == "alert-1/aaa" })
     }
+
+    @Test
+    fun parseFetchResponseToleratesNullDefaultedFieldsAndFloatTimestampsFromWzSabre() {
+        val nowMs = 1_760_000_000_000L
+        val reportSec = (nowMs / 1000L) - 90L
+        val rawJson = """
+            {
+              "request_id": "req-nulls",
+              "error_message": null,
+              "response": {
+                "n_batches": 1,
+                "batch_id": 0,
+                "alerts": [
+                  {
+                    "alert_source": null,
+                    "alert_id": "wz-999",
+                    "type": "ACCIDENT_MAJOR",
+                    "lat": 33.5501,
+                    "lon": -86.6502,
+                    "heading_deg": null,
+                    "street_name": "I-59 N",
+                    "report_ts": $reportSec.0,
+                    "confirm_ts": 0,
+                    "n_confirmations": null,
+                    "is_response_accepted": null,
+                    "speed_limit": null
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+
+        val parsed = SabreProtocol.parseFetchResponse(rawJson)
+        assertNotNull("Null defaulted fields from wzSabre must not drop the response", parsed)
+        val assembler = SabreBatchAssembler()
+        val alerts = assembler.onResponse(parsed!!, nowMs)
+        assertNotNull(alerts)
+        assertEquals(1, alerts!!.size)
+        val acc = alerts.single()
+        assertEquals(ThreatKind.ACCIDENT, acc.kind)
+        assertEquals("wz-999", acc.sabreAlertId)
+        assertNull(acc.headingDeg)
+        assertEquals(reportSec * 1000L, acc.timestampMs)
+    }
 }

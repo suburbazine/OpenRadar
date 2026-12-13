@@ -6,6 +6,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Typeface
 import android.graphics.Rect
 import android.os.Bundle
 import android.view.Choreographer
@@ -60,6 +61,7 @@ import com.google.android.gms.maps.model.TileProvider
 import com.openradar.app.engine.RadarEngineController
 import com.openradar.core.engine.model.EngineState
 import com.openradar.core.engine.model.GeoPoint
+import com.openradar.core.engine.model.ThreatKind
 import com.openradar.core.engine.model.ThreatSeverity
 import com.openradar.core.engine.navigation.RouteTrafficInterval
 import com.openradar.core.engine.navigation.RouteTrafficSpeed
@@ -529,7 +531,7 @@ fun GoogleMapsSurface(
                     // 6c. Spatial Threats / Police / Cameras / Aircraft Markers (exclude ego-pinned radar/laser bogeys)
                     val spatialThreats = state.activeThreats.filter { it.isSpatialMapThreat }
                     val threatsSig = spatialThreats.joinToString("|") {
-                        "${it.id}:${(it.position.lat * 1e5).toLong()}:${(it.position.lon * 1e5).toLong()}:${it.severity}:${it.muted}"
+                        "${it.id}:${it.kind}:${(it.position.lat * 1e5).toLong()}:${(it.position.lon * 1e5).toLong()}:${it.severity}:${it.muted}"
                     }
                     if (threatsSig != overlayState.lastThreatsSig) {
                         overlayState.lastThreatsSig = threatsSig
@@ -538,7 +540,7 @@ fun GoogleMapsSurface(
                             if (!t.position.isValid()) continue
                             activeIds.add(t.id)
                             val pos = LatLng(t.position.lat, t.position.lon)
-                            val icon = overlayState.threatIconFor(t.severity, t.muted)
+                            val icon = overlayState.threatIconFor(t.kind, t.severity, t.muted)
                             val existing = overlayState.threatMarkers[t.id]
                             if (existing == null) {
                                 map.addMarker(
@@ -548,11 +550,14 @@ fun GoogleMapsSurface(
                                         .snippet(t.subtitle)
                                         .icon(icon)
                                         .anchor(0.5f, 0.5f)
-                                        .zIndex(20f),
+                                        .zIndex(if (t.muted) 19f else 22f),
                                 )?.let { overlayState.threatMarkers[t.id] = it }
                             } else {
                                 existing.position = pos
+                                existing.title = t.title
+                                existing.snippet = t.subtitle
                                 existing.setIcon(icon)
+                                existing.zIndex = if (t.muted) 19f else 22f
                             }
                         }
                         val staleIds = overlayState.threatMarkers.keys.filter { it !in activeIds }
@@ -813,20 +818,10 @@ private class GoogleHudOverlayState {
         return icon
     }
 
-    fun threatIconFor(severity: ThreatSeverity, muted: Boolean): BitmapDescriptor {
-        val key = "${severity.name}_$muted"
+    fun threatIconFor(kind: ThreatKind, severity: ThreatSeverity, muted: Boolean): BitmapDescriptor {
+        val key = "${kind.name}_${severity.name}_$muted"
         cachedThreatIcons[key]?.let { return it }
-        val fill = if (muted) {
-            Color.parseColor("#64748B")
-        } else {
-            when (severity) {
-                ThreatSeverity.CRITICAL -> Color.parseColor("#EF4444")
-                ThreatSeverity.HIGH -> Color.parseColor("#F97316")
-                ThreatSeverity.MEDIUM -> Color.parseColor("#FACC15")
-                ThreatSeverity.ADVISORY -> Color.parseColor("#38BDF8")
-            }
-        }
-        val icon = BitmapDescriptorFactory.fromBitmap(createCircularBadgeBitmap(fill, 30))
+        val icon = BitmapDescriptorFactory.fromBitmap(createTacticalThreatBadgeBitmap(kind, severity, muted))
         cachedThreatIcons[key] = icon
         return icon
     }
@@ -976,6 +971,86 @@ private fun createGoogleDriverArrowBitmap(): Bitmap {
     }
     c.drawPath(path, strokePaint)
     c.drawPath(path, fillPaint)
+    return bmp
+}
+
+private fun createTacticalThreatBadgeBitmap(
+    kind: ThreatKind,
+    severity: ThreatSeverity,
+    muted: Boolean,
+): Bitmap {
+    val sizePx = if (muted) 36 else 44
+    val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+    val c = Canvas(bmp)
+    val cx = sizePx / 2f
+    val cy = sizePx / 2f
+    val r = cx - 2f
+
+    val baseFill = when (kind) {
+        ThreatKind.POLICE -> Color.parseColor("#2563EB") // Iconic police blue
+        ThreatKind.ACCIDENT -> Color.parseColor("#DC2626") // High-contrast crash red
+        ThreatKind.CAMERA -> Color.parseColor("#7C3AED") // Enforcement camera violet
+        ThreatKind.ALPR -> Color.parseColor("#0891B2") // ALPR cyan
+        ThreatKind.AIRCRAFT -> Color.parseColor("#0284C7") // Patrol aircraft sky blue
+        ThreatKind.STOPPED_VEHICLE,
+        ThreatKind.OBJECT_ON_ROAD,
+        ThreatKind.ANIMAL,
+        ThreatKind.POTHOLE,
+        ThreatKind.HAZARD,
+        -> Color.parseColor("#D97706") // Amber hazard
+        else -> when (severity) {
+            ThreatSeverity.CRITICAL -> Color.parseColor("#EF4444")
+            ThreatSeverity.HIGH -> Color.parseColor("#F97316")
+            ThreatSeverity.MEDIUM -> Color.parseColor("#EAB308")
+            ThreatSeverity.ADVISORY -> Color.parseColor("#38BDF8")
+        }
+    }
+    val ringColor = when {
+        muted -> Color.argb(215, 226, 232, 240)
+        kind == ThreatKind.POLICE && severity == ThreatSeverity.HIGH -> Color.parseColor("#EF4444")
+        else -> Color.WHITE
+    }
+    val alpha = if (muted) 210 else 255
+    val fillWithAlpha = Color.argb(alpha, Color.red(baseFill), Color.green(baseFill), Color.blue(baseFill))
+
+    val shadow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(if (muted) 95 else 155, 0, 0, 0)
+        style = Paint.Style.FILL
+    }
+    c.drawCircle(cx, cy + 1.5f, r, shadow)
+
+    val outer = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = ringColor
+        style = Paint.Style.FILL
+    }
+    c.drawCircle(cx, cy, r, outer)
+
+    val inner = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = fillWithAlpha
+        style = Paint.Style.FILL
+    }
+    c.drawCircle(cx, cy, (r - if (muted) 2.6f else 3.4f).coerceAtLeast(6f), inner)
+
+    val glyph = when (kind) {
+        ThreatKind.POLICE -> "P"
+        ThreatKind.ACCIDENT -> "!"
+        ThreatKind.CAMERA -> "C"
+        ThreatKind.ALPR -> "A"
+        ThreatKind.AIRCRAFT -> "✈"
+        ThreatKind.STOPPED_VEHICLE -> "S"
+        ThreatKind.POTHOLE -> "O"
+        ThreatKind.ANIMAL -> "D"
+        else -> "!"
+    }
+    val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(if (muted) 235 else 255, 255, 255, 255)
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        textSize = sizePx * 0.50f
+    }
+    val fm = textPaint.fontMetrics
+    val textY = cy - (fm.ascent + fm.descent) / 2f
+    c.drawText(glyph, cx, textY, textPaint)
     return bmp
 }
 

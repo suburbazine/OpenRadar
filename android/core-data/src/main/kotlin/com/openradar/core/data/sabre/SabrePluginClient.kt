@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
+import android.util.Log
 import com.openradar.core.engine.model.GeoPoint
 import com.openradar.core.engine.threat.CrowdsourcedAlertRecord
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -205,11 +206,16 @@ class SabrePluginClient(
         if (!pos.isValid()) return false
         registerReceiverIfNeeded()
 
-        var plugin = _state.value.activePlugin
+        val st = _state.value
+        var plugin = st.activePlugin
         if (plugin == null) {
             if (!discoverAndHandshake(preferredPackage)) return false
             plugin = _state.value.activePlugin ?: return false
-        } else if (!plugin.handshakeComplete && (nowMs - lastHandshakeAttemptMs) >= 30_000L) {
+        } else if (
+            (!plugin.handshakeComplete && (nowMs - lastHandshakeAttemptMs) >= 30_000L) ||
+            (st.lastFetchEpochMs > 0L && (nowMs - st.lastFetchEpochMs) >= 90_000L && (nowMs - lastHandshakeAttemptMs) >= 45_000L)
+        ) {
+            Log.i(TAG, "Re-sending SABRE handshake (complete=${plugin.handshakeComplete}, staleSec=${(nowMs - st.lastFetchEpochMs) / 1000L})")
             discoverAndHandshake(preferredPackage)
         }
 
@@ -378,7 +384,14 @@ class SabrePluginClient(
     }
 
     private fun handleDiscoveryResponse(rawJson: String) {
-        val dto = SabreProtocol.parseDiscoveryResponse(rawJson) ?: return
+        val res = SabreProtocol.parseDiscoveryResponseResult(rawJson)
+        val dto = res.getOrNull()
+        if (dto == null) {
+            val errMsg = res.exceptionOrNull()?.message ?: "malformed JSON"
+            Log.w(TAG, "SABRE discovery parse failed ($errMsg): ${rawJson.take(220)}")
+            _state.update { it.copy(lastError = "SABRE handshake parse error: $errMsg") }
+            return
+        }
         val currentPkg = _state.value.activePlugin?.packageName
         val pkg = dto.packageName?.takeIf { it.startsWith(SabreProtocol.PACKAGE_PREFIX) }
             ?: currentPkg
@@ -399,6 +412,11 @@ class SabrePluginClient(
             alternativeStartupActivity = dto.alternativeStartupActivity?.takeIf { it.isNotBlank() },
             handshakeComplete = true,
         )
+        Log.i(
+            TAG,
+            "SABRE handshake OK: ${info.displayName} v${info.version} pkg=${info.packageName} " +
+                "sources=${info.supportedSources.joinToString { it.id }} req=${info.requestAction} rep=${info.reportAction}",
+        )
         _state.update {
             it.copy(
                 activePlugin = info,
@@ -408,15 +426,40 @@ class SabrePluginClient(
     }
 
     private fun handleFetchResponse(rawJson: String) {
-        val dto = SabreProtocol.parseFetchResponse(rawJson) ?: return
+        val res = SabreProtocol.parseFetchResponseResult(rawJson)
+        val dto = res.getOrNull()
+        if (dto == null) {
+            val errMsg = res.exceptionOrNull()?.message ?: "malformed JSON"
+            Log.w(TAG, "SABRE fetch parse failed ($errMsg): ${rawJson.take(280)}")
+            _state.update { it.copy(lastError = "SABRE response parse error: $errMsg") }
+            return
+        }
         val err = dto.errorMessage?.takeIf { it.isNotBlank() }
         if (err != null) {
+            Log.w(TAG, "SABRE fetch error from plugin (req=${dto.requestId}): $err")
             _state.update { it.copy(lastError = err) }
             return
         }
         val nowMs = System.currentTimeMillis()
-        val assembled = batchAssembler.onResponse(dto, nowMs) ?: return
+        val assembled = if (dto.response == null) {
+            emptyList()
+        } else {
+            batchAssembler.onResponse(dto, nowMs) ?: return
+        }
         latestAlerts = assembled
+        val kinds = assembled.groupingBy { it.kind.name }.eachCount()
+        val ageRange = if (assembled.isNotEmpty()) {
+            val minAgeMin = assembled.minOf { ((nowMs - it.timestampMs) / 60_000L) }
+            val maxAgeMin = assembled.maxOf { ((nowMs - it.timestampMs) / 60_000L) }
+            "ageMin=${minAgeMin}..${maxAgeMin}"
+        } else {
+            "ageMin=none"
+        }
+        Log.i(
+            TAG,
+            "SABRE fetch OK: req=${dto.requestId} batches=${dto.response?.totalBatches ?: 0} " +
+                "raw=${dto.response?.alerts?.size ?: 0} alerts=${assembled.size} $ageRange kinds=$kinds",
+        )
         _state.update { st ->
             st.copy(
                 activePlugin = st.activePlugin?.copy(handshakeComplete = true),
@@ -493,6 +536,7 @@ class SabrePluginClient(
     }
 
     companion object {
+        private const val TAG = "SabrePlugin"
         private val KNOWN_SABRE_PACKAGES = listOf(
             SabreProtocol.WZSABRE_PACKAGE,
             "app.sabre.sabreplus",

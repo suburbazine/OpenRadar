@@ -1,6 +1,7 @@
 package com.openradar.core.engine
 
 import com.openradar.core.engine.ar.EfficientDetRawDecoder
+import com.openradar.core.engine.ar.EmergencyStrobeDetector
 import com.openradar.core.engine.ar.NightTaillightDetector
 import com.openradar.core.engine.ar.TrackedEntityKind
 import com.openradar.core.engine.ar.VisionNightEnhancer
@@ -223,5 +224,51 @@ class NightVehicleEnhancerTest {
 
         val singleCar = NightTaillightDetector.detect(frame2, w, h, VisionRoi.FULL, sourceAspectRatio = 800f / 480f)
         assertEquals("Main taillights + lower reflectors + hood glare must yield exactly 1 CAR", 1, singleCar.size)
+    }
+
+    @Test
+    fun emergencyStrobeDetectorDetectsFireTruckRedWhiteAndRedOnlyWhileRejectingSteadyBrakes() {
+        val w = 320
+        val h = 320
+        val darkBg = packRgb(12, 14, 18)
+        val brightRed = packRgb(235, 38, 22)
+        val brightWhite = packRgb(250, 248, 245)
+
+        // 1. Fire truck flashing alternating Red <-> White while sweeping across adjacent highway cells at 78 mph
+        val fireDetector = EmergencyStrobeDetector()
+        var fireTriggered = false
+        for (frameIdx in 0 until 6) {
+            val buf = IntArray(w * h) { darkBg }
+            val shiftX = frameIdx * 4 // Sweeps across cell boundary as ego approaches at 78 mph
+            val color = if (frameIdx % 2 == 0) brightRed else brightWhite
+            drawRect(buf, w, h, 140 + shiftX, 152, 158 + shiftX, 168, color)
+            val res = fireDetector.analyzeArgb(buf, w, h, nowMs = 1_000L + frameIdx * 500L)
+            if (res.emergencyVehicle) fireTriggered = true
+        }
+        assertTrue("Fire truck alternating Red<->White strobe must trigger emergencyVehicle", fireTriggered)
+
+        // 2. Fire truck / EMS high-intensity Red-only strobe (ON/OFF/ON/OFF)
+        val redOnlyDetector = EmergencyStrobeDetector()
+        var redOnlyTriggered = false
+        for (frameIdx in 0 until 6) {
+            val buf = IntArray(w * h) { darkBg }
+            if (frameIdx % 2 == 0) {
+                drawRect(buf, w, h, 140, 152, 160, 168, brightRed)
+            }
+            val res = redOnlyDetector.analyzeArgb(buf, w, h, nowMs = 2_000L + frameIdx * 450L)
+            if (res.emergencyVehicle) redOnlyTriggered = true
+        }
+        assertTrue("High-intensity flashing Red-only emergency lightbar must trigger emergencyVehicle", redOnlyTriggered)
+
+        // 3. Steady red brake lights must NEVER trigger emergencyVehicle
+        val brakeDetector = EmergencyStrobeDetector()
+        var brakeFalse = false
+        for (frameIdx in 0 until 6) {
+            val buf = IntArray(w * h) { darkBg }
+            drawRect(buf, w, h, 140, 152, 160, 168, brightRed)
+            val res = brakeDetector.analyzeArgb(buf, w, h, nowMs = 3_000L + frameIdx * 450L)
+            if (res.emergencyVehicle) brakeFalse = true
+        }
+        assertFalse("Steady red brake lights must NEVER false-trigger emergencyVehicle", brakeFalse)
     }
 }

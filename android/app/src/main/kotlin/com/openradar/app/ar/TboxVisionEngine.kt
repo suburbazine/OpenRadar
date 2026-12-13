@@ -1021,6 +1021,7 @@ class TboxVisionEngine(
                     "raw=$rawDecodedCount peak=${"%.2f".format(peakTargetScore)}(c$peakTargetClass) " +
                     "any=${"%.2f".format(peakAnyScore)} veh=$nearbyVehicleCount boxes=${boxes.size} " +
                     "entities=${rawEntities.size} tlPairs=$taillightPairCount " +
+                    "emerg=${strobe.emergencyVehicle}(${"%.2f".format(strobe.emergencyConf)}) " +
                     "winZoom=${zEnt}/${zFrames}f winTl=$tlHits thermal=${thermal.tier.name}",
             )
         }

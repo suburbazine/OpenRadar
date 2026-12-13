@@ -1800,9 +1800,13 @@ private fun LeftTacticalSideRail(
                         RailDockIconTile(
                             onClick = onOpenReport,
                             heightDp = btnH,
-                            active = sabreState.isConnected,
+                            active = sabreState.isConnected && sabreState.lastError == null,
                             accent = Color(0xFFF97316),
-                            badgeDotColor = if (sabreState.isConnected) AccentGreen else null,
+                            badgeDotColor = when {
+                                sabreState.lastError != null -> AccentAmber
+                                sabreState.isConnected -> AccentGreen
+                                else -> null
+                            },
                             modifier = Modifier.weight(1f),
                         ) {
                             Icon(

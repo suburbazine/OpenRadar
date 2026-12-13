@@ -197,4 +197,58 @@ class ThreatFusionTests {
         assertTrue("Police threat must remain on the map", geoJson.contains("\"cs_p1\""))
         assertTrue("Camera threat must remain on the map", geoJson.contains("\"cam_c1\""))
     }
+
+    @Test
+    fun dividedInterstateOppositePolice_matchesWideMedianCorridor_andOffPathNearbyStaysQuietMapMarker() {
+        val driver = GeoPoint(33.6200, -86.6000)
+        val routeEnd = driver.offsetBy(5.0 * MILE_TO_METERS, 0.0)
+        val route = listOf(driver, routeEnd)
+
+        // Opposite-side trooper 95 m west across wide interstate median, 1.8 miles ahead
+        val oppMedianCop = CrowdsourcedAlertRecord(
+            id = "opp_interstate_cop",
+            kind = ThreatKind.POLICE,
+            position = driver.offsetBy(1.8 * MILE_TO_METERS, 0.0).offsetBy(95.0, 270.0),
+            title = "Police Ahead · I-59 S",
+            headingDeg = 180.0,
+            sabreAlertId = "wz_opp_1",
+            canVote = true,
+        )
+        // Off-route police 2.5 miles ahead on a parallel highway 1,200 m east
+        val parallelNearbyCop = CrowdsourcedAlertRecord(
+            id = "parallel_2_5mi",
+            kind = ThreatKind.POLICE,
+            position = driver.offsetBy(2.5 * MILE_TO_METERS, 0.0).offsetBy(1_200.0, 90.0),
+            title = "Police Ahead · US-11",
+            headingDeg = 0.0,
+            sabreAlertId = "wz_par_2",
+            canVote = true,
+        )
+        // Opposite-side stopped car 95 m across median must NOT alert
+        val oppStopped = CrowdsourcedAlertRecord(
+            id = "opp_stopped",
+            kind = ThreatKind.STOPPED_VEHICLE,
+            position = driver.offsetBy(1.2 * MILE_TO_METERS, 0.0).offsetBy(95.0, 270.0),
+            title = "Stopped Vehicle",
+            headingDeg = 180.0,
+            sabreAlertId = "wz_opp_3",
+        )
+
+        val fused = ThreatFusionEngine.fuse(
+            driverPos = driver,
+            driverBearingDeg = 0.0,
+            crowdsourced = listOf(oppMedianCop, parallelNearbyCop, oppStopped),
+            driverSpeedMph = 75.0,
+            forwardPath = route,
+        )
+
+        val fusedOppCop = fused.firstOrNull { it.id == "cs_opp_interstate_cop" }
+        assertTrue("Opposite-side interstate police at 95m median must be in-path & unmuted", fusedOppCop != null && fusedOppCop.inPathOfTravel && !fusedOppCop.muted)
+
+        val fusedParallel = fused.firstOrNull { it.id == "cs_parallel_2_5mi" }
+        assertTrue("Nearby off-path police at 2.5 mi should remain visible on map as muted/off-path", fusedParallel != null && !fusedParallel.inPathOfTravel && fusedParallel.muted)
+
+        val fusedOppStopped = fused.firstOrNull { it.id == "cs_opp_stopped" }
+        assertTrue("Opposite-side non-police hazard must remain muted/off-path", fusedOppStopped == null || (!fusedOppStopped.inPathOfTravel && fusedOppStopped.muted))
+    }
 }

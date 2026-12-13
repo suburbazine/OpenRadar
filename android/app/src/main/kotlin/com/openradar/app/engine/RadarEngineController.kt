@@ -1566,6 +1566,31 @@ class RadarEngineController(private val appContext: Context) {
         rebuildMergedCrowdsourced()
         _engineState.value.pose?.let { p ->
             recomputeThreatFusion(p.position, p.bearingDeg, force = true)
+            val nowMs = System.currentTimeMillis()
+            val sabreFused = _engineState.value.activeThreats.filter { it.sabreAlertId != null }
+            val inPathCnt = sabreFused.count { it.inPathOfTravel }
+            val nearest = alerts.minByOrNull { p.position.distanceMetersTo(it.position) }
+            val nearestTxt = if (nearest != null) {
+                val distMi = p.position.distanceMetersTo(nearest.position) / MILE_TO_METERS
+                val ageMin = (nowMs - nearest.timestampMs) / 60_000L
+                "${nearest.kind.name}@${String.format(Locale.US, "%.1f", distMi)}mi(${ageMin}m)"
+            } else {
+                "none"
+            }
+            val cfgA = settings.value.alerts
+            val maxRangeM = cfgA.policeRangeMiles * MILE_TO_METERS
+            val maxAgeMs = cfgA.maxReportAgeMinutes * 60_000L
+            val inRange = alerts.count { p.position.distanceMetersTo(it.position) <= maxRangeM }
+            val freshInRange = alerts.count {
+                p.position.distanceMetersTo(it.position) <= maxRangeM &&
+                    (it.timestampMs <= 0L || (nowMs - it.timestampMs) <= maxAgeMs)
+            }
+            Log.i(
+                "SabrePlugin",
+                "SABRE fusion: raw=${alerts.size} inRange(${cfgA.policeRangeMiles}mi)=$inRange " +
+                    "fresh(<=${cfgA.maxReportAgeMinutes}m)=$freshInRange fused=${sabreFused.size} " +
+                    "inPath=$inPathCnt nearest=$nearestTxt",
+            )
         }
     }
 
@@ -1606,13 +1631,25 @@ class RadarEngineController(private val appContext: Context) {
     }
 
     fun executeVoiceQuery(rawSpeech: String, fallbackToNavigation: Boolean = false): Boolean {
+        val navActive = _navigationState.value.isActive
         val parsed = VoiceCommandParser.parse(rawSpeech)
-            ?: if (fallbackToNavigation && rawSpeech.trim().length >= 2) {
+            ?: if (fallbackToNavigation && VoiceCommandParser.isSafeNavigationFallback(rawSpeech, hasActiveNavigation = navActive)) {
                 VoiceCommand.NavigateTo(rawSpeech.trim())
             } else {
-                emitSabreFeedback("Didn't catch command: \"$rawSpeech\"")
+                Log.i("VoiceCmd", "Unrecognized voice input (manual=$fallbackToNavigation, navActive=$navActive): \"$rawSpeech\"")
+                val hint = if (navActive) {
+                    "Didn't catch \"$rawSpeech\" — say Police, Accident, or Navigate to..."
+                } else {
+                    "Didn't catch command: \"$rawSpeech\""
+                }
+                emitSabreFeedback(hint)
+                if (fallbackToNavigation) {
+                    voiceListener.pauseForTts(2_000L)
+                    audioRouter.speakGuidance("Didn't catch that", urgent = false, nowMs = System.currentTimeMillis())
+                }
                 return false
             }
+        Log.i("VoiceCmd", "Dispatching voice command for \"$rawSpeech\" -> $parsed")
         return executeVoiceCommand(parsed)
     }
 
@@ -1628,10 +1665,18 @@ class RadarEngineController(private val appContext: Context) {
                 val rType = SabreReportType.entries.firstOrNull { it.name == cmd.reportTypeName }
                     ?: SabreReportType.POLICE_VISIBLE
                 val ok = submitSabreReport(rType, isOpposite = cmd.isOpposite)
+                Log.i("VoiceCmd", "Voice report: type=${rType.name} opp=${cmd.isOpposite} ok=$ok")
+                voiceListener.pauseForTts(2_400L)
                 if (ok) {
                     val oppTxt = if (cmd.isOpposite) " opposite side" else ""
-                    voiceListener.pauseForTts(2_400L)
                     audioRouter.speakGuidance("Reported ${rType.label}$oppTxt", urgent = false, nowMs = nowMs)
+                } else {
+                    val reason = if (_engineState.value.pose?.position?.isValid() != true) {
+                        "Waiting for GPS lock"
+                    } else {
+                        "Report failed, check Sabre"
+                    }
+                    audioRouter.speakGuidance(reason, urgent = false, nowMs = nowMs)
                 }
                 ok
             }
