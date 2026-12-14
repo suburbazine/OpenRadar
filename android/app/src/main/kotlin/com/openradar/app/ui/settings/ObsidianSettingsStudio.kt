@@ -1199,12 +1199,19 @@ private fun RadarDetectorsPane(
 
         ObsidianToggleRow(
             title = "Software Auto-Mute / Auto-Duck",
-            subtitle = "Plays full alert initially, then ducks or mutes low/medium X/K noise",
+            subtitle = "Plays full alert initially, then ducks or mutes after delay (Ka, K, X, MRCD)",
             checked = det.softwareAutoMuteEnabled,
             accent = Obsidian.Amber,
         ) { on -> controller.updateSettings { it.copy(detector = it.detector.copy(softwareAutoMuteEnabled = on)) } }
 
         if (det.softwareAutoMuteEnabled) {
+            ObsidianToggleRow(
+                title = "Apply Auto-Mute / Auto-Duck to Ka Band",
+                subtitle = "Always plays full initial Ka alert first; never locks out or hides Ka",
+                checked = det.softwareAutoMuteKaEnabled,
+                accent = Obsidian.Crimson,
+            ) { on -> controller.updateSettings { it.copy(detector = it.detector.copy(softwareAutoMuteKaEnabled = on)) } }
+
             ObsidianChipSelector(
                 label = "After Delay Behavior",
                 options = listOf(
@@ -1239,13 +1246,13 @@ private fun RadarDetectorsPane(
 
             ObsidianSliderRow(
                 title = "Break-Out Strength (Always Unmute Above)",
-                subtitle = "Immediately returns to full alert if signal climbs above this level",
-                valueLabel = "Level ${det.softwareAutoMuteMaxStrength} / 8",
-                value = det.softwareAutoMuteMaxStrength.toFloat(),
-                range = 2f..7f,
-                steps = 4,
+                subtitle = "Returns to full alert if signal exceeds this level (Level 8 = always auto-mute)",
+                valueLabel = if (det.softwareAutoMuteMaxStrength >= 8) "Never (All Levels)" else "Level ${det.softwareAutoMuteMaxStrength} / 8",
+                value = det.softwareAutoMuteMaxStrength.coerceIn(2, 8).toFloat(),
+                range = 2f..8f,
+                steps = 5,
                 accent = Obsidian.Crimson,
-            ) { v -> controller.updateSettings { it.copy(detector = it.detector.copy(softwareAutoMuteMaxStrength = v.roundToInt())) } }
+            ) { v -> controller.updateSettings { it.copy(detector = it.detector.copy(softwareAutoMuteMaxStrength = v.roundToInt().coerceIn(2, 8))) } }
         }
 
         ObsidianToggleRow(

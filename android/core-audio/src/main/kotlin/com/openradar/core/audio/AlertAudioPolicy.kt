@@ -68,7 +68,7 @@ class AlertAudioPolicy(
         audioSettings: AudioSettings = AudioSettings(),
         unitMetric: Boolean = false,
     ): AudioAlertPlan? {
-        if (muted || audioSettings.masterMuted || threat.muted || threat.acknowledged || !threat.active || !threat.inPathOfTravel) return null
+        if (muted || audioSettings.masterMuted || threat.muted || threat.audioDucked || threat.acknowledged || !threat.active || !threat.inPathOfTravel) return null
 
         val category = classifyThreat(threat)
         val isCritical = threat.severity == ThreatSeverity.CRITICAL ||

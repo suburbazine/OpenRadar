@@ -63,6 +63,7 @@ data class DetectorBogeyInput(
     val strength: Int,
     val directionLabel: String,
     val muted: Boolean,
+    val audioDucked: Boolean = false,
     val prioritized: Boolean = false,
 )
 
@@ -176,11 +177,16 @@ object ThreatFusionEngine {
                     severity = sev,
                     position = driverPos,
                     title = title,
-                    subtitle = "Signal ${b.strength}/8" + if (b.muted) " · Muted" else "",
+                    subtitle = buildString {
+                        append("Signal ${b.strength}/8")
+                        if (b.muted) append(" · Muted")
+                        else if (b.audioDucked) append(" · Ducked")
+                    },
                     distanceMeters = 0.0,
                     relativeBearingDeg = 0.0,
                     active = true,
                     muted = b.muted || ack,
+                    audioDucked = b.audioDucked && !b.muted && !ack,
                     acknowledged = ack,
                     severityDots = dots,
                 ),

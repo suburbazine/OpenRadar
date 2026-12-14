@@ -151,12 +151,51 @@ class SmartRadarFilterEngine(
         var learnedSensor: LockoutEntry? = null
         var bsdHwCandidateMhz: Int? = null
         var newlySoftwareFiltered = false
+        var newlyAutoMuted = false
         var hwMuteReason: String? = null
         val hwMuteKeyParts = ArrayList<String>(bogeys.size)
 
+        fun applyPostAlertAutoMute(bogey: RadarBogey, track: BogeyMotionTrack?): RadarBogey {
+            if (!settings.softwareAutoMuteEnabled ||
+                settings.softwareAutoMuteMode == SoftwareAutoMuteMode.OFF ||
+                track == null
+            ) {
+                return bogey
+            }
+            val isKa = bogey.band == RadarBand.KA || bogey.band == RadarBand.KA_POP
+            if (isKa && !settings.softwareAutoMuteKaEnabled) {
+                return bogey
+            }
+            val delayMs = settings.softwareAutoMuteDelaySec.coerceIn(2, 15) * 1000L
+            val elapsedMs = nowMs - track.firstSeenMs
+            val maxStr = settings.softwareAutoMuteMaxStrength.coerceIn(1, 8)
+            if (elapsedMs >= delayMs && bogey.signalStrength <= maxStr) {
+                return when (settings.softwareAutoMuteMode) {
+                    SoftwareAutoMuteMode.FULL_MUTE -> {
+                        newlyAutoMuted = true
+                        hwMuteReason = hwMuteReason ?: "Auto-Mute (${settings.softwareAutoMuteDelaySec}s)"
+                        hwMuteKeyParts += "AUTOMUTE_${track.key}"
+                        bogey.copy(
+                            muteReason = MuteReason.AUTO_MUTE_TIMER,
+                            muteDetail = "Auto-Muted (${settings.softwareAutoMuteDelaySec}s)",
+                        )
+                    }
+                    SoftwareAutoMuteMode.DUCK -> {
+                        val gain = settings.softwareAutoDuckGain.coerceIn(0.15f, 0.75f)
+                        bogey.copy(
+                            duckGain = gain,
+                            muteDetail = "Ducked ${(gain * 100f).roundToInt()}%",
+                        )
+                    }
+                    SoftwareAutoMuteMode.OFF -> bogey
+                }
+            }
+            return bogey
+        }
+
         val evaluated = bogeys.map { bogey ->
-            // Non-negotiable safety invariant: NEVER suppress Laser, Ka, or Ka POP
-            if (isProtectedEnforcementBand(bogey.band)) {
+            // Non-negotiable safety invariant: NEVER suppress or auto-mute Laser / LiDAR
+            if (bogey.band == RadarBand.LASER) {
                 return@map bogey
             }
 
@@ -174,15 +213,18 @@ class SmartRadarFilterEngine(
             }
 
             val freq = bogey.frequencyMhz
-            val track = if (freq != null && freq > 0.0) {
-                updateMotionTrack(bogey, freq, ctx, nowMs)
-            } else {
-                null
+            val track = updateMotionTrack(bogey, freq ?: 0.0, ctx, nowMs)
+
+            // Non-negotiable lockout invariant: NEVER lock out or false-filter Ka / Ka POP!
+            // Still honor post-alert Software Auto-Mute / Auto-Duck after the initial full-volume delay.
+            if (isProtectedEnforcementBand(bogey.band)) {
+                return@map applyPostAlertAutoMute(bogey, track)
             }
 
-            // If an Emergency Vehicle lightbar or nearby Police alert is active, suspend ALL temporary K/X filters!
+            // If an Emergency Vehicle lightbar or nearby Police alert is active, suspend ALL temporary K/X filters,
+            // while still honoring post-alert Software Auto-Mute / Auto-Duck after the initial full-volume delay!
             if (safetyOverride) {
-                return@map bogey
+                return@map applyPostAlertAutoMute(bogey, track)
             }
 
             // 1. Software Rear K Mute
@@ -362,39 +404,8 @@ class SmartRadarFilterEngine(
                 }
             }
 
-            // 5. Software Auto-Mute / Auto-Duck Timer (X, K, MRCD, MRCT below max strength)
-            if (settings.softwareAutoMuteEnabled &&
-                settings.softwareAutoMuteMode != SoftwareAutoMuteMode.OFF &&
-                !bogey.prioritized &&
-                track != null
-            ) {
-                val delayMs = settings.softwareAutoMuteDelaySec.coerceIn(2, 15) * 1000L
-                val elapsedMs = nowMs - track.firstSeenMs
-                val maxStr = settings.softwareAutoMuteMaxStrength.coerceIn(1, 7)
-                if (elapsedMs >= delayMs && bogey.signalStrength <= maxStr) {
-                    when (settings.softwareAutoMuteMode) {
-                        SoftwareAutoMuteMode.FULL_MUTE -> {
-                            newlySoftwareFiltered = true
-                            hwMuteReason = hwMuteReason ?: "Auto-Mute (${settings.softwareAutoMuteDelaySec}s)"
-                            hwMuteKeyParts += "AUTOMUTE_${track.key}"
-                            return@map bogey.copy(
-                                muteReason = MuteReason.AUTO_MUTE_TIMER,
-                                muteDetail = "Auto-Muted (${settings.softwareAutoMuteDelaySec}s)",
-                            )
-                        }
-                        SoftwareAutoMuteMode.DUCK -> {
-                            val gain = settings.softwareAutoDuckGain.coerceIn(0.15f, 0.75f)
-                            return@map bogey.copy(
-                                duckGain = gain,
-                                muteDetail = "Ducked ${(gain * 100f).roundToInt()}%",
-                            )
-                        }
-                        SoftwareAutoMuteMode.OFF -> Unit
-                    }
-                }
-            }
-
-            bogey
+            // 5. Software Auto-Mute / Auto-Duck Timer (after initial full-volume alert delay)
+            applyPostAlertAutoMute(bogey, track)
         }.sortedWith(
             compareBy<RadarBogey> { it.muted }
                 .thenByDescending { it.prioritized }
@@ -404,12 +415,14 @@ class SmartRadarFilterEngine(
         )
 
         // Only mute the physical detector speaker if ZERO unmuted bogeys remain active!
+        // Post-alert Auto-Mute (FULL_MUTE) is honored even under safetyOverride because the initial
+        // full-volume alert has already played; false-filter mutes stay suspended during safetyOverride.
         val anyUnmutedRemaining = evaluated.any { !it.muted }
         var triggerHwMute = false
+        val allowHwMute = newlyAutoMuted || (newlySoftwareFiltered && !safetyOverride)
         if (settings.syncHardwareMuteOnFilter &&
-            newlySoftwareFiltered &&
-            !anyUnmutedRemaining &&
-            !safetyOverride
+            allowHwMute &&
+            !anyUnmutedRemaining
         ) {
             val key = hwMuteKeyParts.sorted().joinToString("|")
             if (key != lastHwMuteKey || (nowMs - lastHwMuteMs) >= HW_MUTE_REARM_MS) {

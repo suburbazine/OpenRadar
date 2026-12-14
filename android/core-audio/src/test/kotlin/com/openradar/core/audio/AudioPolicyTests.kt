@@ -275,6 +275,7 @@ class AudioPolicyTests {
             AlertSoundCategory.COLLISION_CRITICAL,
             AlertSoundCategory.CUT_IN_CRITICAL,
             AlertSoundCategory.LASER,
+            AlertSoundCategory.BLIND_SPOT_CRITICAL,
             AlertSoundCategory.EMERGENCY_VEHICLE,
             AlertSoundCategory.RADAR_KA,
             AlertSoundCategory.VISION_HAZARD,
@@ -381,5 +382,34 @@ class AudioPolicyTests {
         out.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(payload.size).array())
         out.write(payload)
         return out.toByteArray()
+    }
+
+    @Test
+    fun autoDuckedKaThreatSuppressesRepeatFullVolumeThreatAnnouncementsUntilBreakout() {
+        val policy = AlertAudioPolicy()
+        val kaThreat = MapThreat(
+            id = "radar_ka_34720",
+            kind = ThreatKind.RADAR,
+            severity = ThreatSeverity.HIGH,
+            position = GeoPoint(33.45, -88.81),
+            title = "KA 34.720 GHz (FRONT)",
+            subtitle = "Signal 4/8",
+            active = true,
+            muted = false,
+            audioDucked = false,
+        )
+
+        // Initial un-ducked Ka announces normally at full priority
+        val initialPlan = policy.planForThreat(kaThreat, muted = false, nowMs = 1_000L)
+        assertNotNull("Initial Ka threat must announce at full volume", initialPlan)
+        assertEquals(AlertSoundCategory.RADAR_KA, initialPlan!!.category)
+
+        // Once auto-ducked after delay, even after cooldown expires (10s later), do NOT re-blast full siren + TTS!
+        val duckedPlan = policy.planForThreat(kaThreat.copy(audioDucked = true), muted = false, nowMs = 11_000L)
+        assertNull("Auto-ducked Ka threat must NOT re-blast full-volume siren/TTS after cooldown", duckedPlan)
+
+        // If signal breaks out (audioDucked = false), full-volume announcement immediately resumes
+        val breakoutPlan = policy.planForThreat(kaThreat.copy(audioDucked = false), muted = false, nowMs = 12_000L)
+        assertNotNull("Breakout from auto-duck must immediately resume full-volume Ka alert", breakoutPlan)
     }
 }

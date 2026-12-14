@@ -179,6 +179,7 @@ data class MapThreat(
     val relativeBearingDeg: Double = 0.0,
     val active: Boolean = true,
     val muted: Boolean = false,
+    val audioDucked: Boolean = false,
     val acknowledged: Boolean = false,
     val severityDots: Int = when (severity) {
         ThreatSeverity.CRITICAL -> 5

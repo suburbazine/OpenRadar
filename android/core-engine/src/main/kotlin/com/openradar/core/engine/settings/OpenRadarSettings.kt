@@ -173,8 +173,9 @@ data class DetectorSettings(
     val v1DarkModeOnConnect: Boolean = false,
     val autoMuteKaLockoutsAllowed: Boolean = false, // Always false by default for safety
     val frequencyRules: List<FrequencyRule> = defaultFrequencyRules(),
-    // Advanced Auto-Mute / Auto-Duck controls (never mutes Laser or Ka)
+    // Advanced Auto-Mute / Auto-Duck controls (never locks out Laser or Ka; optional post-alert auto-mute on Ka)
     val softwareAutoMuteEnabled: Boolean = true,
+    val softwareAutoMuteKaEnabled: Boolean = true,
     val softwareAutoMuteMode: SoftwareAutoMuteMode = SoftwareAutoMuteMode.DUCK,
     val softwareAutoMuteDelaySec: Int = 4,
     val softwareAutoDuckGain: Float = 0.30f,

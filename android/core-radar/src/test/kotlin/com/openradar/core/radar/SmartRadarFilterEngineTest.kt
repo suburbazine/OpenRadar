@@ -14,11 +14,12 @@ class SmartRadarFilterEngineTest {
     private val intersectionPos = GeoPoint(33.4504, -88.8184)
 
     @Test
-    fun laserAndKaAreNeverSuppressedEvenWithTrafficLightAndLeadCar() {
+    fun laserIsNeverSuppressedAndKaIsNeverLockedOutOrFalseFiltered() {
         val store = GpsLockoutStore(storageFile = null)
         val engine = SmartRadarFilterEngine(store)
         val cfg = DetectorSettings(
             softwareAutoMuteEnabled = true,
+            softwareAutoMuteKaEnabled = false,
             softwareAutoMuteMode = SoftwareAutoMuteMode.FULL_MUTE,
             softwareAutoMuteDelaySec = 2,
             bsdAutoLockoutEnabled = true,
@@ -58,6 +59,67 @@ class SmartRadarFilterEngineTest {
         assertTrue(r2.bogeys.all { it.duckGain == 1.0f })
         assertFalse(r2.shouldMuteHardwareSpeaker)
         assertTrue(store.activeLockouts().isEmpty())
+    }
+
+    @Test
+    fun kaThreatPlaysFullInitialAlertThenHonorsAutoDuckAndFullAutoMuteEvenWhenPrioritizedAndNearPolice() {
+        val store = GpsLockoutStore(storageFile = null)
+        val engine = SmartRadarFilterEngine(store)
+        val ctxNearPolice = RadarVisionContext(
+            driverPos = intersectionPos,
+            driverSpeedMph = 65.0,
+            nearbyPoliceThreatMeters = 400.0, // Safety override active (Waze police nearby!)
+        )
+        // 34.720 GHz Ka is prioritized by defaultFrequencyRules()
+        val stalkerKa = RadarBogey(
+            id = "ka_347",
+            band = RadarBand.KA,
+            frequencyMhz = 34_720.0,
+            signalStrength = 4,
+            direction = RadarDirection.FRONT,
+            prioritized = true,
+        )
+
+        // 1. Auto-Duck mode (default): full volume initially, ducks after 4s, breaks out at strength 7
+        val duckCfg = DetectorSettings(
+            softwareAutoMuteEnabled = true,
+            softwareAutoMuteKaEnabled = true,
+            softwareAutoMuteMode = SoftwareAutoMuteMode.DUCK,
+            softwareAutoMuteDelaySec = 4,
+            softwareAutoDuckGain = 0.30f,
+            softwareAutoMuteMaxStrength = 5,
+        )
+        val d0 = engine.evaluate(listOf(stalkerKa), duckCfg, ctxNearPolice, nowMs = 1_000L)
+        assertFalse(d0.bogeys.single().muted)
+        assertEquals(1.0f, d0.bogeys.single().duckGain, 0.001f)
+
+        val d1 = engine.evaluate(listOf(stalkerKa), duckCfg, ctxNearPolice, nowMs = 5_500L)
+        assertFalse(d1.bogeys.single().muted)
+        assertEquals("Prioritized 34.7 GHz Ka must auto-duck after delay even near Waze police", 0.30f, d1.bogeys.single().duckGain, 0.001f)
+        assertTrue("Ka must NEVER be GPS/BSD locked out", store.activeLockouts().isEmpty())
+
+        val dBreakout = engine.evaluate(listOf(stalkerKa.copy(signalStrength = 7)), duckCfg, ctxNearPolice, nowMs = 6_000L)
+        assertEquals("Ka climbing above maxStrength must break out to full volume", 1.0f, dBreakout.bogeys.single().duckGain, 0.001f)
+
+        // 2. Full Auto-Mute mode with maxStrength=8 ("All Levels"): mutes even at 8/8 after delay + syncs HW mute!
+        val engineFull = SmartRadarFilterEngine(store)
+        val fullCfg = DetectorSettings(
+            softwareAutoMuteEnabled = true,
+            softwareAutoMuteKaEnabled = true,
+            softwareAutoMuteMode = SoftwareAutoMuteMode.FULL_MUTE,
+            softwareAutoMuteDelaySec = 3,
+            softwareAutoMuteMaxStrength = 8,
+            syncHardwareMuteOnFilter = true,
+        )
+        val strongKa = stalkerKa.copy(signalStrength = 8)
+        val f0 = engineFull.evaluate(listOf(strongKa), fullCfg, ctxNearPolice, nowMs = 1_000L)
+        assertFalse("Initial Ka alert must ALWAYS sound at full volume", f0.bogeys.single().muted)
+
+        val f1 = engineFull.evaluate(listOf(strongKa), fullCfg, ctxNearPolice, nowMs = 4_500L)
+        assertTrue("Ka must honor FULL_MUTE after delay", f1.bogeys.single().muted)
+        assertEquals(MuteReason.AUTO_MUTE_TIMER, f1.bogeys.single().muteReason)
+        assertTrue("Physical detector speaker mute should sync on Ka FULL_MUTE", f1.shouldMuteHardwareSpeaker)
+        assertFalse("Ka must NEVER be marked lockedOut", f1.bogeys.single().lockedOut)
     }
 
     @Test

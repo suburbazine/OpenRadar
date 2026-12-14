@@ -317,6 +317,7 @@ class RadarEngineController(private val appContext: Context) {
     private val _smartFilterSafetyOverride = MutableStateFlow(false)
     val smartFilterSafetyOverride: StateFlow<Boolean> = _smartFilterSafetyOverride.asStateFlow()
 
+    private val detectorFilterLock = Any()
     @Volatile private var lastRawDetectorStatus: DetectorStatus = DetectorStatus()
 
     private val _lockoutEntries = MutableStateFlow(lockoutStore.allEntries())
@@ -2606,7 +2607,7 @@ class RadarEngineController(private val appContext: Context) {
         )
     }
 
-    private fun applyDetectorStatus(rawDs: DetectorStatus) {
+    private fun applyDetectorStatus(rawDs: DetectorStatus) = synchronized(detectorFilterLock) {
         lastRawDetectorStatus = rawDs
         val nowMs = System.currentTimeMillis()
         val detCfg = settings.value.detector
@@ -2691,6 +2692,7 @@ class RadarEngineController(private val appContext: Context) {
                 strength = b.signalStrength,
                 directionLabel = b.direction.name,
                 muted = b.muted,
+                audioDucked = b.duckGain < 0.95f,
                 prioritized = b.prioritized,
             )
         }
@@ -2845,8 +2847,8 @@ class RadarEngineController(private val appContext: Context) {
             nowEpochMs = nowMs,
         )
 
-        // Trigger critical edge flash when an unmuted CRITICAL threat is present
-        val hasCritical = fused.any { !it.muted && !it.acknowledged && it.severity == ThreatSeverity.CRITICAL }
+        // Trigger critical edge flash when an unmuted, non-ducked CRITICAL threat is present
+        val hasCritical = fused.any { !it.muted && !it.audioDucked && !it.acknowledged && it.severity == ThreatSeverity.CRITICAL }
         val nextFlashMs = if (hasCritical && cfg.audio.visualScreenFlashOnCritical) nowMs else _engineState.value.criticalFlashEpochMs
 
         val autoDark = resolveIsDarkTheme(cfg.display.themeMode, pos)
@@ -3021,7 +3023,16 @@ class RadarEngineController(private val appContext: Context) {
     private fun startDynamicBeeperLoop() {
         beeperJob?.cancel()
         beeperJob = scope.launch(Dispatchers.Default) {
+            var lastFilterTickMs = 0L
             while (isActive) {
+                val nowMs = System.currentTimeMillis()
+                // Periodically re-evaluate time-based SmartRadarFilterEngine rules (Auto-Mute / Auto-Duck /
+                // BSD timers) even when BLE StateFlow deduplicates steady identical bogey readings!
+                val rawDs = lastRawDetectorStatus
+                if (rawDs.activeBogeys.isNotEmpty() && (nowMs - lastFilterTickMs) >= 250L) {
+                    lastFilterTickMs = nowMs
+                    applyDetectorStatus(rawDs)
+                }
                 val bogeys = _detectorStatus.value.activeBogeys.filter { !it.muted }
                 if (bogeys.isNotEmpty() && settings.value.audio.dynamicBeeperEnabled && !settings.value.audio.masterMuted) {
                     // Always prioritize highest-threat radar band first (Laser > Ka > MRCD > K > X),
@@ -3034,7 +3045,7 @@ class RadarEngineController(private val appContext: Context) {
                         audioRouter.onRadarStrengthTick(
                             maxUnmutedStrength = top.signalStrength,
                             band = mapRadarBeepBand(top.band),
-                            nowMs = System.currentTimeMillis(),
+                            nowMs = nowMs,
                             gainMultiplier = top.duckGain,
                         )
                     }
