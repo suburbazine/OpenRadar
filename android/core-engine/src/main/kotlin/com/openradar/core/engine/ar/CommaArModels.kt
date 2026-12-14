@@ -166,13 +166,16 @@ data class CommaArLead(
  * Native millimeter-wave radar track exported by Comma AR Link v1 (`radarTracks` shim, up to 32 tracks at 20 Hz).
  *
  * Coordinate convention matches [CommaArLead] 1:1:
- * - [dRel]: meters forward from front bumper
+ * - [dRel]: meters forward from front bumper (`0.1°` azimuth-corrected on Mando)
  * - [yRel]: meters lateral **positive-LEFT** (negate to `yRight = -yRel` in OpenRadar car frame)
  * - [vRel]: relative longitudinal velocity (m/s; negative = closing)
  * - [vLead]: absolute longitudinal velocity (`vEgo + vRel`, m/s)
- * - [aRel]: relative longitudinal acceleration (m/s²)
+ * - [aRel]: on-chip Doppler relative longitudinal acceleration (`REL_ACCEL`, m/s²; negative = braking)
  * - [yvRel]: lateral velocity **positive-LEFT** (negate to `vyRight = -yvRel`)
  * - [leadIndex]: `0` (`leadOne`), `1` (`leadTwo`), or `-1` (adjacent / non-lead track)
+ * - [rcs]: 77 GHz Radar Cross-Section in dBsm (`UNKNOWN_1`; typical cars `+8..+15 dBsm`, trucks `>= +20 dBsm`, clutter lower; `null` on non-Mando radars)
+ * - [state]: Mando `STATE` (`3` = standard active track, `4` = alternate active state)
+ * - [state2]: Mando `STATE_2` (`3` strongly correlates with moving vehicles; `0` more often stationary/clutter)
  */
 @Serializable
 data class CommaArRadarTrack(
@@ -184,6 +187,9 @@ data class CommaArRadarTrack(
     val aRel: Double = 0.0,
     val yvRel: Double = 0.0,
     val leadIndex: Int = -1,
+    val rcs: Int? = null,
+    val state: Int = 0,
+    val state2: Int = 0,
 ) {
     /** Lateral offset in OpenRadar car frame (meters positive-RIGHT). */
     val yRightM: Double get() = -yRel
@@ -191,9 +197,50 @@ data class CommaArRadarTrack(
     /** Lateral velocity in OpenRadar car frame (m/s positive-RIGHT). */
     val vyRightMps: Double get() = -yvRel
 
+    /** True when openpilot `radard` promoted this track as `leadOne` (`0`) or `leadTwo` (`1`). */
+    val isConfirmedLead: Boolean get() = leadIndex in 0..1
+
+    /** True when extended Mando IPC metadata (`rcs`, `state`, `state2`) is present on this track. */
+    val hasMandoMetadata: Boolean get() = rcs != null || state != 0 || state2 != 0
+
+    /**
+     * Hardware-level clutter discriminator using Mando `STATE_2` + 77 GHz `RCS`:
+     * rejects weak curbs/guardrails/poles (`rcs <= -2`, or `state2 == 0` with `rcs < 4`)
+     * while always passing confirmed leads and falling back cleanly when metadata is absent.
+     */
+    val isLikelyClutter: Boolean
+        get() {
+            if (isConfirmedLead || !hasMandoMetadata) return false
+            if (rcs != null && rcs <= -2) return true
+            if (state2 == 0 && rcs != null && rcs < 4) return true
+            return false
+        }
+
     /** Resolved absolute longitudinal speed (m/s), falling back to `vEgo + vRel` if `vLead` is zeroed. */
     fun resolvedWorldSpeedMps(vEgoMps: Double): Double =
         if (vLead.isFinite() && abs(vLead) > 1e-3) vLead else (vEgoMps + vRel)
+
+    /**
+     * Returns true when this radar track represents a real vehicle rather than stationary roadside
+     * guardrail/curb/bridge clutter, combining `leadIndex`, Mando `STATE_2`, 77 GHz `RCS`, and speed.
+     */
+    fun isLikelyVehicle(vEgoMps: Double): Boolean {
+        if (isConfirmedLead) return true
+        if (isLikelyClutter) return false
+        val worldSpeed = abs(resolvedWorldSpeedMps(vEgoMps))
+        if (!hasMandoMetadata) {
+            return worldSpeed >= 3.5
+        }
+        return when (state2) {
+            3 -> (rcs == null || rcs >= 2) && worldSpeed >= 2.2
+            0 -> (rcs == null || rcs >= 8) && worldSpeed >= 5.0
+            else -> (rcs == null || rcs >= 3) && worldSpeed >= 3.5
+        }
+    }
+
+    /** Infers baseline vehicle class for radar-only tracks prior to camera classification. */
+    fun inferredRadarVehicleKind(): TrackedEntityKind =
+        if (rcs != null && rcs >= 20) TrackedEntityKind.TRUCK else TrackedEntityKind.CAR
 }
 
 /**

@@ -693,9 +693,10 @@ class RadarEngineController(private val appContext: Context) {
         if (lastLoggedNativeRadarAvailable != radarOnline || lastLoggedNativeRadarErrors != telem.radarErrors) {
             lastLoggedNativeRadarAvailable = radarOnline
             lastLoggedNativeRadarErrors = telem.radarErrors
+            val hasMandoExt = telem.radarTracks.any { it.hasMandoMetadata }
             Log.i(
                 "CommaArRadar",
-                "Native radar state: available=${telem.radarAvailable} tracks=${telem.radarTracks.size} errors=${telem.radarErrors}",
+                "Native radar state: available=${telem.radarAvailable} tracks=${telem.radarTracks.size} mandoExt=$hasMandoExt errors=${telem.radarErrors}",
             )
         }
         val nextState = synchronized(leadAssistLock) {

@@ -57,6 +57,8 @@ data class RawEntityObservation(
     val radarTrackId: Int? = null,
     val radarLeadIndex: Int = -1,
     val radarOnly: Boolean = false,
+    val radarRcsDbsm: Int? = null,
+    val radarARelMps2: Double = 0.0,
 )
 
 data class TrackedEntityState(
@@ -82,6 +84,8 @@ data class TrackedEntityState(
     val radarTrackId: Int? = null,
     val radarLeadIndex: Int = -1,
     val radarOnly: Boolean = false,
+    val radarRcsDbsm: Int? = null,
+    val radarARelMps2: Double = 0.0,
 )
 
 data class PathIntersectAlert(
@@ -130,6 +134,8 @@ class MultiEntityTracker {
         val radarAnchored: Boolean,
         val radarVxRelMps: Double?,
         val radarVyRightMps: Double?,
+        val radarARelMps2: Double?,
+        val radarRcsDbsm: Int?,
         val radarTrackId: Int?,
         val radarLeadIndex: Int,
         val measVarX: Double,
@@ -153,6 +159,8 @@ class MultiEntityTracker {
         var radarTrackId: Int? = null,
         var radarLeadIndex: Int = -1,
         var radarOnly: Boolean = false,
+        var radarRcsDbsm: Int? = null,
+        var radarARelMps2: Double = 0.0,
         var ageFrames: Int = 1,
         var missedFrames: Int = 0,
         var convergingStreak: Int = 0,
@@ -389,6 +397,12 @@ class MultiEntityTracker {
             tr.radarAnchored = po.radarAnchored
             tr.radarTrackId = po.radarTrackId ?: tr.radarTrackId.takeIf { po.radarAnchored }
             tr.radarLeadIndex = po.radarLeadIndex
+            tr.radarRcsDbsm = po.radarRcsDbsm ?: tr.radarRcsDbsm.takeIf { po.radarAnchored }
+            tr.radarARelMps2 = if (po.radarAnchored && po.radarARelMps2 != null && po.radarARelMps2.isFinite()) {
+                tr.radarARelMps2 * 0.4 + po.radarARelMps2 * 0.6
+            } else {
+                0.0
+            }
             tr.radarOnly = false
             tr.conf = (tr.conf * 0.45f + po.raw.conf * 0.55f).coerceIn(0f, 1f)
 
@@ -471,6 +485,8 @@ class MultiEntityTracker {
                     radarTrackId = po.radarTrackId,
                     radarLeadIndex = po.radarLeadIndex,
                     radarOnly = false,
+                    radarRcsDbsm = po.radarRcsDbsm,
+                    radarARelMps2 = po.radarARelMps2?.takeIf { it.isFinite() } ?: 0.0,
                     outerRoadLatM = initRoadLat,
                     prevRoadLatM = initRoadLat,
                     prevBearingRad = initBearing,
@@ -490,9 +506,9 @@ class MultiEntityTracker {
 
                 val yRight = trk.yRightM
                 val latFromPath = abs(yRight - sampleEgoPathY(egoPathPts, trk.dRel))
-                val isConfirmedLead = trk.leadIndex in 0..1
-                val worldSpeedX = abs(trk.resolvedWorldSpeedMps(safeVEgo))
-                if (!isConfirmedLead && (worldSpeedX < RADAR_ONLY_MIN_WORLD_SPEED_MPS || latFromPath > RADAR_ONLY_MAX_LAT_M)) {
+                val isConfirmedLead = trk.isConfirmedLead
+                if (!trk.isLikelyVehicle(safeVEgo)) continue
+                if (!isConfirmedLead && latFromPath > RADAR_ONLY_MAX_LAT_M) {
                     continue
                 }
                 if (!isConfirmedLead && safeVEgo >= ROAD_EDGE_FILTER_MIN_SPEED_MPS) {
@@ -539,12 +555,20 @@ class MultiEntityTracker {
                     tr.radarAnchored = true
                     tr.radarTrackId = rId ?: tr.radarTrackId
                     tr.radarLeadIndex = trk.leadIndex
+                    tr.radarRcsDbsm = trk.rcs ?: tr.radarRcsDbsm
+                    tr.radarARelMps2 = if (trk.aRel.isFinite()) tr.radarARelMps2 * 0.4 + trk.aRel * 0.6 else 0.0
                     // If this was previously camera-boxed, let HUD project live 3D radar bracket instead of stale 2D box
                     if (tr.radarOnly || (nowMs - tr.lastSeenMs) > 450L) {
                         tr.x1 = 0f; tr.y1 = 0f; tr.x2 = 0f; tr.y2 = 0f
                         tr.radarOnly = true
+                        if (trk.rcs != null && trk.rcs >= 20) tr.kind = TrackedEntityKind.TRUCK
                     }
-                    tr.conf = max(tr.conf, if (isConfirmedLead) 0.92f else 0.78f)
+                    val rdrConf = when {
+                        isConfirmedLead -> 0.92f
+                        trk.state2 == 3 && (trk.rcs ?: 8) >= 6 -> 0.84f
+                        else -> 0.78f
+                    }
+                    tr.conf = max(tr.conf, rdrConf)
                     updateTrackFrenetKinematics(tr, trk.dRel, yRight, egoPathPts, nowMs)
                     tr.ageFrames++
                     tr.missedFrames = 0
@@ -555,11 +579,16 @@ class MultiEntityTracker {
                     val initBearing = initRoadLat / trk.dRel.coerceAtLeast(2.0)
                     val newId = nextTrackId++
                     matchedTrackIds.add(newId)
+                    val rdrConf = when {
+                        isConfirmedLead -> 0.92f
+                        trk.state2 == 3 && (trk.rcs ?: 8) >= 6 -> 0.84f
+                        else -> 0.78f
+                    }
                     tracks.add(
                         TrackState(
                             id = newId,
-                            kind = TrackedEntityKind.CAR,
-                            conf = if (isConfirmedLead) 0.92f else 0.78f,
+                            kind = trk.inferredRadarVehicleKind(),
+                            conf = rdrConf,
                             x = trk.dRel,
                             y = yRight,
                             vx = trk.vRel,
@@ -573,6 +602,8 @@ class MultiEntityTracker {
                             radarTrackId = rId,
                             radarLeadIndex = trk.leadIndex,
                             radarOnly = true,
+                            radarRcsDbsm = trk.rcs,
+                            radarARelMps2 = trk.aRel.takeIf { it.isFinite() } ?: 0.0,
                             outerRoadLatM = initRoadLat,
                             prevRoadLatM = initRoadLat,
                             prevBearingRad = initBearing,
@@ -721,6 +752,7 @@ class MultiEntityTracker {
                     x0 = tr.x,
                     y0 = tr.y,
                     vxRel = tr.vx,
+                    aRel = if (tr.radarAnchored) tr.radarARelMps2 else 0.0,
                     vyRoad = tr.roadLatVelMps,
                     egoPathPts = egoPathPts,
                     vEgoMps = safeVEgo,
@@ -806,6 +838,8 @@ class MultiEntityTracker {
                     radarTrackId = tr.radarTrackId,
                     radarLeadIndex = tr.radarLeadIndex,
                     radarOnly = tr.radarOnly,
+                    radarRcsDbsm = tr.radarRcsDbsm,
+                    radarARelMps2 = tr.radarARelMps2,
                 ),
             )
         }
@@ -967,17 +1001,19 @@ class MultiEntityTracker {
             for (trk in radarTracks) {
                 val rId = trk.trackId.takeIf { it >= 0 }
                 if (rId != null && rId in claimedRadarTrackIds) continue
-                val isConfirmedLead = trk.leadIndex in 0..1
+                if (trk.isLikelyClutter) continue
+                val isConfirmedLead = trk.isConfirmedLead
                 val worldSpeed = abs(trk.resolvedWorldSpeedMps(vEgoMps))
                 // At cruising speed, ignore stationary guardrail clutter behind a moving camera vehicle
-                if (!isConfirmedLead && vEgoMps >= 6.0 && worldSpeed < 2.5) continue
+                if (!isConfirmedLead && vEgoMps >= 6.0 && !trk.isLikelyVehicle(vEgoMps) && worldSpeed < 2.5) continue
                 val trkYRight = trk.yRightM
                 val dy = abs(scaledY - trkYRight)
                 val dx = abs(scaledX - trk.dRel)
                 val dxGate = max(6.5, trk.dRel * 0.34)
                 if (dy <= 1.85 && dx <= dxGate) {
                     val leadBonus = if (isConfirmedLead) -0.4 else 0.0
-                    val sc = dy * 2.5 + dx * 0.25 + leadBonus
+                    val movingBonus = if (trk.state2 == 3) -0.2 else 0.0
+                    val sc = dy * 2.5 + dx * 0.25 + leadBonus + movingBonus
                     if (sc < bestRadarScore) {
                         bestRadarScore = sc
                         matchedRadarTrack = trk
@@ -1039,6 +1075,8 @@ class MultiEntityTracker {
                     radarAnchored = true,
                     radarVxRelMps = matchedRadarTrack.vRel,
                     radarVyRightMps = matchedRadarTrack.vyRightMps.takeIf { abs(it) >= 0.05 },
+                    radarARelMps2 = matchedRadarTrack.aRel.takeIf { it.isFinite() },
+                    radarRcsDbsm = matchedRadarTrack.rcs,
                     radarTrackId = rId,
                     radarLeadIndex = matchedRadarTrack.leadIndex,
                     measVarX = 0.25,
@@ -1059,6 +1097,8 @@ class MultiEntityTracker {
                     radarAnchored = true,
                     radarVxRelMps = matchedLead.vRel,
                     radarVyRightMps = null,
+                    radarARelMps2 = null,
+                    radarRcsDbsm = null,
                     radarTrackId = null,
                     radarLeadIndex = 0,
                     measVarX = if (matchedLead.radar) 0.35 else 1.2,
@@ -1075,6 +1115,8 @@ class MultiEntityTracker {
                     radarAnchored = false,
                     radarVxRelMps = null,
                     radarVyRightMps = null,
+                    radarARelMps2 = null,
+                    radarRcsDbsm = null,
                     radarTrackId = null,
                     radarLeadIndex = -1,
                     measVarX = distSigma * distSigma,
@@ -1088,6 +1130,7 @@ class MultiEntityTracker {
         x0: Double,
         y0: Double,
         vxRel: Double,
+        aRel: Double,
         vyRoad: Double,
         egoPathPts: List<Pair<Double, Double>>,
         vEgoMps: Double,
@@ -1103,11 +1146,19 @@ class MultiEntityTracker {
                 CarFramePoint(xFwd = (x0 + 1.2).coerceAtLeast(2.5), yRight = y0, zDown = camHeightM),
             )
         }
+        val effAccel = if (aRel.isFinite() && abs(aRel) >= 0.4) aRel.coerceIn(-6.5, 2.5) else 0.0
         val dLat0 = y0 - sampleEgoPathY(egoPathPts, x0)
         val pts = ArrayList<CarFramePoint>(PATH_STEPS + 1)
         for (step in 0..PATH_STEPS) {
             val t = step * PATH_STEP_SEC
-            val px = x0 + vWorldX * t
+            val dispX = if (vWorldX > 0.0 && effAccel < 0.0) {
+                val tStop = (-vWorldX / effAccel).coerceAtLeast(0.0)
+                val tEff = min(t, tStop)
+                vWorldX * tEff + 0.5 * effAccel * tEff * tEff
+            } else {
+                vWorldX * t + 0.5 * effAccel * t * t
+            }
+            val px = x0 + dispX
             val py = sampleEgoPathY(egoPathPts, px) + dLat0 + vyRoad * t
             if (px < 1.8) break
             if (px > 130.0) break
@@ -1161,13 +1212,18 @@ class MultiEntityTracker {
 
         val maxHorizonSec = (2.5 + sensTtiAdd).coerceIn(1.8, 3.2)
         val steps = (maxHorizonSec / 0.125).roundToInt().coerceAtLeast(8)
+        val effBrakeAccel = if (tr.radarAnchored && tr.radarARelMps2.isFinite() && tr.radarARelMps2 <= -0.5) {
+            tr.radarARelMps2.coerceIn(-6.5, 0.0)
+        } else {
+            0.0
+        }
         for (i in 1..steps) {
             val t = i * 0.125
             val xEgoT = vEgoMps * t
-            val xEntWorldT = tr.x + (vEgoMps + tr.vx) * t
+            val xEntWorldT = tr.x + (vEgoMps + tr.vx) * t + 0.5 * effBrakeAccel * t * t
             // Frenet road-relative lateral separation: parallel adjacent-lane traffic curves WITH the highway!
             val latSep = abs(latOffsetNow + vyRoad * t)
-            val longSep = xEntWorldT - xEgoT // == tr.x + tr.vx * t
+            val longSep = xEntWorldT - xEgoT // == tr.x + tr.vx * t + 0.5 * aRel * t^2
 
             // Only evaluate corridor overlap while entity is ahead of ego bumper (or colliding)
             if (longSep in -2.5..18.0) {

@@ -1070,4 +1070,26 @@ class CommaArProjectionTest {
         assertTrue("Curb must stop at planner horizon (<=7.1m), not shoot into building", curbPts.last().depthMeters <= 7.1f)
         assertTrue("Curb must stay below horizon", curbPts.all { it.y > scene.horizonY })
     }
+
+    @Test
+    fun projectLeads_deduplicatesOverlappingLeadOneAndLeadTwoOnSameVehicle() {
+        val viewport = ArViewport(1920f, 1080f)
+        val camera = ArCameraModel(camWidth = 1928, camHeight = 1208, focalPx = 567.0)
+        val telemetry = CommaArTelemetry(
+            cam = "wide",
+            camWidth = 1928,
+            camHeight = 1208,
+            focalPx = 567.0,
+            camHeightM = 1.22,
+            leads = listOf(
+                CommaArLead(dRel = 28.0, yRel = 0.0, vRel = -1.5, prob = 0.98, radar = true),
+                CommaArLead(dRel = 30.8, yRel = 0.25, vRel = -1.4, prob = 0.86, radar = true), // Same lead vehicle / rig!
+                CommaArLead(dRel = 62.0, yRel = 0.1, vRel = -0.5, prob = 0.90, radar = true),  // Distinct farther vehicle -> kept!
+            ),
+        )
+        val scene = ArSceneBuilder.build(camera = camera, viewport = viewport, telemetry = telemetry, settings = CommaArSettings())
+        assertEquals("Overlapping leadOne/leadTwo must collapse into 1 bracket while keeping distinct 62 m lead", 2, scene.leads.size)
+        assertEquals(62.0, scene.leads[0].dRel, 1e-6)
+        assertEquals(28.0, scene.leads[1].dRel, 1e-6)
+    }
 }

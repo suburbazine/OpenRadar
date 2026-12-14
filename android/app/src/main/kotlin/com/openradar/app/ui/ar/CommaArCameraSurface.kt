@@ -580,13 +580,35 @@ fun CommaArCameraSurface(
                 val plotAllowed = arSettings.visionEntityPathPlotEnabled && thermalState.pathPlotAllowed
                 for (ent in multiEntityState.entities) {
                     if (!ent.confirmed && ent.conf < 0.44f) continue
-                    // Only skip entity box when THIS specific entity matches a drawn primary Comma lead bracket;
-                    // adjacent-lane & farther 32-track radar-anchored vehicles MUST render their own brackets!
+                    // Skip entity box whenever THIS entity overlaps any drawn primary Comma lead bracket
+                    // (by radarLeadIndex, 3D proximity, OR 2D screen-space overlap), while still rendering
+                    // brackets & paths for all adjacent-lane and farther 32-track vehicles!
                     val isDrawnPrimaryLead = arSettings.showLeadBrackets && scene.leads.isNotEmpty() && (
                         ent.radarLeadIndex in 0..1 ||
                             scene.leads.any { ld ->
-                                kotlin.math.abs(ld.dRel - ent.xFwdM) <= 3.0 &&
-                                    kotlin.math.abs((-ld.yRel) - ent.yRightM) <= 1.35
+                                val close3d = kotlin.math.abs(ld.dRel - ent.xFwdM) <= kotlin.math.max(6.0, ld.dRel * 0.28) &&
+                                    kotlin.math.abs((-ld.yRel) - ent.yRightM) <= 1.65
+                                if (close3d) return@any true
+                                // Also check exact 2D screen overlap against the drawn lead bracket rectangle
+                                if (ent.x2 > ent.x1 + 0.01f && ent.y2 > ent.y1 + 0.01f) {
+                                    val lw = ld.widthPx.safeCoerceIn(28f * scaleFactor, (size.width * 0.55f).coerceAtLeast(28f * scaleFactor))
+                                    val lh = (lw * 0.56f).safeCoerceIn(20f * scaleFactor, (size.height * 0.42f).coerceAtLeast(20f * scaleFactor))
+                                    val lLeft = ld.x - lw * 0.5f
+                                    val lRight = ld.x + lw * 0.5f
+                                    val lBottom = ld.y
+                                    val lTop = lBottom - lh
+                                    val eLeft = ent.x1 * size.width
+                                    val eRight = ent.x2 * size.width
+                                    val eTop = ent.y1 * size.height
+                                    val eBottom = ent.y2 * size.height
+                                    val ix = (minOf(lRight, eRight) - maxOf(lLeft, eLeft)).coerceAtLeast(0f)
+                                    val iy = (minOf(lBottom, eBottom) - maxOf(lTop, eTop)).coerceAtLeast(0f)
+                                    val inter = ix * iy
+                                    val minArea = minOf(lw * lh, (eRight - eLeft) * (eBottom - eTop)).coerceAtLeast(1f)
+                                    (inter / minArea) >= 0.28f || (ld.x in eLeft..eRight && ld.y in eTop..(eBottom + lh * 0.35f))
+                                } else {
+                                    false
+                                }
                             }
                         )
                     drawTrackedEntityPathAndTag(
@@ -1396,7 +1418,7 @@ private fun DrawScope.drawTrackedEntityPathAndTag(
     }
 
     // 2. Crisp 4-corner tactical bounding box + distance/converging pill (skip duplicate box on primary Comma lead)
-    if (skipBoxIfRadarLead && entity.threatLevel == TrackThreatLevel.CALM) return
+    if (skipBoxIfRadarLead) return
 
     val hasValid2dBox = entity.x2 > entity.x1 + 0.01f && entity.y2 > entity.y1 + 0.01f
     val leftX: Float

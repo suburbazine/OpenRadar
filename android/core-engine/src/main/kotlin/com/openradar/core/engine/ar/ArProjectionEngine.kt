@@ -911,10 +911,21 @@ object ArSceneBuilder {
         val effFocal = camera.effectiveFocalPx(viewport)
         val out = ArrayList<ArLeadMarker>(leads.size)
 
-        for (lead in leads) {
-            if (!lead.dRel.isFinite() || !lead.yRel.isFinite() || lead.dRel <= ArCameraModel.MIN_CAMERA_DEPTH_M) {
-                continue
+        // Deduplicate closely overlapping leadOne / leadTwo entries pointing to the same vehicle/rig
+        // (prefer closest / radar-confirmed lead so we never draw stacked duplicate boxes on one lead!).
+        val dedupedLeads = ArrayList<CommaArLead>(leads.size)
+        val sortedInput = leads
+            .filter { it.dRel.isFinite() && it.yRel.isFinite() && it.dRel > ArCameraModel.MIN_CAMERA_DEPTH_M }
+            .sortedWith(compareBy<CommaArLead> { it.dRel }.thenByDescending { it.radar }.thenByDescending { it.prob })
+        for (lead in sortedInput) {
+            val dup = dedupedLeads.any { kept ->
+                abs(lead.dRel - kept.dRel) <= max(4.5, kept.dRel * 0.14) &&
+                    abs(lead.yRel - kept.yRel) <= 1.5
             }
+            if (!dup) dedupedLeads.add(lead)
+        }
+
+        for (lead in dedupedLeads) {
             val roadZ = samplePathZ(rawPath, lead.dRel, defaultZ = camHeightM)
             // Openpilot radarState yRel is positive-left -> negate to yRight in calibrated device frame
             val yRight = -lead.yRel

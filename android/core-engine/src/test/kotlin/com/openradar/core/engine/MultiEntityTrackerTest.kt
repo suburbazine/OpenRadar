@@ -553,5 +553,27 @@ class MultiEntityTrackerTest {
         assertNotNull(upgraded109)
         assertFalse("Upgraded trackId=109 must flip radarOnly=false once camera locks on", upgraded109!!.radarOnly)
         assertTrue("Upgraded trackId=109 must carry crisp camera 2D box", upgraded109.x2 > upgraded109.x1 + 0.01f)
+
+        // Mando RCS + STATE_2 hardware classification & clutter rejection:
+        // - Semi-truck radar-only (rcs=24 dBsm, state2=3) -> inferred as TRUCK!
+        // - Low-RCS curb clutter (rcs=1 dBsm, state2=0, even with noisy vLead=4.5 m/s) -> REJECTED!
+        val trackerExt = MultiEntityTracker()
+        val semiTrack = CommaArRadarTrack(
+            trackId = 301, dRel = 62.0, yRel = -3.6, vRel = -2.0, vLead = 26.0,
+            aRel = -1.8, leadIndex = -1, rcs = 24, state = 3, state2 = 3,
+        )
+        val curbClutter = CommaArRadarTrack(
+            trackId = 302, dRel = 24.0, yRel = 3.5, vRel = -23.5, vLead = 4.5,
+            aRel = 0.0, leadIndex = -1, rcs = 1, state = 3, state2 = 0,
+        )
+        val extTelem = telem.copy(radarTracks = listOf(semiTrack, curbClutter))
+        var extSnap = trackerExt.update(emptyList(), camera, extTelem, vEgoMps = 28.0, settings = settings, nowMs = 1_000L)
+        extSnap = trackerExt.update(emptyList(), camera, extTelem, vEgoMps = 28.0, settings = settings, nowMs = 1_200L)
+        assertEquals("Only the moving semi-truck (301) must survive; low-RCS curb clutter (302) rejected", 1, extSnap.entities.size)
+        val truckEnt = extSnap.entities.single()
+        assertEquals(301, truckEnt.radarTrackId)
+        assertEquals("High-RCS (>=20 dBsm) radar-only track must classify as TRUCK", TrackedEntityKind.TRUCK, truckEnt.kind)
+        assertEquals(24, truckEnt.radarRcsDbsm)
+        assertTrue("Braking radar aRel must propagate onto entity", truckEnt.radarARelMps2 <= -1.5)
     }
 }

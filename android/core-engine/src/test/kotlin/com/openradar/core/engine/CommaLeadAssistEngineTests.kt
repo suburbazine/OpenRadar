@@ -329,9 +329,12 @@ class CommaLeadAssistEngineTests {
                   "yRel": -0.31,
                   "vRel": -1.2,
                   "vLead": 21.2,
-                  "aRel": -0.4,
+                  "aRel": -1.36,
                   "yvRel": 0.15,
-                  "leadIndex": 0
+                  "leadIndex": 0,
+                  "rcs": 14,
+                  "state": 3,
+                  "state2": 3
                 },
                 {
                   "trackId": 108,
@@ -341,7 +344,10 @@ class CommaLeadAssistEngineTests {
                   "vLead": 23.9,
                   "aRel": 0.0,
                   "yvRel": 0.0,
-                  "leadIndex": -1
+                  "leadIndex": -1,
+                  "rcs": 11,
+                  "state": 3,
+                  "state2": 3
                 }
               ]
             }
@@ -353,6 +359,10 @@ class CommaLeadAssistEngineTests {
         assertEquals(101, parsed.radarTracks[0].trackId)
         assertEquals(0.31, parsed.radarTracks[0].yRightM, 1e-6) // +LEFT negated to +RIGHT
         assertEquals(-0.15, parsed.radarTracks[0].vyRightMps, 1e-6)
+        assertEquals(-1.36, parsed.radarTracks[0].aRel, 1e-6)
+        assertEquals(14, parsed.radarTracks[0].rcs)
+        assertEquals(3, parsed.radarTracks[0].state)
+        assertEquals(3, parsed.radarTracks[0].state2)
         assertEquals(0, parsed.radarTracks[0].leadIndex)
         assertEquals(-3.4, parsed.radarTracks[1].yRightM, 1e-6)
 
@@ -364,6 +374,58 @@ class CommaLeadAssistEngineTests {
         val legacy = CommaArCodec.parseTelemetry("""{"type":"telemetry","started":true,"vEgoMps":25.0}""").getOrThrow()
         assertFalse(legacy.radarAvailable)
         assertTrue(legacy.activeRadarTracks().isEmpty())
+    }
+
+    @Test
+    fun mandoOnChipDopplerARel_firesEarlyPredictiveFcwOnPanicBrakingAndIgnoresGentleBraking() {
+        val engine = CommaLeadAssistEngine()
+        // Steady following behind radar leadOne at 30 m
+        for (i in 0 until 4) {
+            val st = engine.evaluate(
+                telemetry = CommaArTelemetry(
+                    started = true,
+                    vEgoMps = 31.3,
+                    leads = listOf(CommaArLead(dRel = 30.0, yRel = 0.0, vRel = -0.4, prob = 0.96, radar = true)),
+                    radarAvailable = true,
+                    radarTracks = listOf(
+                        CommaArRadarTrack(
+                            trackId = 101, dRel = 30.0, yRel = 0.0, vRel = -0.4, vLead = 30.9,
+                            aRel = -0.3, leadIndex = 0, rcs = 13, state = 3, state2 = 3,
+                        ),
+                    ),
+                ),
+                commaConnected = true,
+                settings = defaultSettings,
+                nowMs = 1_000L + i * 50L,
+            )
+            assertNull("Gentle braking (-0.3 m/s^2) at 30 m must not alert", st.activeAlert)
+        }
+
+        // Lead car slams brakes hard: vRel is STILL only -2.4 m/s (velocity-only TTC = 11.7s -> wouldn't alert yet!)
+        // BUT Mando on-chip Doppler reports aRel = -5.6 m/s^2 -> predictive TTC = ~2.75s -> fires CAUTION after 2 frames!
+        val panicLead = listOf(CommaArLead(dRel = 28.0, yRel = 0.0, vRel = -2.4, prob = 0.98, radar = true))
+        val panicTrack = listOf(
+            CommaArRadarTrack(
+                trackId = 101, dRel = 28.0, yRel = 0.0, vRel = -2.4, vLead = 28.9,
+                aRel = -5.6, leadIndex = 0, rcs = 13, state = 3, state2 = 3,
+            ),
+        )
+        val p1 = engine.evaluate(
+            telemetry = CommaArTelemetry(started = true, vEgoMps = 31.3, leads = panicLead, radarAvailable = true, radarTracks = panicTrack),
+            commaConnected = true,
+            settings = defaultSettings,
+            nowMs = 1_250L,
+        )
+        assertNull("1st panic-brake frame debounced", p1.activeAlert)
+        val p2 = engine.evaluate(
+            telemetry = CommaArTelemetry(started = true, vEgoMps = 31.3, leads = panicLead, radarAvailable = true, radarTracks = panicTrack),
+            commaConnected = true,
+            settings = defaultSettings,
+            nowMs = 1_300L,
+        )
+        assertNotNull("2nd sustained hard-braking frame (aRel=-5.6 m/s^2) must trigger early predictive FCW", p2.activeAlert)
+        assertEquals(LeadAssistAlertKind.CLOSING_FAST, p2.activeAlert!!.kind)
+        assertEquals(-5.6, p2.leadRelativeAccelMps2!!, 1e-6)
     }
 
     @Test

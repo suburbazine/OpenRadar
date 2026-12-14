@@ -5,6 +5,7 @@ import com.openradar.core.engine.model.MPS_TO_MPH
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 enum class LeadAssistAlertKind {
     CLOSING_FAST,
@@ -78,6 +79,7 @@ data class CommaLeadAssistState(
     val hasLead: Boolean = false,
     val leadDistanceMeters: Double? = null,
     val leadRelativeSpeedMps: Double? = null,
+    val leadRelativeAccelMps2: Double? = null,
     val leadTimeHeadwaySec: Double? = null,
     val leadTtcSec: Double? = null,
     val leadRadarConfirmed: Boolean = false,
@@ -105,6 +107,7 @@ class CommaLeadAssistEngine {
         val dRel: Double,
         val lateralToPathM: Double,
         val vRel: Double,
+        val aRel: Double = 0.0,
         val radar: Boolean,
         val trackId: Int = -1,
     )
@@ -191,29 +194,33 @@ class CommaLeadAssistEngine {
         val activeRadarTracks = telemetry.activeRadarTracks()
 
         // Score all valid leads relative to the live predicted ego path (handles curved highways accurately!),
-        // augmented with any active in-path moving/confirmed native 32-track Mando radar targets.
-        val validLeads = telemetry.leads.mapNotNull { lead ->
-            if (!lead.dRel.isFinite() || !lead.yRel.isFinite() || !lead.vRel.isFinite()) return@mapNotNull null
-            if (lead.dRel < MIN_LEAD_DIST_M || lead.dRel > MAX_LEAD_DIST_M) return@mapNotNull null
-            if (!lead.radar && lead.prob < MIN_VISION_PROB) return@mapNotNull null
+        // enriching matched leads with Mando on-chip Doppler aRel and augmenting with active moving radar tracks.
+        val validLeads = telemetry.leads.mapIndexedNotNull { leadIdx, lead ->
+            if (!lead.dRel.isFinite() || !lead.yRel.isFinite() || !lead.vRel.isFinite()) return@mapIndexedNotNull null
+            if (lead.dRel < MIN_LEAD_DIST_M || lead.dRel > MAX_LEAD_DIST_M) return@mapIndexedNotNull null
+            if (!lead.radar && lead.prob < MIN_VISION_PROB) return@mapIndexedNotNull null
             val leadYRight = -lead.yRel
             val pathYRight = interpolatePathYRight(telemetry.path, lead.dRel)
             val latErr = abs(leadYRight - pathYRight)
+            val matchedTrack = activeRadarTracks.firstOrNull { it.leadIndex == leadIdx }
+                ?: activeRadarTracks.firstOrNull {
+                    abs(it.dRel - lead.dRel) <= 2.5 && abs(it.yRightM - leadYRight) <= 1.2
+                }
             LeadObservation(
                 tsMs = nowMs,
                 dRel = lead.dRel,
                 lateralToPathM = latErr,
                 vRel = lead.vRel,
-                radar = lead.radar,
+                aRel = matchedTrack?.aRel?.takeIf { it.isFinite() } ?: 0.0,
+                radar = lead.radar || matchedTrack != null,
+                trackId = matchedTrack?.trackId ?: -1,
             )
         }.toMutableList()
 
         if (activeRadarTracks.isNotEmpty()) {
             for (trk in activeRadarTracks) {
                 if (trk.dRel < MIN_LEAD_DIST_M || trk.dRel > MAX_LEAD_DIST_M) continue
-                val isConfirmedLead = trk.leadIndex in 0..1
-                val worldSpeed = abs(trk.resolvedWorldSpeedMps(vEgoMps))
-                if (!isConfirmedLead && worldSpeed < RADAR_TRACK_MIN_WORLD_SPEED_MPS) continue
+                if (!trk.isLikelyVehicle(vEgoMps)) continue
                 val pathYRight = interpolatePathYRight(telemetry.path, trk.dRel)
                 val latErr = abs(trk.yRightM - pathYRight)
                 val alreadyInLeads = validLeads.any {
@@ -225,6 +232,7 @@ class CommaLeadAssistEngine {
                         dRel = trk.dRel,
                         lateralToPathM = latErr,
                         vRel = trk.vRel,
+                        aRel = trk.aRel.takeIf { it.isFinite() } ?: 0.0,
                         radar = true,
                         trackId = trk.trackId,
                     )
@@ -239,31 +247,54 @@ class CommaLeadAssistEngine {
         val nearestAny = validLeads.minByOrNull { it.dRel }
 
         val primaryClosingMps = primaryInPath?.let { max(0.0, -it.vRel) } ?: 0.0
-        val primaryTtc = if (primaryInPath != null && primaryClosingMps > 0.3) {
+        val primaryARel = primaryInPath?.aRel?.takeIf { it.isFinite() } ?: 0.0
+        val primaryConstVelTtc = if (primaryInPath != null && primaryClosingMps > 0.3) {
             primaryInPath.dRel / primaryClosingMps
         } else {
             null
+        }
+        // Predictive constant-acceleration TTC using Mando on-chip Doppler REL_ACCEL when lead is actively
+        // braking (catches hard panic-braking ~0.5-0.8s earlier before vRel finishes ramping up!).
+        val leadHardBraking = primaryInPath != null &&
+            primaryInPath.radar &&
+            primaryARel <= -HARD_BRAKE_MIN_DECEL_MPS2 &&
+            (primaryInPath.vRel <= -0.5 || (primaryInPath.vRel <= 0.5 && primaryARel <= -3.2 && primaryInPath.dRel <= 28.0))
+        val primaryPredictiveTtc = if (primaryInPath != null && primaryInPath.radar && primaryARel <= -0.6 && (primaryClosingMps > 0.5 || leadHardBraking)) {
+            computePredictiveTtcSec(primaryInPath.dRel, primaryInPath.vRel, primaryARel)
+        } else {
+            null
+        }
+        val primaryTtc = when {
+            primaryConstVelTtc != null && primaryPredictiveTtc != null -> minOf(primaryConstVelTtc, primaryPredictiveTtc)
+            primaryConstVelTtc != null -> primaryConstVelTtc
+            else -> primaryPredictiveTtc
+        }
+        // Projected closing speed 0.8s ahead when Mando Doppler reports active lead braking
+        val effectiveClosingMps = if (leadHardBraking) {
+            max(primaryClosingMps, (-(primaryInPath!!.vRel + primaryARel.coerceIn(-7.5, 0.0) * 0.8)).coerceAtLeast(0.0))
+        } else {
+            primaryClosingMps
         }
         val primaryHeadway = if (primaryInPath != null && vEgoMps > 1.0) {
             primaryInPath.dRel / vEgoMps
         } else {
             null
         }
-        val primaryReqDecel = if (primaryInPath != null && primaryClosingMps > 0.3) {
-            computeRequiredDecelMps2(primaryInPath.dRel, primaryClosingMps)
+        val primaryReqDecel = if (primaryInPath != null && effectiveClosingMps > 0.3) {
+            computeRequiredDecelMps2(primaryInPath.dRel, effectiveClosingMps)
         } else {
             0.0
         }
 
         // 1. Evaluate High Closing Speed / Forward Collision Warning (FCW)
         var closingCandidate: LeadAssistAlert? = null
-        if (settings.closingSpeedWarningEnabled && primaryInPath != null && vEgoMph >= minSpeedMph && primaryClosingMps > 0.5) {
+        if (settings.closingSpeedWarningEnabled && primaryInPath != null && vEgoMph >= minSpeedMph && effectiveClosingMps > 0.5) {
             val t = thresholdsFor(settings.leadAssistSensitivity)
             val ttc = primaryTtc ?: Double.POSITIVE_INFINITY
-            val isCriticalRaw = primaryClosingMps >= t.critMinCloseMps &&
+            val isCriticalRaw = effectiveClosingMps >= t.critMinCloseMps &&
                 (ttc <= t.critTtcSec || (primaryReqDecel >= t.critDecelMps2 && ttc <= t.critDecelMaxTtcSec))
             val isCautionRaw = !isCriticalRaw &&
-                primaryClosingMps >= t.cautMinCloseMps &&
+                effectiveClosingMps >= t.cautMinCloseMps &&
                 (ttc <= t.cautTtcSec || (primaryReqDecel >= t.cautDecelMps2 && ttc <= t.cautDecelMaxTtcSec))
 
             if (isCriticalRaw) {
@@ -390,9 +421,7 @@ class CommaLeadAssistEngine {
             val maxCutInDistM = max(t.cutInBaseDistM, vEgoMps * t.cutInMaxHeadwaySec)
             for (trk in activeRadarTracks) {
                 if (trk.trackId < 0 || trk.dRel < MIN_LEAD_DIST_M || trk.dRel > MAX_LEAD_DIST_M) continue
-                val isConfirmedLead = trk.leadIndex in 0..1
-                val worldSpeed = abs(trk.resolvedWorldSpeedMps(vEgoMps))
-                if (!isConfirmedLead && worldSpeed < RADAR_TRACK_MIN_WORLD_SPEED_MPS) continue
+                if (!trk.isLikelyVehicle(vEgoMps)) continue
 
                 val pathYRight = interpolatePathYRight(telemetry.path, trk.dRel)
                 val signedLat = trk.yRightM - pathYRight
@@ -510,6 +539,7 @@ class CommaLeadAssistEngine {
             hasLead = primaryInPath != null,
             leadDistanceMeters = primaryInPath?.dRel,
             leadRelativeSpeedMps = primaryInPath?.vRel,
+            leadRelativeAccelMps2 = primaryInPath?.aRel?.takeIf { it.isFinite() && abs(it) >= 0.05 },
             leadTimeHeadwaySec = primaryHeadway,
             leadTtcSec = primaryTtc,
             leadRadarConfirmed = primaryInPath?.radar == true,
@@ -623,7 +653,25 @@ class CommaLeadAssistEngine {
         private const val CUT_IN_OUTSIDE_LAT_M = 1.65
         private const val CUT_IN_INSIDE_LAT_M = 1.28
         private const val CUT_IN_MIN_LAT_SPEED_MPS = 0.85
-        private const val RADAR_TRACK_MIN_WORLD_SPEED_MPS = 3.5 // ~8 mph (ignores stationary guardrails/bridges)
+        private const val HARD_BRAKE_MIN_DECEL_MPS2 = 1.8
+
+        /**
+         * Solves constant-acceleration closing equation `d + vRel * t + 0.5 * aRel * t^2 = 0` for the
+         * smallest positive TTC when a radar-confirmed lead is actively decelerating (`aRel < -0.5`).
+         */
+        fun computePredictiveTtcSec(distanceMeters: Double, vRelMps: Double, aRelMps2: Double): Double? {
+            if (!distanceMeters.isFinite() || !vRelMps.isFinite() || !aRelMps2.isFinite()) return null
+            if (distanceMeters <= 0.0) return 0.0
+            val a = aRelMps2.coerceIn(-8.5, 0.0)
+            if (a >= -0.2) return if (vRelMps < -0.3) distanceMeters / (-vRelMps) else null
+            // 0.5 * (-a) * t^2 + (-vRel) * t - d = 0  ->  A*t^2 + B*t - d = 0, A > 0
+            val halfDecel = -0.5 * a
+            val vClose = -vRelMps
+            val disc = vClose * vClose + 4.0 * halfDecel * distanceMeters
+            if (!disc.isFinite() || disc < 0.0) return null
+            val t = (-vClose + sqrt(disc)) / (2.0 * halfDecel)
+            return t.takeIf { it.isFinite() && it in 0.05..15.0 }
+        }
 
         private const val CLOSING_HOLD_MS = 1_400L
         private const val CUT_IN_HOLD_MS = 2_200L
