@@ -874,6 +874,16 @@ fun TacticalHudScreen(
             }
         }
 
+        // 4b. Native Vehicle BSM (LCA11) Edge Vignettes, RCTA/RCW Banner & Auto-Appearing PAS11 Parking Overlay
+        VehicleAdasHudOverlays(
+            leadAssistState = leadAssistState,
+            showBlindSpotIndicators = settings.commaAr.showBlindSpotIndicators,
+            showParkingOverlay = settings.commaAr.showParkingOverlay,
+            leftInsetDp = layoutSpec.leftInsetDp.dp,
+            rightInsetDp = layoutSpec.rightInsetDp.dp,
+            modifier = Modifier.fillMaxSize(),
+        )
+
         // 5. Critical Alert Visual Screen-Edge Flash
         AnimatedVisibility(
             visible = showFlashFrame,

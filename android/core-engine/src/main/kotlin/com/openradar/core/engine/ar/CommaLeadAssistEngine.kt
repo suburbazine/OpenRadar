@@ -87,6 +87,29 @@ data class CommaLeadAssistState(
     val nativeRadarTrackCount: Int = 0,
     val nativeRadarErrors: List<String> = emptyList(),
     val activeAlert: LeadAssistAlert? = null,
+    // Native Vehicle Gear, BSM/RCTA/RCW (LCA11 0x58B), Ultrasonic Parking (PAS11 0x436), and OEM MFC
+    val gear: String = "",
+    val bsmAvailable: Boolean = false,
+    val bsmLeftLevel: Int = 0,
+    val bsmRightLevel: Int = 0,
+    val bsmLeftBlinkerConflict: Boolean = false,
+    val bsmRightBlinkerConflict: Boolean = false,
+    val bsmRctaLeft: Int = 0,
+    val bsmRctaRight: Int = 0,
+    val bsmRcwWarning: Int = 0,
+    val bsmFault: Boolean = false,
+    val shouldTriggerBsmAudio: Boolean = false,
+    val bsmAudioCallout: String? = null,
+    val bsmAudioIsRcta: Boolean = false,
+    val parking: CommaArParkingState? = null,
+    val showParkingOverlay: Boolean = false,
+    val mfcAvailable: Boolean = false,
+    val mfcFcaWarning: Boolean = false,
+    val mfcFcaEmergencyBraking: Boolean = false,
+    val mfcLdwsLeft: Boolean = false,
+    val mfcLdwsRight: Boolean = false,
+    val mfcTsrSpeedKph: Int? = null,
+    val mfcObjectCount: Int = 0,
 )
 
 /**
@@ -133,6 +156,8 @@ class CommaLeadAssistEngine {
     private var lastAudioTimeMs: Long = 0L
     private var lastAudioKind: LeadAssistAlertKind? = null
     private var lastAudioSeverity: LeadAssistSeverity? = null
+    private var lastBsmAudioTimeMs: Long = 0L
+    private var lastBsmAudioKey: String? = null
 
     fun reset() {
         prevInPathLead = null
@@ -147,6 +172,8 @@ class CommaLeadAssistEngine {
         lastAudioTimeMs = 0L
         lastAudioKind = null
         lastAudioSeverity = null
+        lastBsmAudioTimeMs = 0L
+        lastBsmAudioKey = null
     }
 
     fun evaluate(
@@ -159,9 +186,93 @@ class CommaLeadAssistEngine {
             reset()
             return CommaLeadAssistState(commaPaired = commaConnected, active = false)
         }
-        if (!settings.enabled || !settings.leadAssistEnabled) {
+        if (!settings.enabled) {
             reset()
             return CommaLeadAssistState(commaPaired = true, active = false)
+        }
+
+        val vEgoMps = telemetry.vEgoMps.coerceAtLeast(0.0)
+        // Extract native BSM (LCA11), Ultrasonic Parking (PAS11), and OEM MFC state even when stationary/reversing
+        val resolvedBsm = telemetry.resolvedBsm()
+        val bsmAvailable = resolvedBsm?.available == true
+        val bsmLeftLevel = telemetry.resolvedLeftBlindspotLevel()
+        val bsmRightLevel = telemetry.resolvedRightBlindspotLevel()
+        val bsmLeftConflict = bsmLeftLevel > 0 && telemetry.leftBlinker
+        val bsmRightConflict = bsmRightLevel > 0 && telemetry.rightBlinker
+        val bsmRctaLeft = resolvedBsm?.rctaLeft?.takeIf { it in 1..2 } ?: 0
+        val bsmRctaRight = resolvedBsm?.rctaRight?.takeIf { it in 1..2 } ?: 0
+        val bsmRcwWarning = resolvedBsm?.rcwWarning?.takeIf { it in 1..2 } ?: 0
+        val bsmFault = resolvedBsm?.isFaultOrBlinded == true
+
+        // Cooldown-gated audio for urgent BSM/RCTA/RCW events (silent on Stage 1 amber passing cars with blinker off)
+        val bsmAudioEvent: Triple<String, String, Boolean>? = when {
+            bsmRctaLeft > 0 && bsmRctaRight > 0 -> Triple("rcta_both", "Cross traffic behind", true)
+            bsmRctaLeft > 0 -> Triple("rcta_left", "Cross traffic left", true)
+            bsmRctaRight > 0 -> Triple("rcta_right", "Cross traffic right", true)
+            bsmLeftLevel == 2 || bsmLeftConflict -> Triple("bsm_left", "Blind spot left", false)
+            bsmRightLevel == 2 || bsmRightConflict -> Triple("bsm_right", "Blind spot right", false)
+            bsmRcwWarning >= 2 -> Triple("rcw_crit", "Rear collision warning", false)
+            else -> null
+        }
+        var shouldTriggerBsmAudio = false
+        var bsmAudioCallout: String? = null
+        var bsmAudioIsRcta = false
+        if (bsmAudioEvent != null && settings.showBlindSpotIndicators) {
+            val (key, callout, isRcta) = bsmAudioEvent
+            val elapsed = nowMs - lastBsmAudioTimeMs
+            val keyChanged = key != lastBsmAudioKey
+            if (lastBsmAudioTimeMs == 0L || (keyChanged && elapsed >= 650L) || elapsed >= BSM_AUDIO_COOLDOWN_MS) {
+                shouldTriggerBsmAudio = true
+                bsmAudioCallout = callout
+                bsmAudioIsRcta = isRcta
+                lastBsmAudioTimeMs = nowMs
+                lastBsmAudioKey = key
+            }
+        } else if (bsmAudioEvent == null && lastBsmAudioTimeMs > 0L && (nowMs - lastBsmAudioTimeMs) >= BSM_AUDIO_COOLDOWN_MS) {
+            lastBsmAudioKey = null
+        }
+
+        val parkingState = telemetry.parking?.takeIf { it.available }
+        val showParkingOverlay = settings.showParkingOverlay &&
+            (parkingState?.shouldShowOverlay(vEgoMps, telemetry.gear) == true)
+
+        val mfcState = telemetry.mfc?.takeIf { it.available }
+        val mfcActiveObjects = if (settings.mfcFusionEnabled) mfcState?.activeObjects().orEmpty() else emptyList()
+
+        if (!settings.leadAssistEnabled) {
+            prevInPathLead = null
+            recentNearestHistory.clear()
+            radarTrackHistory.clear()
+            closingCautionFrames = 0
+            closingCriticalFrames = 0
+            heldAlert = null
+            heldAlertExpiresMs = 0L
+            return CommaLeadAssistState(
+                commaPaired = true,
+                active = false,
+                gear = telemetry.gear,
+                bsmAvailable = bsmAvailable,
+                bsmLeftLevel = bsmLeftLevel,
+                bsmRightLevel = bsmRightLevel,
+                bsmLeftBlinkerConflict = bsmLeftConflict,
+                bsmRightBlinkerConflict = bsmRightConflict,
+                bsmRctaLeft = bsmRctaLeft,
+                bsmRctaRight = bsmRctaRight,
+                bsmRcwWarning = bsmRcwWarning,
+                bsmFault = bsmFault,
+                shouldTriggerBsmAudio = shouldTriggerBsmAudio,
+                bsmAudioCallout = bsmAudioCallout,
+                bsmAudioIsRcta = bsmAudioIsRcta,
+                parking = parkingState,
+                showParkingOverlay = showParkingOverlay,
+                mfcAvailable = mfcState != null,
+                mfcFcaWarning = mfcState?.isForwardCollisionWarning == true,
+                mfcFcaEmergencyBraking = mfcState?.isFcaEmergencyBraking == true,
+                mfcLdwsLeft = mfcState?.hasLaneDepartureLeft == true,
+                mfcLdwsRight = mfcState?.hasLaneDepartureRight == true,
+                mfcTsrSpeedKph = mfcState?.validTsrSpeedKph,
+                mfcObjectCount = mfcActiveObjects.size,
+            )
         }
 
         // If telemetry stalled (> 1.5s gap), reset temporal history so stale snapshots never cause fake step-drops
@@ -187,7 +298,6 @@ class CommaLeadAssistEngine {
             if (deque.isEmpty()) histIt.remove()
         }
 
-        val vEgoMps = telemetry.vEgoMps.coerceAtLeast(0.0)
         val vEgoMph = vEgoMps * MPS_TO_MPH
         val minSpeedMph = settings.leadAssistMinSpeedMph.coerceIn(5, 45).toDouble()
         val egoChangingLane = telemetry.leftBlinker || telemetry.rightBlinker || abs(telemetry.steerDeg) >= EGO_LANE_CHANGE_STEER_DEG
@@ -336,6 +446,37 @@ class CommaLeadAssistEngine {
         } else {
             closingCriticalFrames = 0
             closingCautionFrames = 0
+        }
+
+        // 1b. Independent OEM Mobileye Q3 MFC / FCA11 hardware safety escalation:
+        // If the factory Stinger AEB/FCW computer fires a collision warning or emergency braking,
+        // fuse immediately (zero debounce lag) into closingCandidate!
+        if (settings.closingSpeedWarningEnabled &&
+            settings.mfcFusionEnabled &&
+            mfcState != null &&
+            mfcState.isForwardCollisionWarning
+        ) {
+            val mfcSev = if (mfcState.isCriticalForwardWarning) LeadAssistSeverity.CRITICAL else LeadAssistSeverity.CAUTION
+            if (closingCandidate == null || mfcSev.ordinal > closingCandidate.severity.ordinal) {
+                val estClose = max(
+                    primaryClosingMps,
+                    if (mfcState.fcaRelVelMps.isFinite() && mfcState.fcaRelVelMps < -0.5) -mfcState.fcaRelVelMps else 0.0,
+                )
+                val estTtc = mfcState.validFcaTtcSec ?: primaryTtc
+                val estDist = primaryInPath?.dRel
+                    ?: if (estTtc != null && estClose > 0.5) (estTtc * estClose).coerceIn(2.0, 80.0) else 15.0
+                closingCandidate = LeadAssistAlert(
+                    kind = LeadAssistAlertKind.CLOSING_FAST,
+                    severity = mfcSev,
+                    distanceMeters = estDist,
+                    closingSpeedMps = estClose,
+                    ttcSeconds = estTtc,
+                    timeHeadwaySeconds = primaryHeadway,
+                    requiredDecelMps2 = max(primaryReqDecel, computeRequiredDecelMps2(estDist, estClose)),
+                    radarConfirmed = primaryInPath?.radar == true || mfcState.isFcaEmergencyBraking,
+                    triggeredAtMs = nowMs,
+                )
+            }
         }
 
         // 2. Evaluate Vehicle Cut-In (Sudden Close Acquisition / Step-Drop OR 20 Hz Lateral Lane Intrusion)
@@ -547,6 +688,28 @@ class CommaLeadAssistEngine {
             nativeRadarTrackCount = activeRadarTracks.size,
             nativeRadarErrors = telemetry.radarErrors,
             activeAlert = resolvedAlert,
+            gear = telemetry.gear,
+            bsmAvailable = bsmAvailable,
+            bsmLeftLevel = bsmLeftLevel,
+            bsmRightLevel = bsmRightLevel,
+            bsmLeftBlinkerConflict = bsmLeftConflict,
+            bsmRightBlinkerConflict = bsmRightConflict,
+            bsmRctaLeft = bsmRctaLeft,
+            bsmRctaRight = bsmRctaRight,
+            bsmRcwWarning = bsmRcwWarning,
+            bsmFault = bsmFault,
+            shouldTriggerBsmAudio = shouldTriggerBsmAudio,
+            bsmAudioCallout = bsmAudioCallout,
+            bsmAudioIsRcta = bsmAudioIsRcta,
+            parking = parkingState,
+            showParkingOverlay = showParkingOverlay,
+            mfcAvailable = mfcState != null,
+            mfcFcaWarning = mfcState?.isForwardCollisionWarning == true,
+            mfcFcaEmergencyBraking = mfcState?.isFcaEmergencyBraking == true,
+            mfcLdwsLeft = mfcState?.hasLaneDepartureLeft == true,
+            mfcLdwsRight = mfcState?.hasLaneDepartureRight == true,
+            mfcTsrSpeedKph = mfcState?.validTsrSpeedKph,
+            mfcObjectCount = mfcActiveObjects.size,
         )
     }
 
@@ -677,6 +840,7 @@ class CommaLeadAssistEngine {
         private const val CUT_IN_HOLD_MS = 2_200L
         private const val AUDIO_COOLDOWN_CRITICAL_MS = 2_500L
         private const val AUDIO_COOLDOWN_CAUTION_MS = 4_000L
+        private const val BSM_AUDIO_COOLDOWN_MS = 2_400L
 
         /** Constant deceleration (m/s^2) required to match lead velocity with a 2.0 m stopping cushion. */
         fun computeRequiredDecelMps2(distanceMeters: Double, closingSpeedMps: Double): Double {

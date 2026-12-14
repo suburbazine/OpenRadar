@@ -489,4 +489,90 @@ class CommaLeadAssistEngineTests {
         assertNotNull("Persistent-trackId adjacent radar cut-in must trigger CUT_IN before leadOne promotion", cutInAlert)
         assertTrue("Native radar cut-in must report radarConfirmed=true", cutInAlert!!.radarConfirmed)
     }
+
+    @Test
+    fun bsmStage1SilentStage2AndRctaTriggerAudioParkingSpeedGatedAndMfcFcaEscalates() {
+        val engine = CommaLeadAssistEngine()
+
+        // 1. Stage 1 amber BSM (no blinker) -> visual level=1, NO audio chime!
+        val st1 = engine.evaluate(
+            telemetry = CommaArTelemetry(
+                started = true,
+                vEgoMps = 28.0,
+                gear = "drive",
+                bsm = com.openradar.core.engine.ar.CommaArBsmState(available = true, stat = 2, indLeft = 1),
+                parking = com.openradar.core.engine.ar.CommaArParkingState(available = true, option = 2, systemOn = 1, rc = 2),
+            ),
+            commaConnected = true,
+            settings = defaultSettings,
+            nowMs = 1_000L,
+        )
+        assertTrue(st1.bsmAvailable)
+        assertEquals(1, st1.bsmLeftLevel)
+        assertFalse(st1.bsmLeftBlinkerConflict)
+        assertFalse("Stage 1 blind spot without blinker must stay silent", st1.shouldTriggerBsmAudio)
+        assertFalse("Highway speed must suppress parking overlay even if PAS11 is nonzero", st1.showParkingOverlay)
+
+        // 2. Driver flips left blinker while vehicle is in left blind spot -> conflict fires audio immediately!
+        val st2 = engine.evaluate(
+            telemetry = CommaArTelemetry(
+                started = true,
+                vEgoMps = 28.0,
+                gear = "drive",
+                leftBlinker = true,
+                bsm = com.openradar.core.engine.ar.CommaArBsmState(available = true, stat = 2, indLeft = 1),
+            ),
+            commaConnected = true,
+            settings = defaultSettings,
+            nowMs = 1_200L,
+        )
+        assertTrue(st2.bsmLeftBlinkerConflict)
+        assertTrue("Blinker conflict into occupied blind spot must fire BSM audio", st2.shouldTriggerBsmAudio)
+        assertEquals("Blind spot left", st2.bsmAudioCallout)
+
+        // 3. Reversing in parking lot (2 m/s): RCTA right + PAS11 active -> shows parking overlay & triggers RCTA audio!
+        val st3 = engine.evaluate(
+            telemetry = CommaArTelemetry(
+                started = true,
+                vEgoMps = 2.0,
+                gear = "reverse",
+                bsm = com.openradar.core.engine.ar.CommaArBsmState(available = true, stat = 2, rctaStat = 1, rctaRight = 2),
+                parking = com.openradar.core.engine.ar.CommaArParkingState(available = true, option = 2, systemOn = 1, rc = 3, rearSound = 3),
+            ),
+            commaConnected = true,
+            settings = defaultSettings,
+            nowMs = 2_100L, // > 650ms after bsm_left & key changed -> fires immediately!
+        )
+        assertTrue("Reversing at low speed must auto-show PAS11 parking overlay", st3.showParkingOverlay)
+        assertEquals(2, st3.bsmRctaRight)
+        assertTrue("RCTA alert must trigger audio", st3.shouldTriggerBsmAudio)
+        assertTrue(st3.bsmAudioIsRcta)
+        assertEquals("Cross traffic right", st3.bsmAudioCallout)
+
+        // 4. OEM Mobileye MFC / FCA11 emergency braking escalates immediately to CRITICAL CLOSING_FAST!
+        val st4 = engine.evaluate(
+            telemetry = CommaArTelemetry(
+                started = true,
+                vEgoMps = 22.0,
+                gear = "drive",
+                leads = listOf(CommaArLead(dRel = 14.0, yRel = 0.0, vRel = -6.0, prob = 0.95, radar = true)),
+                mfc = com.openradar.core.engine.ar.CommaArMfcState(
+                    available = true,
+                    fcaStatus = 1,
+                    fcaWarn = 2,
+                    fcaCmdAct = true,
+                    fcaTtcMs = 900,
+                    fcaRelVelMps = -7.5,
+                ),
+            ),
+            commaConnected = true,
+            settings = defaultSettings,
+            nowMs = 3_000L,
+        )
+        assertTrue(st4.mfcAvailable)
+        assertTrue(st4.mfcFcaEmergencyBraking)
+        assertNotNull("OEM FCA emergency braking must immediately escalate to activeAlert", st4.activeAlert)
+        assertEquals(LeadAssistAlertKind.CLOSING_FAST, st4.activeAlert!!.kind)
+        assertEquals(LeadAssistSeverity.CRITICAL, st4.activeAlert!!.severity)
+    }
 }

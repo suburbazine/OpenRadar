@@ -3739,5 +3739,26 @@ private fun CommaArLinkPane(
             accent = Obsidian.Teal,
             onCheckedChange = { on -> controller.updateSettings { it.copy(commaAr = it.commaAr.copy(showCommaStatusPills = on)) } },
         )
+        ObsidianToggleRow(
+            title = "Blind-Spot & Cross-Traffic Edge Alerts (BSM / RCTA)",
+            subtitle = "LCA11 peripheral amber/crimson edge glow + Stage 2 & backup cross-traffic alerts",
+            checked = ar.showBlindSpotIndicators,
+            accent = Obsidian.Amber,
+            onCheckedChange = { on -> controller.updateSettings { it.copy(commaAr = it.commaAr.copy(showBlindSpotIndicators = on)) } },
+        )
+        ObsidianToggleRow(
+            title = "Auto-Appearing Parking Sensors (PAS11)",
+            subtitle = "Top-down ultrasonic front/rear proximity arcs at low speed & reverse only",
+            checked = ar.showParkingOverlay,
+            accent = Obsidian.Emerald,
+            onCheckedChange = { on -> controller.updateSettings { it.copy(commaAr = it.commaAr.copy(showParkingOverlay = on)) } },
+        )
+        ObsidianToggleRow(
+            title = "OEM Front Camera & AEB Fusion (MFC)",
+            subtitle = "Fuses factory Mobileye MFC collision warnings, LDWS, TSR signs, and vision tracks",
+            checked = ar.mfcFusionEnabled,
+            accent = Obsidian.Cyan,
+            onCheckedChange = { on -> controller.updateSettings { it.copy(commaAr = it.commaAr.copy(mfcFusionEnabled = on)) } },
+        )
     }
 }

@@ -1622,6 +1622,37 @@ private fun CommaArTopBar(
                             maxLines = 1,
                         )
                     }
+                    val bsm = telem.resolvedBsm()
+                    if (bsm != null && bsm.available) {
+                        val bsmAlert = bsm.leftLevel(telem.leftBlindspot) > 0 ||
+                            bsm.rightLevel(telem.rightBlindspot) > 0 ||
+                            bsm.hasActiveRcta
+                        val bsmColor = when {
+                            bsm.isFaultOrBlinded -> Obsidian.Amber
+                            bsmAlert -> Obsidian.Crimson
+                            else -> Obsidian.Emerald
+                        }
+                        Text(
+                            text = if (bsm.isFaultOrBlinded) "BSM!" else "BSM",
+                            color = bsmColor,
+                            fontSize = if (compact) 9.sp else 10.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                        )
+                    }
+                    val mfc = telem.mfc
+                    if (mfc != null && mfc.available) {
+                        val mfcCount = mfc.objects.size
+                        Text(
+                            text = if (mfcCount > 0) "MFC:$mfcCount" else "MFC",
+                            color = if (mfc.isForwardCollisionWarning) Obsidian.Crimson else Obsidian.Cyan,
+                            fontSize = if (compact) 9.sp else 10.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                        )
+                    }
                 }
                 if (arState.videoFps > 0.5f || arState.latencyMs > 0) {
                     val metrics = buildString {

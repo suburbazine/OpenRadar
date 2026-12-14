@@ -1092,4 +1092,72 @@ class CommaArProjectionTest {
         assertEquals(62.0, scene.leads[0].dRel, 1e-6)
         assertEquals(28.0, scene.leads[1].dRel, 1e-6)
     }
+
+    @Test
+    fun parseTelemetry_supportsBsmPas11AndMfcWhileRemainingLegacyCompatible() {
+        // 1. Legacy C4 payload (no gear/bsm/parking/mfc fields) still decodes cleanly
+        val legacy = CommaArCodec.parseTelemetry("""{"type":"telemetry","vEgoMps":25.0,"started":true}""").getOrThrow()
+        assertEquals("", legacy.gear)
+        assertNull(legacy.bsm)
+        assertNull(legacy.parking)
+        assertNull(legacy.mfc)
+        assertEquals(0, legacy.resolvedLeftBlindspotLevel())
+
+        // 2. Full Stinger LCA11 + PAS11 + MFC wire payload
+        val fullJson = """
+            {
+              "type": "telemetry",
+              "started": true,
+              "vEgoMps": 2.4,
+              "gear": "reverse",
+              "leftBlindspot": true,
+              "rightBlindspot": false,
+              "bsm": {
+                "available": true, "stat": 2, "indLeft": 2, "indRight": 0,
+                "rctaStat": 1, "rctaLeft": 1, "rctaRight": 0,
+                "rcwStat": 1, "rcwWarning": 0, "soundWarnStat": 1,
+                "cornerWarnMask": 4, "cluSoundWarn": true
+              },
+              "parking": {
+                "available": true, "option": 2, "systemOn": 1, "distanceMode": 0,
+                "fl": 0, "fc": 1, "fr": 0, "rl": 2, "rc": 3, "rr": 1,
+                "frontSound": 1, "rearSound": 3, "checkSound": 0,
+                "avmActive": true, "avmView": 3
+              },
+              "mfc": {
+                "available": true, "fcwSysState": 1, "fcwWarning": 1, "fcwBasReq": false,
+                "ldwsLeftWarning": 0, "ldwsRightWarning": 1,
+                "fcaStatus": 1, "fcaWarn": 2, "fcaCmdAct": true, "fcaStopReq": false,
+                "fcaTtcMs": 820, "fcaRelVelMps": -8.5,
+                "tsrStatus": 1, "tsrSpeedKph": 100,
+                "objects": [
+                  {"slot": 0, "trackId": 17, "dRel": 24.4, "yRel": -0.45, "widthM": 2.45, "vRel": -1.2, "objClass": 1, "state": 3}
+                ]
+              }
+            }
+        """.trimIndent()
+        val parsed = CommaArCodec.parseTelemetry(fullJson).getOrThrow()
+        assertEquals("reverse", parsed.gear)
+        assertEquals(2, parsed.resolvedLeftBlindspotLevel())
+        assertEquals(0, parsed.resolvedRightBlindspotLevel())
+        assertTrue(parsed.bsm!!.hasActiveRcta)
+        assertFalse(parsed.bsm!!.isFaultOrBlinded)
+
+        assertTrue(parsed.parking!!.hasFrontSensors)
+        assertEquals(1, parsed.parking!!.maxFrontLevel)
+        assertEquals(3, parsed.parking!!.maxRearLevel)
+        assertTrue("Reverse at 2.4 m/s must auto-show PAS11 overlay", parsed.parking!!.shouldShowOverlay(2.4, "reverse"))
+        assertFalse("Highway speed (28 m/s) must NEVER show PAS11 overlay", parsed.parking!!.shouldShowOverlay(28.0, "drive"))
+
+        assertTrue(parsed.mfc!!.isForwardCollisionWarning)
+        assertTrue(parsed.mfc!!.isCriticalForwardWarning)
+        assertTrue(parsed.mfc!!.isFcaEmergencyBraking)
+        assertEquals(0.82, parsed.mfc!!.validFcaTtcSec!!, 1e-6)
+        assertEquals(100, parsed.mfc!!.validTsrSpeedKph)
+        assertEquals(1, parsed.mfc!!.activeObjects().size)
+        assertEquals(
+            com.openradar.core.engine.ar.TrackedEntityKind.TRUCK,
+            parsed.mfc!!.activeObjects().single().inferredVehicleKind(),
+        )
+    }
 }

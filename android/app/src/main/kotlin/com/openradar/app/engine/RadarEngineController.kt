@@ -233,6 +233,7 @@ class RadarEngineController(private val appContext: Context) {
     private val leadAssistEngine = CommaLeadAssistEngine()
     private var lastLoggedNativeRadarAvailable: Boolean? = null
     private var lastLoggedNativeRadarErrors: List<String> = emptyList()
+    private var lastLoggedVehicleSensorSig: String? = null
     private var leadAssistPreviewJob: Job? = null
     private val bridgeLock = Any()
     private val enforcementHoldTracker = EnforcementPostPassHoldTracker()
@@ -699,6 +700,16 @@ class RadarEngineController(private val appContext: Context) {
                 "Native radar state: available=${telem.radarAvailable} tracks=${telem.radarTracks.size} mandoExt=$hasMandoExt errors=${telem.radarErrors}",
             )
         }
+        val sensorSig = "bsm=${telem.bsm?.available == true}:${telem.bsm?.stat ?: -1}|" +
+            "pas=${telem.parking?.available == true}:${telem.parking?.option ?: 0}|" +
+            "mfc=${telem.mfc?.available == true}:${telem.mfc?.objects?.isNotEmpty() == true}"
+        if (lastLoggedVehicleSensorSig != sensorSig) {
+            lastLoggedVehicleSensorSig = sensorSig
+            Log.i(
+                "CommaArSensors",
+                "Vehicle ADAS sensors: gear=${telem.gear.ifBlank { "none" }} $sensorSig",
+            )
+        }
         val nextState = synchronized(leadAssistLock) {
             leadAssistEngine.evaluate(
                 telemetry = telem,
@@ -733,6 +744,66 @@ class RadarEngineController(private val appContext: Context) {
             }
             if (alert.severity == LeadAssistSeverity.CRITICAL && cfg.audio.visualScreenFlashOnCritical) {
                 _engineState.update { it.copy(criticalFlashEpochMs = nowMs) }
+            }
+        }
+
+        if (nextState.shouldTriggerBsmAudio) {
+            Log.i(
+                "CommaArBsm",
+                "BSM/RCTA alert: left=${nextState.bsmLeftLevel} right=${nextState.bsmRightLevel} " +
+                    "rcta=${nextState.bsmRctaLeft}/${nextState.bsmRctaRight} rcw=${nextState.bsmRcwWarning} " +
+                    "callout=${nextState.bsmAudioCallout}",
+            )
+            if (cfg.commaAr.leadAssistAudioAlerts) {
+                audioRouter.playBlindSpotAlert(
+                    spokenText = nextState.bsmAudioCallout,
+                    isRcta = nextState.bsmAudioIsRcta,
+                    speakVoice = cfg.commaAr.leadAssistVoiceWarnings,
+                    nowMs = nowMs,
+                )
+            }
+            if (cfg.audio.visualScreenFlashOnCritical) {
+                _engineState.update { it.copy(criticalFlashEpochMs = nowMs) }
+            }
+        }
+
+        // Fuse OEM Mobileye MFC TSR speed sign reading if the vehicle's firmware outputs live SLIF/TSR
+        val mfcTsrKph = nextState.mfcTsrSpeedKph
+        if (mfcTsrKph != null && cfg.commaAr.mfcFusionEnabled && cfg.commaAr.visionSpeedSignOcrEnabled) {
+            val unitMetric = _engineState.value.unitMetric
+            val tsrMps = if (unitMetric) {
+                mfcTsrKph / 3.6
+            } else {
+                val approxMph = ((mfcTsrKph * 0.62137119) / 5.0).let { kotlin.math.round(it) * 5.0 }.toInt()
+                if (approxMph in 15..85) approxMph * TboxTacticalSynthesizer.MPH_TO_MPS else 0.0
+            }
+            if (tsrMps > 0.0) {
+                val tsrMph = (tsrMps / TboxTacticalSynthesizer.MPH_TO_MPS).toInt()
+                if (activeOcrSpeedMph != tsrMph || (nowMs - activeOcrSpeedAtMs) > 4_000L) {
+                    activeOcrSpeedMph = tsrMph
+                    activeOcrSpeedAtMs = nowMs
+                    activeOcrStreetName = _engineState.value.currentStreetName
+                }
+                val source = com.openradar.core.engine.model.SpeedLimitSourceEvaluator.resolve(
+                    postedSpeedLimitMps = tsrMps,
+                    fromOcr = true,
+                    ocrConfirmedAtMs = activeOcrSpeedAtMs,
+                    mapConfirmedAtMs = lastOsmSpeedLimitConfirmedAtMs,
+                    mapCarriedOverWithoutMatch = lastOsmSpeedLimitCarriedOver,
+                    nowMs = nowMs,
+                )
+                _engineState.update { st ->
+                    val prevPsl = st.postedSpeedLimitMps
+                    if (st.speedLimitFromOcr && st.speedLimitSource == source && prevPsl != null && kotlin.math.abs(prevPsl - tsrMps) < 0.05) {
+                        st
+                    } else {
+                        st.copy(
+                            postedSpeedLimitMps = tsrMps,
+                            speedLimitFromOcr = true,
+                            speedLimitSource = source,
+                        )
+                    }
+                }
             }
         }
 
@@ -1147,6 +1218,7 @@ class RadarEngineController(private val appContext: Context) {
         }
         lastLoggedNativeRadarAvailable = null
         lastLoggedNativeRadarErrors = emptyList()
+        lastLoggedVehicleSensorSig = null
         tboxVisionEngine.reset()
         multiEntityTracker.reset()
         enforcementHoldTracker.reset()

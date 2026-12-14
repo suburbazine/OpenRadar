@@ -15,6 +15,7 @@ enum class AlertSoundCategory(
     COLLISION_CRITICAL(100, 1_400L, "Collision Warning", allowSameRankPreempt = true),
     CUT_IN_CRITICAL(98, 1_200L, "Cut-In Critical", allowSameRankPreempt = true),
     LASER(96, 1_400L, "Laser / LiDAR", allowSameRankPreempt = true),
+    BLIND_SPOT_CRITICAL(94, 850L, "Blind Spot / Cross Traffic", allowSameRankPreempt = false),
     EMERGENCY_VEHICLE(92, 1_100L, "Emergency Vehicle", allowSameRankPreempt = false),
     RADAR_KA(88, 900L, "Ka / Critical Radar", allowSameRankPreempt = false),
     VISION_HAZARD(84, 900L, "Pedestrian / Animal", allowSameRankPreempt = false),

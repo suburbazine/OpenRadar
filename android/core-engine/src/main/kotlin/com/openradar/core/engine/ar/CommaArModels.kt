@@ -98,6 +98,10 @@ data class CommaArSettings(
     val bridgeEnforcementSlowdownEnabled: Boolean = true,
     val bridgeTrafficSlowdownEnabled: Boolean = true,
     val bridgeRainHeadwayEnabled: Boolean = true,
+    // Native Vehicle BSM (LCA11), Ultrasonic Parking Sensors (PAS11), and OEM MFC Fusion
+    val showBlindSpotIndicators: Boolean = true,
+    val showParkingOverlay: Boolean = true,
+    val mfcFusionEnabled: Boolean = true,
 )
 
 /**
@@ -244,6 +248,218 @@ data class CommaArRadarTrack(
 }
 
 /**
+ * Rear corner radar Blind-Spot Monitoring (BSM), Rear Cross-Traffic Alert (RCTA), and Rear
+ * Collision Warning (RCW) state exported from HKMC `LCA11` (`0x58B` @ 20 Hz, Bus 0).
+ *
+ * Indicator levels follow `hyundai_can.dbc`:
+ * - `0` = Clear
+ * - `1` = Stage 1 (Amber solid — vehicle in blind spot)
+ * - `2` = Stage 2 (Red flashing critical — turn signal conflict / imminent lane change collision)
+ * - `3` = Sensor fault / radar blinded
+ */
+@Serializable
+data class CommaArBsmState(
+    val available: Boolean = false,
+    val stat: Int = 0,
+    val indLeft: Int = 0,
+    val indRight: Int = 0,
+    val rctaStat: Int = 0,
+    val rctaLeft: Int = 0,
+    val rctaRight: Int = 0,
+    val rcwStat: Int = 0,
+    val rcwWarning: Int = 0,
+    val soundWarnStat: Int = 0,
+    val cornerWarnMask: Int = 0,
+    val cluSoundWarn: Boolean = false,
+) {
+    /** True when the LCA/BSM corner radars report a fault or blockage (`CF_Lca_Stat == 3`). */
+    val isFaultOrBlinded: Boolean
+        get() = available && (stat == 3 || indLeft == 3 || indRight == 3)
+
+    /** Effective left blind-spot alert level (`0` clear, `1` amber, `2` critical red). */
+    fun leftLevel(fallbackFlag: Boolean = false): Int = when {
+        indLeft == 2 -> 2
+        indLeft == 1 -> 1
+        indLeft == 0 && fallbackFlag -> 1
+        else -> 0
+    }
+
+    /** Effective right blind-spot alert level (`0` clear, `1` amber, `2` critical red). */
+    fun rightLevel(fallbackFlag: Boolean = false): Int = when {
+        indRight == 2 -> 2
+        indRight == 1 -> 1
+        indRight == 0 && fallbackFlag -> 1
+        else -> 0
+    }
+
+    val hasActiveRcta: Boolean
+        get() = available && (rctaLeft in 1..2 || rctaRight in 1..2)
+
+    val isCriticalRcta: Boolean
+        get() = available && (rctaLeft == 2 || rctaRight == 2)
+
+    val hasActiveRcw: Boolean
+        get() = available && rcwWarning in 1..2
+}
+
+/**
+ * Ultrasonic Parking Assist System (`PAS11`, `0x436` @ 20 Hz, Bus 0) and 360° Around-View Monitor
+ * (`AVM_HU_PE_00`, `0x55B`) state.
+ *
+ * Each zone (`fl/fc/fr`, `rl/rc/rr`) encodes proximity per `hyundai_can.dbc`:
+ * - `0` = Clear
+ * - `1` = Far (Green)
+ * - `2` = Mid (Amber)
+ * - `3` = Close / Imminent (Red)
+ * - `7` = Sensor fault / obstructed
+ */
+@Serializable
+data class CommaArParkingState(
+    val available: Boolean = false,
+    val option: Int = 0,
+    val systemOn: Int = 0,
+    val distanceMode: Int = 0,
+    val fl: Int = 0,
+    val fc: Int = 0,
+    val fr: Int = 0,
+    val rl: Int = 0,
+    val rc: Int = 0,
+    val rr: Int = 0,
+    val frontSound: Int = 0,
+    val rearSound: Int = 0,
+    val checkSound: Int = 0,
+    val avmActive: Boolean = false,
+    val avmView: Int = 0,
+) {
+    val hasFrontSensors: Boolean
+        get() = option >= 2 || fl in 1..3 || fc in 1..3 || fr in 1..3
+
+    val maxFrontLevel: Int
+        get() = maxOf(validLevel(fl), validLevel(fc), validLevel(fr))
+
+    val maxRearLevel: Int
+        get() = maxOf(validLevel(rl), validLevel(rc), validLevel(rr))
+
+    val maxZoneLevel: Int
+        get() = maxOf(maxFrontLevel, maxRearLevel)
+
+    val hasSensorFault: Boolean
+        get() = available && (systemOn == 3 || fl == 7 || fc == 7 || fr == 7 || rl == 7 || rc == 7 || rr == 7)
+
+    val hasActiveAlert: Boolean
+        get() = available && (maxZoneLevel > 0 || frontSound in 1..3 || rearSound in 1..3)
+
+    /**
+     * Auto-visibility gate for the top-down ultrasonic overlay: displays ONLY during low-speed
+     * maneuvers (`<= 6.5 m/s` / ~14.5 mph) when PAS/AVM/Reverse or an ultrasonic zone is active,
+     * staying 100% hidden at normal road and highway speeds.
+     */
+    fun shouldShowOverlay(vEgoMps: Double, gear: String): Boolean {
+        if (!available) return false
+        val safeSpeed = if (vEgoMps.isFinite()) abs(vEgoMps) else 0.0
+        if (safeSpeed > MAX_PARKING_OVERLAY_SPEED_MPS) return false
+        val inReverse = gear.equals("reverse", ignoreCase = true)
+        return hasActiveAlert || systemOn in 1..2 || avmActive || inReverse
+    }
+
+    companion object {
+        const val MAX_PARKING_OVERLAY_SPEED_MPS = 6.5 // ~14.5 mph
+
+        fun validLevel(raw: Int): Int = if (raw in 1..3) raw else 0
+    }
+}
+
+/**
+ * Optional OEM Mobileye Q3 MFC vision object slot (Bus 1 `0x238–0x24F` @ 33.3 Hz, Phase 2).
+ * Uses the same coordinate convention as [CommaArRadarTrack]: `dRel` meters forward, `yRel`
+ * meters lateral positive-LEFT (`yRightM = -yRel`), `widthM` optical vehicle width in meters.
+ */
+@Serializable
+data class CommaArMfcObject(
+    val slot: Int = 0,
+    val trackId: Int = -1,
+    val dRel: Double = 0.0,
+    val yRel: Double = 0.0,
+    val widthM: Double = 0.0,
+    val vRel: Double = 0.0,
+    val objClass: Int = 0,
+    val state: Int = 0,
+) {
+    /** Lateral offset in OpenRadar car frame (meters positive-RIGHT). */
+    val yRightM: Double get() = -yRel
+
+    fun inferredVehicleKind(): TrackedEntityKind = when {
+        widthM.isFinite() && widthM >= 2.25 -> TrackedEntityKind.TRUCK
+        widthM.isFinite() && widthM in 0.35..1.05 -> TrackedEntityKind.MOTORCYCLE
+        objClass == 2 -> TrackedEntityKind.TRUCK
+        objClass == 3 -> TrackedEntityKind.MOTORCYCLE
+        objClass == 4 -> TrackedEntityKind.PEDESTRIAN
+        else -> TrackedEntityKind.CAR
+    }
+}
+
+/**
+ * OEM Mobileye Q3 Multi-Function Camera (`MFC`, e.g. Kia Stinger `95740-J5000`) telemetry exported
+ * from Bus 2 `LKAS11` (`0x340`) & `LKAS12` (`0x53E`), Bus 0/1 `FCA11` (`0x38D`), and Phase 2
+ * Bus 1 vision object slots (`0x238–0x24F`).
+ */
+@Serializable
+data class CommaArMfcState(
+    val available: Boolean = false,
+    val fcwSysState: Int = 0,
+    val fcwWarning: Int = 0,
+    val fcwBasReq: Boolean = false,
+    val fusionState: Int = 0,
+    val ldwsLeftWarning: Int = 0,
+    val ldwsRightWarning: Int = 0,
+    val sysWarning: Int = 0,
+    val hbaSysState: Int = 0,
+    val hbaLamp: Boolean = false,
+    val fcaStatus: Int = 0,
+    val fcaWarn: Int = 0,
+    val fcaCmdAct: Boolean = false,
+    val fcaStopReq: Boolean = false,
+    val fcaTtcMs: Int = 2550,
+    val fcaRelVelMps: Double = 0.0,
+    val dawStatus: Int = 0,
+    val tsrStatus: Int = 0,
+    val tsrSpeedKph: Int = 0,
+    val objects: List<CommaArMfcObject> = emptyList(),
+) {
+    val isFcaEmergencyBraking: Boolean
+        get() = available && (fcaCmdAct || fcaStopReq || fcwBasReq)
+
+    val isForwardCollisionWarning: Boolean
+        get() = available && (fcwWarning in 1..2 || fcaWarn in 1..2 || isFcaEmergencyBraking)
+
+    val isCriticalForwardWarning: Boolean
+        get() = available && (isFcaEmergencyBraking || fcwWarning == 2 || fcaWarn == 2)
+
+    val hasLaneDepartureLeft: Boolean
+        get() = available && ldwsLeftWarning in 1..2
+
+    val hasLaneDepartureRight: Boolean
+        get() = available && ldwsRightWarning in 1..2
+
+    val validFcaTtcSec: Double?
+        get() = if (available && fcaTtcMs in 50..2500) fcaTtcMs / 1000.0 else null
+
+    val validTsrSpeedKph: Int?
+        get() = tsrSpeedKph.takeIf { available && tsrStatus in 1..2 && it in 10..200 }
+
+    fun activeObjects(): List<CommaArMfcObject> {
+        if (!available || objects.isEmpty()) return emptyList()
+        return objects.filter {
+            it.dRel.isFinite() &&
+                it.yRel.isFinite() &&
+                it.vRel.isFinite() &&
+                it.dRel in 0.5..180.0 &&
+                abs(it.yRel) <= 30.0
+        }
+    }
+}
+
+/**
  * Real-time telemetry frame sent over WebSocket text messages in Comma AR Link v1.
  */
 @Serializable
@@ -288,6 +504,18 @@ data class CommaArTelemetry(
     val radarTracks: List<CommaArRadarTrack> = emptyList(),
     /** Optional 3-axis Comma Four windshield IMU acceleration `[ax, ay, az]` in m/s² (`accelerometer.acceleration.v`). */
     val accelMps2: List<Double> = emptyList(),
+    /** Optional vehicle gear shifter enum from `carState.gearShifter` (e.g. `"drive"`, `"reverse"`, `"park"`). */
+    val gear: String = "",
+    /** Convenience blind-spot boolean directly from `carState.leftBlindspot`. */
+    val leftBlindspot: Boolean = false,
+    /** Convenience blind-spot boolean directly from `carState.rightBlindspot`. */
+    val rightBlindspot: Boolean = false,
+    /** Optional detailed BSM / RCTA / RCW state from HKMC `LCA11` (`0x58B`). */
+    val bsm: CommaArBsmState? = null,
+    /** Optional ultrasonic parking sensor (`PAS11` `0x436`) + 360° AVM state. */
+    val parking: CommaArParkingState? = null,
+    /** Optional OEM Mobileye Q3 MFC (`LKAS11`/`LKAS12`/`FCA11` + Bus 1 vision tracks). */
+    val mfc: CommaArMfcState? = null,
 ) {
     /**
      * Returns finite-checked, in-bounds native radar tracks ONLY when hardware radar is available
@@ -307,6 +535,22 @@ data class CommaArTelemetry(
                 abs(it.vRel) <= 100.0
         }
     }
+
+    /** Resolved BSM state, falling back cleanly to `carState.leftBlindspot/rightBlindspot` if `bsm` object is absent. */
+    fun resolvedBsm(): CommaArBsmState? = when {
+        bsm != null -> bsm
+        leftBlindspot || rightBlindspot -> CommaArBsmState(
+            available = true,
+            stat = 2,
+            indLeft = if (leftBlindspot) 1 else 0,
+            indRight = if (rightBlindspot) 1 else 0,
+        )
+        else -> null
+    }
+
+    fun resolvedLeftBlindspotLevel(): Int = resolvedBsm()?.leftLevel(leftBlindspot) ?: if (leftBlindspot) 1 else 0
+
+    fun resolvedRightBlindspotLevel(): Int = resolvedBsm()?.rightLevel(rightBlindspot) ?: if (rightBlindspot) 1 else 0
 }
 
 /**

@@ -576,4 +576,53 @@ class MultiEntityTrackerTest {
         assertEquals(24, truckEnt.radarRcsDbsm)
         assertTrue("Braking radar aRel must propagate onto entity", truckEnt.radarARelMps2 <= -1.5)
     }
+
+    @Test
+    fun oemMfcVisionObjectsPromoteTruckWidthAndSpawnUnmatchedTargets() {
+        val tracker = MultiEntityTracker()
+        val settings = CommaArSettings()
+        val mfcState = com.openradar.core.engine.ar.CommaArMfcState(
+            available = true,
+            objects = listOf(
+                // Matches camera car at x=28m, y=+3.5m (yRel=-3.5m), but MFC optical width=2.48m reveals it's a semi-truck!
+                com.openradar.core.engine.ar.CommaArMfcObject(
+                    slot = 0, trackId = 17, dRel = 28.0, yRel = -3.5, widthM = 2.48, vRel = -1.5, objClass = 1, state = 3,
+                ),
+                // Unmatched MFC vehicle at x=54m in left lane (yRel=+3.6m -> yRight=-3.6m)
+                com.openradar.core.engine.ar.CommaArMfcObject(
+                    slot = 1, trackId = 18, dRel = 54.0, yRel = 3.6, widthM = 1.85, vRel = -2.0, objClass = 1, state = 3,
+                ),
+            ),
+        )
+        val telem = CommaArTelemetry(
+            camWidth = camWidth,
+            camHeight = camHeight,
+            focalPx = 567.0,
+            camHeightM = camHeightM,
+            vEgoMps = 28.0,
+            mfc = mfcState,
+        )
+        var snap = tracker.update(
+            observations = listOf(synthObs(TrackedEntityKind.CAR, xFwdM = 28.0, yRightM = 3.5)),
+            camera = camera,
+            telemetry = telem,
+            vEgoMps = 28.0,
+            settings = settings,
+            nowMs = 1_000L,
+        )
+        snap = tracker.update(
+            observations = listOf(synthObs(TrackedEntityKind.CAR, xFwdM = 28.0, yRightM = 3.5)),
+            camera = camera,
+            telemetry = telem,
+            vEgoMps = 28.0,
+            settings = settings,
+            nowMs = 1_200L,
+        )
+        assertEquals("Expected camera+MFC fused truck plus MFC-only left-lane car", 2, snap.entities.size)
+        val rightVehicle = snap.entities.minBy { it.xFwdM }
+        assertEquals("MFC optical width >=2.25m must promote matched CAR to TRUCK", TrackedEntityKind.TRUCK, rightVehicle.kind)
+        val leftVehicle = snap.entities.maxBy { it.xFwdM }
+        assertEquals(54.0, leftVehicle.xFwdM, 1.0)
+        assertEquals(-3.6, leftVehicle.yRightM, 0.8)
+    }
 }

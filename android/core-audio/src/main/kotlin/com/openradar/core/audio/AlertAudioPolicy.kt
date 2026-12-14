@@ -267,6 +267,12 @@ class AlertAudioPolicy(
                     )
                 }
 
+                // 94: Crisp twin side-radar ping for Stage 2 Blind Spot / Blinker Conflict / RCTA / RCW
+                AlertSoundCategory.BLIND_SPOT_CRITICAL -> listOf(
+                    ToneSegment(1568.0, 62, 22, 0.84f, freqEndHz = 1760.0, harmonicFreqHz = 2349.3, harmonicGain = 0.25f),
+                    ToneSegment(1975.5, 78, 25, 0.88f, freqEndHz = 1760.0, harmonicFreqHz = 2960.0, harmonicGain = 0.25f),
+                )
+
                 // 92: Iconic hi-lo European siren motif (unmistakably emergency lights)
                 AlertSoundCategory.EMERGENCY_VEHICLE -> listOf(
                     ToneSegment(960.0, 95, 22, 0.80f, harmonicFreqHz = 1920.0, harmonicGain = 0.22f),

@@ -613,6 +613,85 @@ class MultiEntityTracker {
             }
         }
 
+        // 4c. Fuse OEM Mobileye Q3 MFC vision objects (Phase 2 Bus 1 0x238-0x24F when emitted by C4):
+        //     - Enriches matched camera/radar tracks with optical vehicle width (CAR -> TRUCK / MOTO)
+        //     - Spawns/updates clean MFC-backed tracks for vehicles outside Tbox camera range or radar blind spots
+        val mfcObjects = telemetry?.mfc?.activeObjects().orEmpty()
+        if (mfcObjects.isNotEmpty()) {
+            for (obj in mfcObjects) {
+                if (obj.dRel < RADAR_ONLY_MIN_DIST_M || obj.dRel > RADAR_ONLY_MAX_DIST_M) continue
+                val yRight = obj.yRightM
+                val latFromPath = abs(yRight - sampleEgoPathY(egoPathPts, obj.dRel))
+                if (latFromPath > RADAR_ONLY_MAX_LAT_M) continue
+                val inferredKind = obj.inferredVehicleKind()
+
+                // First see if this MFC object corroborates an already-active track
+                var matchedTrack: TrackState? = null
+                var bestScore = Double.MAX_VALUE
+                for (tr in tracks) {
+                    val dx = abs(tr.x - obj.dRel)
+                    val dy = abs(tr.y - yRight)
+                    val dxGate = max(4.5, obj.dRel * 0.20)
+                    if (dx <= dxGate && dy <= 1.45) {
+                        val sc = dy * 2.5 + dx * 0.35
+                        if (sc < bestScore) {
+                            bestScore = sc
+                            matchedTrack = tr
+                        }
+                    }
+                }
+
+                if (matchedTrack != null) {
+                    val tr = matchedTrack
+                    // Optical width cross-check upgrades CAR -> TRUCK reliably (e.g. semi trailer)
+                    if (inferredKind.isHeavyVehicle && tr.kind == TrackedEntityKind.CAR) {
+                        tr.kind = inferredKind
+                        tr.carDowngradeStreak = 0
+                    } else if (tr.radarOnly && inferredKind == TrackedEntityKind.MOTORCYCLE && tr.kind == TrackedEntityKind.CAR) {
+                        tr.kind = TrackedEntityKind.MOTORCYCLE
+                    }
+                    tr.conf = max(tr.conf, 0.80f)
+                    if (tr.id !in matchedTrackIds) {
+                        matchedTrackIds.add(tr.id)
+                        tr.updatePosition(obj.dRel, yRight, 0.55, 0.30)
+                        if (obj.vRel.isFinite() && abs(obj.vRel) > 0.05) {
+                            tr.fuseRadarVelocity(obj.vRel)
+                        }
+                        updateTrackFrenetKinematics(tr, obj.dRel, yRight, egoPathPts, nowMs)
+                        tr.ageFrames++
+                        tr.missedFrames = 0
+                        tr.lastSeenMs = nowMs
+                    }
+                } else {
+                    val initRoadLat = yRight - sampleEgoPathY(egoPathPts, obj.dRel)
+                    val initBearing = initRoadLat / obj.dRel.coerceAtLeast(2.0)
+                    val newId = nextTrackId++
+                    matchedTrackIds.add(newId)
+                    tracks.add(
+                        TrackState(
+                            id = newId,
+                            kind = inferredKind,
+                            conf = 0.78f,
+                            x = obj.dRel,
+                            y = yRight,
+                            vx = obj.vRel.takeIf { it.isFinite() } ?: 0.0,
+                            vy = 0.0,
+                            x1 = 0f,
+                            y1 = 0f,
+                            x2 = 0f,
+                            y2 = 0f,
+                            lastSeenMs = nowMs,
+                            radarAnchored = false,
+                            radarOnly = true,
+                            outerRoadLatM = initRoadLat,
+                            prevRoadLatM = initRoadLat,
+                            prevBearingRad = initBearing,
+                        ),
+                    )
+                }
+            }
+        }
+
         // 5. Increment miss counter & prune stale/behind tracks
         // Scale coast timeout to the active vision cadence so alternating Full/Horizon-Zoom passes
         // and low-FPS thermal tiers (1-2 FPS) never starve distant or off-center tracks.

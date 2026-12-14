@@ -620,6 +620,39 @@ class PriorityAudioRouter(context: Context) {
         playPlan(plan, nowMs)
     }
 
+    /**
+     * Fires a crisp side-radar warning tone (and optional voice callout) for Stage 2 Blind-Spot
+     * blinker conflicts, Rear Cross-Traffic Alerts (RCTA), or Rear Collision Warnings (RCW).
+     */
+    fun playBlindSpotAlert(
+        spokenText: String?,
+        isRcta: Boolean,
+        speakVoice: Boolean,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        if (muted || audioSettings.masterMuted) return
+        val cfg = audioSettings
+        val g = cfg.volumeGain.coerceIn(0.25f, 2.0f)
+        val tones = AlertAudioPolicy.buildTonesForCategory(
+            AlertSoundCategory.BLIND_SPOT_CRITICAL,
+            cfg.toneProfile,
+            g,
+        )
+        val plan = AudioAlertPlan(
+            alertKey = if (isRcta) "adas_rcta_critical" else "adas_bsm_critical",
+            priority = if (cfg.duckMusicOnCritical) {
+                AlertAudioPriority.CRITICAL_DUCK
+            } else {
+                AlertAudioPriority.ADVISORY_MIX
+            },
+            tones = tones,
+            spokenText = if (speakVoice) spokenText?.takeIf { it.isNotBlank() } else null,
+            triggerVibrate = cfg.vibrateOnCritical,
+            category = AlertSoundCategory.BLIND_SPOT_CRITICAL,
+        )
+        playPlan(plan, nowMs)
+    }
+
     /** Pleasant airy 3-note ascending chime when a stopped vehicle's red traffic light turns green. */
     fun playGreenLightChime(nowMs: Long = System.currentTimeMillis()) {
         if (muted || audioSettings.masterMuted) return
