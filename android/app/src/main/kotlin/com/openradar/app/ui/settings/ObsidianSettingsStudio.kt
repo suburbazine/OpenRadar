@@ -1187,7 +1187,7 @@ private fun RadarDetectorsPane(
                     fontWeight = FontWeight.Bold,
                 )
                 Text(
-                    text = "Attenuates or silences prolonged low-priority X/K alerts (Laser & Ka never suppressed)",
+                    text = "Plays full initial alert, then ducks or mutes after delay (never locks out Laser or Ka)",
                     color = Obsidian.TextSecondary,
                     fontSize = 11.sp,
                 )

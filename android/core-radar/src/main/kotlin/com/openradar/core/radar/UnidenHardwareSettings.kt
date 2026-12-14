@@ -377,9 +377,9 @@ object UnidenSettingsSchema {
 
         // W=87..95: Quiet Ride, Speed Limit & System
         addDef(87, "Hardware Quiet Ride", UnidenSettingCategory.AUDIO_MUTING, UnidenSettingKind.SPEED_MPH_KMH, minVal = 5, maxVal = 90, step = 5, kmhMinVal = 10, kmhMaxVal = 140, kmhStep = 10, allowOffZero = true, subtitle = "Mutes X/K below speed on detector hardware")
-        addDef(88, "Quiet Ride MRCD", UnidenSettingCategory.AUDIO_MUTING, UnidenSettingKind.TOGGLE, ON_OFF)
-        addDef(89, "Quiet Ride Beep Volume", UnidenSettingCategory.AUDIO_MUTING, UnidenSettingKind.ENUM, VOL_0_8)
-        addDef(90, "Detector Limit Speed", UnidenSettingCategory.AUDIO_MUTING, UnidenSettingKind.SPEED_MPH_KMH, minVal = 50, maxVal = 100, step = 5, kmhMinVal = 80, kmhMaxVal = 160, kmhStep = 10, allowOffZero = true)
+        addDef(88, "Quiet Ride MRCD", UnidenSettingCategory.AUDIO_MUTING, UnidenSettingKind.TOGGLE, ON_OFF, subtitle = "Also mutes MRCD/MRCT alerts below Hardware Quiet Ride speed")
+        addDef(89, "Quiet Ride Beep Volume", UnidenSettingCategory.AUDIO_MUTING, UnidenSettingKind.ENUM, VOL_0_8, subtitle = "Detector speaker volume while muted by Hardware Quiet Ride")
+        addDef(90, "Detector Limit Speed", UnidenSettingCategory.AUDIO_MUTING, UnidenSettingKind.SPEED_MPH_KMH, minVal = 50, maxVal = 100, step = 5, kmhMinVal = 80, kmhMaxVal = 160, kmhStep = 10, allowOffZero = true, subtitle = "Audio overspeed warning threshold on detector hardware")
         addDef(91, "Time Zone (GMT)", UnidenSettingCategory.SYSTEM_MAINT, UnidenSettingKind.ENUM, GMT_LABELS)
         addDef(92, "Daylight Saving Time (DST)", UnidenSettingCategory.SYSTEM_MAINT, UnidenSettingKind.TOGGLE, ON_OFF)
         addDef(93, "Low Battery Warning", UnidenSettingCategory.SYSTEM_MAINT, UnidenSettingKind.TOGGLE, ON_OFF)
@@ -481,10 +481,24 @@ object UnidenSettingsSchema {
             UnidenSettingKind.ENUM,
             listOf("Off") + (1..8).map { "Level $it" },
             r4Options = listOf("Off") + (1..5).map { "Level $it" },
-            subtitle = "Unmutes if signal exceeds this bar strength",
+            subtitle = "Hardware Auto-Mute cutoff: Off, Level 1–7 break-out, or Level 8 for all alerts",
         )
-        addDef(181, "Alert Temporary Volume", UnidenSettingCategory.AUDIO_MUTING, UnidenSettingKind.TOGGLE, ON_OFF)
-        addDef(182, "Direction Bar Mode", UnidenSettingCategory.DISPLAY_COLORS, UnidenSettingKind.TOGGLE, ON_OFF)
+        addDef(
+            181,
+            "Alert Temporary Volume",
+            UnidenSettingCategory.AUDIO_MUTING,
+            UnidenSettingKind.TOGGLE,
+            ON_OFF,
+            subtitle = "When on, Vol +/- adjusts volume for the active alert only, then reverts to Master Volume",
+        )
+        addDef(
+            182,
+            "Direction Bar Mode",
+            UnidenSettingCategory.DISPLAY_COLORS,
+            UnidenSettingKind.TOGGLE,
+            ON_OFF,
+            subtitle = "Shows directional color bars on the detector OLED screen",
+        )
         addDef(183, "Front Direction Bar Color", UnidenSettingCategory.DISPLAY_COLORS, UnidenSettingKind.ENUM, BG_COLORS)
         addDef(184, "Side Direction Bar Color", UnidenSettingCategory.DISPLAY_COLORS, UnidenSettingKind.ENUM, BG_COLORS)
         addDef(185, "Rear Direction Bar Color", UnidenSettingCategory.DISPLAY_COLORS, UnidenSettingKind.ENUM, BG_COLORS)

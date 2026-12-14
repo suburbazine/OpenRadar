@@ -167,25 +167,38 @@ fun UnidenHardwareSettingsPanel(
             hw.valueOf(UnidenSettingIdx.TSF)?.let { tsfVal ->
                 ObsidianToggleRow(
                     title = "Hardware TSF (Traffic Sensor Filter)",
-                    subtitle = "Uniden built-in K-band traffic-sensor rejection (W=34)",
+                    subtitle = "Uniden built-in K-band traffic-sensor rejection",
                     checked = tsfVal != 0,
                     accent = Obsidian.Cyan,
                 ) { on -> controller.writeDetectorHardwareSetting(UnidenSettingIdx.TSF, if (on) 1 else 0) }
             }
 
-            hw.valueOf(UnidenSettingIdx.AUTO_MUTE)?.let { amVal ->
+            val legacyAutoMute = hw.valueOf(UnidenSettingIdx.AUTO_MUTE)
+            if (legacyAutoMute != null) {
                 ObsidianToggleRow(
                     title = "Hardware Auto-Mute",
-                    subtitle = "Uniden automatic volume reduction after 3 s (W=77)",
-                    checked = amVal != 0,
+                    subtitle = "Uniden automatic volume reduction after 3 s",
+                    checked = legacyAutoMute != 0,
                     accent = Obsidian.Amber,
                 ) { on -> controller.writeDetectorHardwareSetting(UnidenSettingIdx.AUTO_MUTE, if (on) 1 else 0) }
+            } else {
+                hw.valueOf(UnidenSettingIdx.AUTO_MUTE_ALERT_LEVEL)?.let { levelVal ->
+                    val def = UnidenSettingsSchema.BY_WRITE_INDEX[UnidenSettingIdx.AUTO_MUTE_ALERT_LEVEL]!!
+                    UnidenStepperRow(
+                        def = def,
+                        currentValue = levelVal,
+                        metric = metric,
+                        isR4 = isR4,
+                        accent = Obsidian.Amber,
+                        onWrite = { v -> controller.writeDetectorHardwareSetting(def.writeIndex, v) },
+                    )
+                }
             }
 
             hw.valueOf(UnidenSettingIdx.REAR_K_MUTE)?.let { rkVal ->
                 ObsidianToggleRow(
                     title = "Hardware Rear K Mute",
-                    subtitle = "Mutes K-band alerts arriving from rear horn on R8 (W=79)",
+                    subtitle = "Mutes K-band alerts arriving from rear horn on R8",
                     checked = rkVal != 0,
                     accent = Obsidian.Amber,
                 ) { on -> controller.writeDetectorHardwareSetting(UnidenSettingIdx.REAR_K_MUTE, if (on) 1 else 0) }
@@ -326,7 +339,7 @@ private fun UnidenSettingControlRow(
         UnidenSettingKind.TOGGLE -> {
             ObsidianToggleRow(
                 title = def.title,
-                subtitle = def.subtitle.ifBlank { "W=${def.writeIndex}" },
+                subtitle = def.subtitle.ifBlank { null },
                 checked = currentValue != 0,
                 accent = accent,
                 onCheckedChange = { on -> onWrite(if (on) 1 else 0) },
