@@ -1300,11 +1300,11 @@ class CommaArClient(
         val srcH = crop.height().takeIf { it > 0 } ?: image.height
         if (srcW < 64 || srcH < 64) return null
 
-        // On 8 mm telephoto (narrow_hq 2688x1520), roadside signs sit squarely in the outer 50% horizontally
-        // and middle 48% vertically -> ~1370x729 native pixels (fits inside 1408x768 at step=1!).
+        // On 8 mm telephoto (narrow_hq 2688x1520), roadside signs sit squarely in the outer 51% horizontally
+        // and middle 50% vertically -> ~1371x760 native pixels (fits inside 1408x768 at step=1!).
         val xFrac0 = if (scanLeftSide) 0.01f else 0.48f
         val xFrac1 = if (scanLeftSide) 0.52f else 0.99f
-        val yFrac0 = 0.18f
+        val yFrac0 = 0.16f
         val yFrac1 = 0.66f
 
         val rx0 = cropLeft + (srcW * xFrac0).toInt().coerceIn(0, srcW - 2)
@@ -1405,6 +1405,7 @@ class CommaArClient(
                 scanLeftSide = scanLeftSide,
                 nowMs = wallNowMs,
                 isNeutralWhiteChromaAt = uvChromaCheck,
+                innerMarginFrac = 0.06f,
             )
             burstJob = hqSignBurstTracker.update(cand, wallNowMs)
             wantLiveOcr = !hqSignBurstTracker.isBurstActive &&

@@ -103,6 +103,7 @@ class TboxVisionEngine(
     @Volatile private var totalOcrRuns = 0L
     @Volatile private var totalSignProbes = 0L
     @Volatile private var totalBurstJobsDone = 0L
+    @Volatile private var lastNonR21BurstMs = 0L
     @Volatile private var lastConfirmedSignLogMph = 0
     @Volatile private var lastSignToneLogMs = 0L
     @Volatile private var lastRawOcrLogMs = 0L
@@ -431,14 +432,36 @@ class TboxVisionEngine(
         settings: CommaArSettings,
     ) {
         if (closed || !settings.enabled || !settings.tboxVisionEnabled || !settings.visionSpeedSignOcrEnabled) return
-        if (!thermalStateProvider().signOcrAllowed || job.frames.isEmpty()) return
+        val thermal = thermalStateProvider()
+        if (!thermal.signOcrAllowed || job.frames.isEmpty()) return
+        val r21Count = job.frames.count { it.isWhiteR21Plate }
+        val nowElapsed = SystemClock.elapsedRealtime()
+        // Under WARM/THROTTLED thermal tiers, throttle uncertified non-R2-1 bursts (storefront neon /
+        // non-white roadside signs) so they never flood CPU or evict genuine white speed-limit plates!
+        if (r21Count == 0) {
+            val nonR21CooldownMs = when (thermal.tier) {
+                ThermalThrottleTier.NOMINAL -> 800L
+                ThermalThrottleTier.WARM -> 1_800L
+                ThermalThrottleTier.THROTTLED, ThermalThrottleTier.CRITICAL -> 3_500L
+            }
+            if ((nowElapsed - lastNonR21BurstMs) < nonR21CooldownMs) return
+            lastNonR21BurstMs = nowElapsed
+        }
         synchronized(signBurstLock) {
+            // Never let a non-R2-1 job evict a pending certified White R2-1 speed limit job!
+            if (r21Count == 0 && signBurstQueue.any { q -> q.frames.any { it.isWhiteR21Plate } }) {
+                return
+            }
             while (signBurstQueue.size >= MAX_PENDING_BURST_JOBS) {
-                signBurstQueue.removeFirst()
+                val dropIdx = signBurstQueue.indexOfFirst { q -> q.frames.none { it.isWhiteR21Plate } }
+                if (dropIdx >= 0) {
+                    signBurstQueue.removeAt(dropIdx)
+                } else {
+                    signBurstQueue.removeFirst()
+                }
             }
             signBurstQueue.addLast(job)
         }
-        val r21Count = job.frames.count { it.isWhiteR21Plate }
         val frameSummary = job.frames.joinToString(",") { f ->
             "${f.signRelW}x${f.signRelH}@${(f.signCenterXNorm * 100).toInt()}%:${f.peakLuma}"
         }
@@ -475,29 +498,46 @@ class TboxVisionEngine(
 
     private fun processSignBurstJob(job: SignBurstJob, recognizer: TextRecognizer) {
         val t0 = SystemClock.elapsedRealtime()
-        val brackets = SignEnhancementBracket.entries
-        val totalPlanned = job.frames.size * brackets.size
+        val fullBrackets = listOf(
+            SignEnhancementBracket.LOCAL_ADAPTIVE_SHARP,
+            SignEnhancementBracket.GLARE_MID_SHARP,
+            SignEnhancementBracket.GLARE_HIGH_SHARP,
+            SignEnhancementBracket.SHADOW_LIFT_SHARP,
+        )
+        val fastBrackets = listOf(
+            SignEnhancementBracket.LOCAL_ADAPTIVE_SHARP,
+            SignEnhancementBracket.GLARE_MID_SHARP,
+        )
+        val hasAnyR21 = job.frames.any { it.isWhiteR21Plate }
+        val totalPlanned = job.frames.sumOf { if (it.isWhiteR21Plate) fullBrackets.size else fastBrackets.size }
         val voter = SignBurstConsensusVoter()
         var earlyConfirmed: ParsedSpeedSign? = null
         var passIndex = 0
 
         outer@ for (fIdx in job.frames.indices) {
             val frame = job.frames[fIdx]
-            for (bracket in brackets) {
+            val frameBrackets = if (frame.isWhiteR21Plate) fullBrackets else fastBrackets
+            var frameSawDigit = false
+            for (bracket in frameBrackets) {
                 if (closed || !thermalStateProvider().signOcrAllowed) break@outer
                 passIndex++
-                // Render on the generous padded crop at proven 2.5x scale (keeps sign crisp at ~70-120 px
-                // with clean dark margin so ML Kit Latin v2 reliably locates both header & 2-digit speed numbers!)
-                val enhancedArgb = SignBurstEnhancer.renderBracketArgb(frame, bracket)
-                if (enhancedArgb.isEmpty()) continue
+                // Render a tight, crisp crop around the detected sign (+35% margin so borders stay intact)
+                // and upscale strictly aspect-ratio-preserving into ML Kit's sweet-spot glyph height (~28-48 px)!
+                val tight = SignBurstEnhancer.renderTightBracket(frame, bracket)
+                if (tight.argb.isEmpty() || tight.width < 8 || tight.height < 8) continue
                 var cropBmp: Bitmap? = null
                 var upBmp: Bitmap? = null
                 try {
-                    cropBmp = Bitmap.createBitmap(enhancedArgb, frame.width, frame.height, Bitmap.Config.ARGB_8888)
-                    val scale = 2.5f.coerceAtMost(560f / frame.width.coerceAtLeast(1).toFloat())
-                    val targetW = (frame.width * scale).toInt().coerceIn(240, 560)
-                    val targetH = (frame.height * scale).toInt().coerceIn(200, 520)
-                    upBmp = Bitmap.createScaledBitmap(cropBmp, targetW, targetH, true)
+                    cropBmp = Bitmap.createBitmap(tight.argb, tight.width, tight.height, Bitmap.Config.ARGB_8888)
+                    val maxDim = max(tight.width, tight.height).coerceAtLeast(1).toFloat()
+                    val scale = (360f / maxDim).coerceIn(1.0f, 3.2f)
+                    val targetW = (tight.width * scale).toInt().coerceIn(48, 480)
+                    val targetH = (tight.height * scale).toInt().coerceIn(48, 480)
+                    upBmp = if (targetW == tight.width && targetH == tight.height) {
+                        cropBmp
+                    } else {
+                        Bitmap.createScaledBitmap(cropBmp, targetW, targetH, true)
+                    }
                     if (fIdx == 0 && bracket == SignEnhancementBracket.LOCAL_ADAPTIVE_SHARP) {
                         saveDebugSignCrop(upBmp, job.jobId, frame.isWhiteR21Plate)
                     }
@@ -509,6 +549,9 @@ class TboxVisionEngine(
                     totalOcrRuns++
                     val blocks = textResult.textBlocks.mapNotNull { it.text?.trim()?.takeIf { s -> s.isNotEmpty() } }
                     if (blocks.isNotEmpty()) {
+                        if (blocks.any { b -> b.any { ch -> ch.isDigit() } }) {
+                            frameSawDigit = true
+                        }
                         Log.i(
                             "SignBurst",
                             "Job #${job.jobId} pass $passIndex/$totalPlanned [f$fIdx ${bracket.label} r21=${frame.isWhiteR21Plate}] blocks=${blocks.take(4)}",
@@ -519,6 +562,10 @@ class TboxVisionEngine(
                         earlyConfirmed = consensus
                         break@outer
                     }
+                    // Immediately stop burning CPU on business neon signs ("WAFFLE", "SUBWAY", etc.)
+                    if (!hasAnyR21 && voter.hasDisqualifierOrNonSpeedWord && !voter.hasAnySpeedCandidateVote) {
+                        break@outer
+                    }
                 } catch (t: Throwable) {
                     Log.w("SignBurst", "Job #${job.jobId} pass $passIndex error: ${t.message}")
                 } finally {
@@ -526,11 +573,11 @@ class TboxVisionEngine(
                     if (cropBmp != null && !cropBmp.isRecycled) cropBmp.recycle()
                 }
 
-                // Gentle thermal-aware yield between passes so post-processing glides smoothly over 2–6 s
+                // Gentle thermal-aware yield between passes so post-processing glides smoothly
                 val paceMs = when (thermalStateProvider().tier) {
                     ThermalThrottleTier.NOMINAL -> 45L
-                    ThermalThrottleTier.WARM -> 100L
-                    ThermalThrottleTier.THROTTLED -> 165L
+                    ThermalThrottleTier.WARM -> 90L
+                    ThermalThrottleTier.THROTTLED -> 150L
                     ThermalThrottleTier.CRITICAL -> 250L
                 }
                 try {
@@ -538,6 +585,10 @@ class TboxVisionEngine(
                 } catch (_: InterruptedException) {
                     break@outer
                 }
+            }
+            // Fast-abort blank streetlight / non-R2-1 blobs after Frame 0 produces zero digits!
+            if (!hasAnyR21 && fIdx == 0 && !frameSawDigit && !voter.hasAnySpeedCandidateVote) {
+                break@outer
             }
         }
 

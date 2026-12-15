@@ -374,5 +374,47 @@ class NightVehicleEnhancerTest {
             sourceAspectRatio = aspect,
         )
         assertEquals("Closer car driving in front of a semi must remain 2 separate vehicles", 2, separate.size)
+
+        // 3. Low-conf left-edge dark shoulder/A-pillar shadow TRUCK (x1=0.0, score=0.38) & ego hood shadow -> REJECTED!
+        val leftEdgeShadowTruck = EfficientDetRawDecoder.DecodedDetection(
+            classId = VehicleBoxConsolidator.COCO_TRUCK,
+            score = 0.38f,
+            x1 = 0.0f,
+            y1 = 0.38f,
+            x2 = 0.24f,
+            y2 = 0.84f,
+        )
+        val hoodShadowBox = EfficientDetRawDecoder.DecodedDetection(
+            classId = VehicleBoxConsolidator.COCO_TRUCK,
+            score = 0.62f,
+            x1 = 0.15f,
+            y1 = 0.74f,
+            x2 = 0.55f,
+            y2 = 0.96f,
+        )
+        assertFalse(
+            "Low-conf left-edge shadow TRUCK must be rejected",
+            VehicleBoxConsolidator.isPlausibleVehicleBox(leftEdgeShadowTruck, aspect),
+        )
+        assertFalse(
+            "Ego hood/dashboard bottom shadow must be rejected",
+            VehicleBoxConsolidator.isPlausibleVehicleBox(hoodShadowBox, aspect),
+        )
+
+        // 4. NightTaillightDetector must NOT promote a car pair to TRUCK from 2 stray red pixels above it
+        //    or from a glowing red neon storefront column!
+        val w = 320
+        val h = 320
+        val crimson = packRgb(195, 36, 16)
+        val neonFrame = IntArray(w * h) { packRgb(10, 12, 14) }
+        // Two red lights on left side + lit red storefront wall extending upward between them
+        drawRect(neonFrame, w, h, 42, 184, 46, 188, crimson)
+        drawRect(neonFrame, w, h, 68, 184, 72, 188, crimson)
+        drawRect(neonFrame, w, h, 44, 140, 70, 178, crimson) // Continuous red neon storefront wall
+        val neonRes = NightTaillightDetector.detect(neonFrame, w, h, VisionRoi.FULL, sourceAspectRatio = 800f / 480f)
+        assertTrue(
+            "Glowing red neon storefront column must NEVER be classified as TRUCK",
+            neonRes.none { it.kind == TrackedEntityKind.TRUCK },
+        )
     }
 }

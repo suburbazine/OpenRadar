@@ -907,10 +907,10 @@ class RadarEngineController(private val appContext: Context) {
             return
         }
         val telemetry = syncedArTelemetry() ?: commaArState.value.telemetry
+        val st = commaArState.value
         val camera = if (telemetry != null) {
-            ArCameraModel.fromTelemetry(telemetry)
+            ArCameraModel.fromStream(telemetry, st.activeCamera)
         } else {
-            val st = commaArState.value
             ArCameraModel(
                 camWidth = st.videoWidth.takeIf { it > 0 } ?: 1344,
                 camHeight = st.videoHeight.takeIf { it > 0 } ?: 760,
@@ -1399,12 +1399,17 @@ class RadarEngineController(private val appContext: Context) {
 
         val speedMph = _engineState.value.pose?.speedMph
             ?: (commaArState.value.telemetry?.vEgoMps?.let { it * 2.2369362920544 } ?: 0.0)
+        val arSt = commaArState.value
+        val preferWideDualHq = arSt.hqReady &&
+            arSt.capabilities.multiStream &&
+            ((cfg.hqDualStreamVisionEnabled && cfg.tboxVisionEnabled) || cfg.hqDashcamEnabled)
         val desiredCam = arModeArbiter.desiredCameraName(
             settings = cfg,
             speedMph = speedMph,
             navState = nav,
-            currentCameraName = commaArState.value.activeCamera,
-            hqAvailable = commaArState.value.hqReady,
+            currentCameraName = arSt.activeCamera,
+            hqAvailable = arSt.hqReady,
+            preferWideForDualHq = preferWideDualHq,
         )
         commaArClient.setCamera(desiredCam, userRequested = userRequestedLens)
     }

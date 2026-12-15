@@ -2212,9 +2212,13 @@ class ArModeArbiter {
 
     /**
      * Resolves the desired concrete camera lens (`WIDE`, `NARROW`, or `QCAM`).
-     * In `AUTO` mode, switches to `WIDE` when `speedMph <= wideLensBelowMph` OR within
-     * `autoArTriggerDistanceMeters + 60 m` of a turn, and switches back to `NARROW`
-     * only when strictly above `wideLensBelowMph + 6.0` mph and clear of turns.
+     * In `AUTO` mode:
+     * - When [preferWideForDualHq] is true (4MP multi-stream active with parallel `narrow_hq`
+     *   telephoto Sign OCR / dashcam), stays on `WIDE` so the driver keeps full 120° AR &
+     *   adjacent-lane awareness without redundantly decoding both `narrow` and `narrow_hq`.
+     * - Otherwise switches to `WIDE` when `speedMph <= wideLensBelowMph` OR within
+     *   `autoArTriggerDistanceMeters + 60 m` of a turn, and switches back to `NARROW`
+     *   only when strictly above `wideLensBelowMph + 6.0` mph and clear of turns.
      */
     fun desiredCameraLens(
         settings: CommaArSettings,
@@ -2222,6 +2226,7 @@ class ArModeArbiter {
         navState: ActiveNavigationState?,
         currentLens: ArCameraLens = ArCameraLens.WIDE,
         hqAvailable: Boolean = true,
+        preferWideForDualHq: Boolean = false,
     ): ArCameraLens {
         when (settings.cameraLens) {
             ArCameraLens.WIDE -> return ArCameraLens.WIDE
@@ -2229,7 +2234,7 @@ class ArModeArbiter {
             ArCameraLens.QCAM -> return ArCameraLens.QCAM
             ArCameraLens.NARROW_HQ -> return if (hqAvailable) ArCameraLens.NARROW_HQ else ArCameraLens.NARROW
             ArCameraLens.WIDE_HQ -> return if (hqAvailable) ArCameraLens.WIDE_HQ else ArCameraLens.WIDE
-            ArCameraLens.AUTO -> Unit
+            ArCameraLens.AUTO -> if (preferWideForDualHq && hqAvailable) return ArCameraLens.WIDE
         }
 
         val wideThresholdMph = settings.wideLensBelowMph.coerceAtLeast(0.0)
@@ -2257,12 +2262,14 @@ class ArModeArbiter {
         navState: ActiveNavigationState?,
         currentCameraName: String = "wide",
         hqAvailable: Boolean = true,
+        preferWideForDualHq: Boolean = false,
     ): String = desiredCameraLens(
         settings = settings,
         speedMph = speedMph,
         navState = navState,
         currentLens = ArCameraLens.fromWireName(currentCameraName),
         hqAvailable = hqAvailable,
+        preferWideForDualHq = preferWideForDualHq,
     ).wireName
 
     companion object {
@@ -2364,21 +2371,31 @@ object CommaArStreamPlanner {
             else -> normPrimary
         }
 
+        val wantHqFeatures = (settings.hqDualStreamVisionEnabled && settings.tboxVisionEnabled) ||
+            settings.hqDashcamEnabled
+
+        // Never redundantly subscribe BOTH `narrow` (1344x760) AND `narrow_hq` (2688x1520) of the
+        // exact same 8 mm camera: if primary is `narrow` and 4MP HQ is eligible + wanted, upgrade
+        // cleanly to single-stream `narrow_hq`! Dual-stream is reserved for `[wide, narrow_hq]`.
+        val effectivePrimary = if (resolvedPrimary == "narrow" && hqEligible && wantHqFeatures) {
+            "narrow_hq"
+        } else {
+            resolvedPrimary
+        }
+
         val wantSecondaryNarrowHq = hqEligible &&
             capabilities.multiStream &&
-            resolvedPrimary != "qcam" &&
-            resolvedPrimary != "narrow_hq" &&
-            resolvedPrimary != "wide_hq" &&
-            ((settings.hqDualStreamVisionEnabled && settings.tboxVisionEnabled) || settings.hqDashcamEnabled)
+            effectivePrimary == "wide" &&
+            wantHqFeatures
 
         val cams = when {
-            wantSecondaryNarrowHq -> listOf(resolvedPrimary, "narrow_hq")
-            else -> listOf(resolvedPrimary)
+            wantSecondaryNarrowHq -> listOf(effectivePrimary, "narrow_hq")
+            else -> listOf(effectivePrimary)
         }
         val hqCam = cams.firstOrNull { it == "narrow_hq" || it == "wide_hq" }
         return CommaArStreamPlan(
             cams = cams,
-            primary = resolvedPrimary,
+            primary = effectivePrimary,
             hqBitrateBps = effBps,
             hqFps = effFps,
             hqActive = hqCam != null,

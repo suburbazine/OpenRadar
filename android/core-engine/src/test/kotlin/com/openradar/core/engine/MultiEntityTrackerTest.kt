@@ -625,4 +625,67 @@ class MultiEntityTrackerTest {
         assertEquals(54.0, leftVehicle.xFwdM, 1.0)
         assertEquals(-3.6, leftVehicle.yRightM, 0.8)
     }
+
+    @Test
+    fun rejectsOncomingLeftRadarTruckClutterPreservesCameraCarClassAndResetsBoxesOnLensSwitch() {
+        val tracker = MultiEntityTracker()
+        val settings = CommaArSettings()
+
+        // 1. Oncoming left-lane vehicle / median multipath with high RCS=24 and negative vLead=-22 m/s -> REJECTED!
+        val oncomingLeftHighRcs = CommaArRadarTrack(
+            trackId = 401,
+            dRel = 34.0,
+            yRel = 4.2, // left side (yRight = -4.2 m)
+            vRel = -50.0,
+            vLead = -22.0,
+            leadIndex = -1,
+            rcs = 24,
+            state = 3,
+            state2 = 3,
+        )
+        // 2. Same-direction adjacent SUV with high RCS=22 (starts radar-only as TRUCK, then camera locks CAR!)
+        val sameDirRightSuv = CommaArRadarTrack(
+            trackId = 402,
+            dRel = 28.0,
+            yRel = -3.6, // right lane (yRight = +3.6 m)
+            vRel = -1.5,
+            vLead = 26.5,
+            leadIndex = -1,
+            rcs = 22,
+            state = 3,
+            state2 = 3,
+        )
+        val telem = CommaArTelemetry(
+            camWidth = camWidth,
+            camHeight = camHeight,
+            focalPx = 567.0,
+            camHeightM = camHeightM,
+            vEgoMps = 28.0,
+            radarAvailable = true,
+            radarTracks = listOf(oncomingLeftHighRcs, sameDirRightSuv),
+        )
+        assertFalse("Oncoming negative-vLead radar track must not pass isLikelyVehicle", oncomingLeftHighRcs.isLikelyVehicle(28.0))
+        assertTrue("Same-direction radar track must pass isLikelyVehicle", sameDirRightSuv.isLikelyVehicle(28.0))
+
+        // Frame 1-2: radar-only pass -> ONLY track 402 survives (401 rejected!)
+        tracker.update(emptyList(), camera, telem, vEgoMps = 28.0, settings = settings, nowMs = 1_000L)
+        val s2 = tracker.update(emptyList(), camera, telem, vEgoMps = 28.0, settings = settings, nowMs = 1_200L)
+        assertEquals("Oncoming left high-RCS radar track must NEVER materialize", 1, s2.entities.size)
+        assertEquals(402, s2.entities.single().radarTrackId)
+
+        // Frame 3: camera detects the right-lane vehicle cleanly as CAR -> must adopt CAR instead of staying locked TRUCK!
+        val carObs = synthObs(TrackedEntityKind.CAR, xFwdM = 28.0, yRightM = 3.6, conf = 0.68f)
+        val s3 = tracker.update(listOf(carObs), camera, telem, vEgoMps = 28.0, settings = settings, nowMs = 1_400L)
+        assertEquals(1, s3.entities.size)
+        assertEquals("Camera CAR locking onto high-RCS radar-only track must classify as CAR", TrackedEntityKind.CAR, s3.entities.single().kind)
+        assertTrue("Camera lock must carry valid 2D box", s3.entities.single().x2 > s3.entities.single().x1 + 0.01f)
+
+        // Frame 4: camera lens switches from wide (567 px) -> narrow (1141.5 px) with empty obs:
+        // stale 2D screen box from wide lens must be cleared immediately so radar projects cleanly on narrow!
+        val narrowCam = ArCameraModel(camWidth = camWidth, camHeight = camHeight, focalPx = 1141.5)
+        val s4 = tracker.update(emptyList(), narrowCam, telem, vEgoMps = 28.0, settings = settings, nowMs = 1_600L)
+        assertEquals(1, s4.entities.size)
+        assertEquals("Stale wide-lens 2D box must clear on narrow lens switch", 0f, s4.entities.single().x2, 1e-4f)
+        assertTrue("Radar-anchored track must fall back to 3D radar projection after lens switch", s4.entities.single().radarOnly)
+    }
 }

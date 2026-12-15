@@ -418,4 +418,87 @@ class PassingSignBurstEngineTests {
         val contrast = (out[faceIdx] and 0xFF) - (out[digitIdx] and 0xFF)
         assertTrue("Dim low-beam sign (peak=148) must get crisp contrast on adaptive fallback (got $contrast)", contrast >= 140)
     }
+
+    @Test
+    fun fourMpTelephotoCapturesUnclippedLargeSignThroughStreetlightsAndRejectsLandscapeNeonAndSpecks() {
+        val w = 1371
+        val h = 760
+        val stats = SignOcrToneMapper.LumaStats(meanLuma = 28, p95Luma = 58, maxLuma = 255)
+
+        // 1. Large 148x184 4MP white R2-1 speed limit sign (previously clipped at 128 px & 4096 stack!)
+        //    placed near inner-left edge of narrow_hq right-shoulder ROI (x0=140 -> ~15% from ROI left),
+        //    coexisting with 4 brighter Gaussian streetlights (peak=255) across the upper sky!
+        val luma4mp = ByteArray(w * h) { 14.toByte() }
+        val streetLights = listOf(420 to 120, 680 to 110, 940 to 130, 1180 to 140)
+        for ((ocx, ocy) in streetLights) {
+            for (y in (ocy - 24)..(ocy + 24)) {
+                for (x in (ocx - 24)..(ocx + 24)) {
+                    val d2 = (x - ocx) * (x - ocx) + (y - ocy) * (y - ocy)
+                    val v = (255.0 * kotlin.math.exp(-d2 / 140.0)).toInt().coerceIn(14, 255)
+                    luma4mp[y * w + x] = v.toByte()
+                }
+            }
+        }
+        val sx0 = 140; val sy0 = 240; val sw = 148; val sh = 184
+        for (y in sy0 until (sy0 + sh)) {
+            for (x in sx0 until (sx0 + sw)) {
+                val rx = x - sx0; val ry = y - sy0
+                val isUpper = (ry in 22..68) && (rx in 16..(sw - 17)) && ((rx % 12) in 2..5)
+                val isLower = (ry in 92..162) && (rx in 20..(sw - 21)) && ((rx % 18) in 3..8)
+                luma4mp[y * w + x] = (if (isUpper || isLower) 92 else 224).toByte()
+            }
+        }
+        val cand4mp = PassingSignBurstDetector.extractCandidateFromLuma(
+            roiLuma = luma4mp,
+            width = w,
+            height = h,
+            stats = stats,
+            scanLeftSide = false,
+            nowMs = 1_000L,
+            isNeutralWhiteChromaAt = { _, _ -> true },
+            innerMarginFrac = 0.06f,
+        )
+        assertNotNull("4MP telephoto must find approaching R2-1 sign even with 4 brighter streetlights", cand4mp)
+        assertTrue("4MP R2-1 sign must NOT clip at 128 px (got ${cand4mp!!.signRelW}x${cand4mp.signRelH})", cand4mp.signRelW >= 142 && cand4mp.signRelH >= 178)
+        assertTrue("4MP white R2-1 sign must certify isWhiteR21Plate=true", cand4mp.isWhiteR21Plate)
+        assertTrue("4MP roiScale should reflect high-res ROI (${cand4mp.roiScale})", cand4mp.roiScale >= 1.70f)
+
+        // 2. Wide landscape business neon sign ("WAFFLE HOUSE" 160x68, aspect=2.35) -> REJECTED outright!
+        val waffleLuma = ByteArray(w * h) { 14.toByte() }
+        for (y in 260 until 328) {
+            for (x in 700 until 860) {
+                val rx = x - 700; val ry = y - 260
+                val isText = (ry in 14..54) && ((rx % 10) in 2..4)
+                waffleLuma[y * w + x] = (if (isText) 80 else 236).toByte()
+            }
+        }
+        val waffleCand = PassingSignBurstDetector.extractCandidateFromLuma(
+            roiLuma = waffleLuma,
+            width = w,
+            height = h,
+            stats = stats,
+            scanLeftSide = false,
+            nowMs = 2_000L,
+            innerMarginFrac = 0.06f,
+        )
+        assertNull("Wide horizontal business neon sign (160x68) must be rejected before SignBurst queue", waffleCand)
+
+        // 3. Tiny distant night porch-light speck (14x12 px) on 4MP 1371x760 -> REJECTED!
+        val speckLuma = ByteArray(w * h) { 14.toByte() }
+        for (y in 300 until 312) {
+            for (x in 700 until 714) {
+                speckLuma[y * w + x] = (if ((x % 3) == 0) 90 else 230).toByte()
+            }
+        }
+        val speckCand = PassingSignBurstDetector.extractCandidateFromLuma(
+            roiLuma = speckLuma,
+            width = w,
+            height = h,
+            stats = stats,
+            scanLeftSide = false,
+            nowMs = 3_000L,
+            innerMarginFrac = 0.06f,
+        )
+        assertNull("Tiny 14x12 distant light speck on 4MP ROI must be rejected", speckCand)
+    }
 }

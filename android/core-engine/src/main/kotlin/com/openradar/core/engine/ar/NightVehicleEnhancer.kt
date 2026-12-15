@@ -481,8 +481,12 @@ object NightTaillightDetector {
                 safeAspect = safeAspect,
             )
             // Require either confirmed FMVSS-108 upper roof clearance lights OR >= 4 tightly spaced
-            // co-linear red bumper/conspicuity blocks inside a single truck width.
-            if (roofY == null && cluster.size < 4) continue
+            // uniform co-linear red bumper/conspicuity blocks strictly inside the central travel corridor
+            // (prevents left/right roadside neon storefront rows from falsing as a TRUCK!).
+            val rowMidX = (leftBlob.nx1 + rightBlob.nx2) * 0.5f
+            if (roofY == null) {
+                if (cluster.size < 4 || rowMidX !in 0.24f..0.76f || rowSpanX < 0.042f) continue
+            }
 
             for (idx in cluster) used[idx] = true
             val boxX1 = (leftBlob.nx1 - rowSpanX * 0.08f).coerceIn(0f, 1f)
@@ -525,7 +529,7 @@ object NightTaillightDetector {
             results.add(
                 RawEntityObservation(
                     kind = TrackedEntityKind.TRUCK,
-                    conf = if (roofY != null) 0.54f else 0.46f,
+                    conf = if (roofY != null) 0.45f else 0.42f,
                     x1 = boxX1,
                     y1 = boxY1,
                     x2 = boxX2,
@@ -637,7 +641,7 @@ object NightTaillightDetector {
                 RawEntityObservation(
                     kind = if (isTruck) TrackedEntityKind.TRUCK else TrackedEntityKind.CAR,
                     conf = when {
-                        isTruck -> 0.52f
+                        isTruck -> 0.45f
                         hasThirdBrakeLight -> 0.44f
                         else -> 0.38f
                     },
@@ -707,7 +711,7 @@ object NightTaillightDetector {
             rowRedCounts[y] = c
             totalRed += c
         }
-        if (totalRed < 2) return null
+        if (totalRed < 4) return null
 
         // Reject giant solid red signs/banners directly behind the vehicle
         if (totalRed * 10 > sw * sh * 3) return null
@@ -724,7 +728,37 @@ object NightTaillightDetector {
                 bestBandY = y
             }
         }
-        if (bestBandY < 0 || bestBandCount < 2) return null
+        if (bestBandY < 0 || bestBandCount < 4) return null
+
+        // Reject vertically tall glowing red signs/storefronts spanning most of the search height:
+        // real FMVSS-108 trailer roof markers form a crisp horizontal bar over a dark trailer rear face!
+        var activeRedRows = 0
+        for (y in 0 until sh) {
+            if (rowRedCounts[y] >= 2) activeRedRows++
+        }
+        if (sh >= 8 && activeRedRows * 10 > sh * 5) return null
+
+        // Verify the trailer rear face strictly between the roof markers and lower taillights is mostly dark
+        // (rejects red storefront walls, red traffic signal clusters, and vertical neon columns!).
+        val roofYFull = roi.mapYToFullFrame((ry0 + bestBandY + 0.5f) / height.toFloat())
+        val gapY0Full = roofYFull + (tailYNorm - roofYFull) * 0.25f
+        val gapY1Full = roofYFull + (tailYNorm - roofYFull) * 0.75f
+        val gy0 = (((gapY0Full - roi.y0) / roi.height) * height).toInt().coerceIn(0, height - 1)
+        val gy1 = (((gapY1Full - roi.y0) / roi.height) * height).toInt().coerceIn(gy0, height)
+        if (gy1 > gy0 + 2) {
+            var midRed = 0
+            val midArea = (gy1 - gy0) * sw
+            for (y in gy0 until gy1) {
+                val rowOff = y * width + rx0
+                for (x in 0 until sw) {
+                    val px = argb[rowOff + x]
+                    if (isTaillightRedPixel((px ushr 16) and 0xFF, (px ushr 8) and 0xFF, px and 0xFF)) {
+                        midRed++
+                    }
+                }
+            }
+            if (midArea > 0 && midRed * 100 > midArea * 12) return null
+        }
 
         // Project that roofline band onto X columns to count distinct marker lamps & horizontal span
         val bandY0 = max(0, bestBandY - 2)
@@ -824,7 +858,18 @@ object VehicleBoxConsolidator {
         val bh = (det.y2 - det.y1).coerceAtLeast(0f)
         val boxArea = bw * bh
         if (det.y2 < 0.46f || det.y1 >= 0.86f || boxArea < 0.00022f) return false
+        if (bw < 0.014f || bh < 0.018f) return false
+        // Reject dark ego-hood / dashboard / windshield-bottom shadow boxes
+        if (det.y1 >= 0.72f && det.y2 >= 0.92f) return false
         if (det.classId == COCO_MOTORCYCLE) return true
+        // Suppress low-confidence frame-edge dark-shoulder / A-pillar / rain shadow false TRUCKs & huge dark blobs
+        if (isHeavyVehicle(det.classId)) {
+            val clippedOuterEdge = det.x1 <= 0.025f || det.x2 >= 0.975f
+            if (clippedOuterEdge && det.score < 0.48f) return false
+            if (boxArea > 0.36f && det.score < 0.52f) return false
+        } else if (boxArea > 0.42f && det.score < 0.50f) {
+            return false
+        }
         val safeAspect = if (sourceAspectRatio.isFinite() && sourceAspectRatio in 0.8f..3.0f) sourceAspectRatio else 16f / 9f
         val visualAspect = if (bh > 1e-4f) (bw * safeAspect) / bh else 0f
         // Tall 13'6" rear-view semi-trailers have physical W/H = 8.5/13.5 = 0.63 (dipping to ~0.46 with crop),
@@ -853,11 +898,11 @@ object VehicleBoxConsolidator {
         }
         if (plausible.size <= 1) return plausible
 
-        // Rank heavy vehicles slightly ahead of cars with comparable scores (within +0.16) so a full TRUCK
+        // Rank heavy vehicles slightly ahead of cars with comparable scores (within +0.12) so a full TRUCK
         // box isn't killed by a slightly higher-scoring CAR sub-box grabbing only the lower ICC bumper.
         val ordered = plausible.sortedWith(
             compareByDescending<EfficientDetRawDecoder.DecodedDetection> { det ->
-                det.score + (if (isHeavyVehicle(det.classId)) 0.16f else 0f)
+                det.score + (if (isHeavyVehicle(det.classId)) 0.12f else 0f)
             }.thenByDescending { (it.x2 - it.x1) * (it.y2 - it.y1) },
         )
 

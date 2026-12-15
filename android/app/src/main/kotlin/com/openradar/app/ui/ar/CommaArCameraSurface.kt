@@ -336,18 +336,20 @@ fun CommaArCameraSurface(
         val activeTelemetry = syncedTelemetryProvider() ?: arState.telemetry
         val viewport = ArViewport(viewportWidthPx, viewportHeightPx)
         val cameraModel = remember(
+            arState.activeCamera,
             activeTelemetry?.cam,
             activeTelemetry?.camWidth,
             activeTelemetry?.camHeight,
             activeTelemetry?.focalPx,
             activeTelemetry?.calibTransform,
+            activeTelemetry?.streamCalibs,
             activeTelemetry?.rpyCalib,
             activeTelemetry?.wideFromDeviceEuler,
             videoW,
             videoH,
         ) {
             if (activeTelemetry != null) {
-                ArCameraModel.fromTelemetry(activeTelemetry)
+                ArCameraModel.fromStream(activeTelemetry, arState.activeCamera)
             } else {
                 ArCameraModel(camWidth = videoW, camHeight = videoH, focalPx = 425.25)
             }

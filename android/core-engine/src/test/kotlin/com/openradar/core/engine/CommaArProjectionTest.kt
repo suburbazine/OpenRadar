@@ -1338,6 +1338,34 @@ class CommaArProjectionTest {
         )
         assertFalse("Offroad idle must not hold open Venus HQ session", offroadIdle.hqActive)
 
+        // Never redundantly subscribe both `narrow` and `narrow_hq` simultaneously (upgrade cleanly to single `narrow_hq`)!
+        val narrowUpgraded = com.openradar.core.engine.ar.CommaArStreamPlanner.plan(
+            settings = CommaArSettings(hqDualStreamVisionEnabled = true, hqBitrateMbps = 15, hqFps = 20),
+            primaryCameraName = "narrow",
+            capabilities = fullCaps,
+            hqConnected = true,
+            host = "192.168.1.117",
+            thermalTier = com.openradar.core.engine.ar.ThermalThrottleTier.NOMINAL,
+            commaOnroad = true,
+        )
+        assertEquals("Must NEVER dual-decode both narrow and narrow_hq of the same camera", listOf("narrow_hq"), narrowUpgraded.cams)
+        assertEquals("narrow_hq", narrowUpgraded.primary)
+        assertTrue(narrowUpgraded.hqActive)
+
+        // AUTO lens with dual-stream HQ active stays on WIDE at highway speed so `[wide, narrow_hq]` runs seamlessly!
+        val autoArbiter = ArModeArbiter()
+        assertEquals(
+            ArCameraLens.WIDE,
+            autoArbiter.desiredCameraLens(
+                settings = CommaArSettings(cameraLens = ArCameraLens.AUTO, hqDualStreamVisionEnabled = true),
+                speedMph = 70.0,
+                navState = null,
+                currentLens = ArCameraLens.WIDE,
+                hqAvailable = true,
+                preferWideForDualHq = true,
+            ),
+        )
+
         // 5. AnnexBCsdExtractor extracts HEVC VPS+SPS+PPS + detects IDR_W_RADL (NALU 19) for zero-reencode MP4 muxing
         val hevcIdrPayload = byteArrayOf(
             0, 0, 0, 1, 0x40, 0x01, 0x0C, 0x01, // NALU 32 (VPS)

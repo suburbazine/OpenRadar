@@ -288,20 +288,24 @@ data class CommaArRadarTrack(
         if (vLead.isFinite() && abs(vLead) > 1e-3) vLead else (vEgoMps + vRel)
 
     /**
-     * Returns true when this radar track represents a real vehicle rather than stationary roadside
-     * guardrail/curb/bridge clutter, combining `leadIndex`, Mando `STATE_2`, 77 GHz `RCS`, and speed.
+     * Returns true when this radar track represents a real same-direction vehicle rather than
+     * stationary roadside guardrail/curb/bridge clutter or oncoming opposite-lane traffic,
+     * combining `leadIndex`, Mando `STATE_2`, 77 GHz `RCS`, and signed forward world speed.
      */
     fun isLikelyVehicle(vEgoMps: Double): Boolean {
         if (isConfirmedLead) return true
         if (isLikelyClutter) return false
-        val worldSpeed = abs(resolvedWorldSpeedMps(vEgoMps))
+        // Require positive same-direction forward speed (rejects oncoming left-lane traffic &
+        // median/guardrail multipath reflections whose vLead is negative or near zero!)
+        val signedWorldSpeed = resolvedWorldSpeedMps(vEgoMps)
+        if (!signedWorldSpeed.isFinite() || signedWorldSpeed <= 0.0) return false
         if (!hasMandoMetadata) {
-            return worldSpeed >= 3.5
+            return signedWorldSpeed >= 3.5
         }
         return when (state2) {
-            3 -> (rcs == null || rcs >= 2) && worldSpeed >= 2.2
-            0 -> (rcs == null || rcs >= 8) && worldSpeed >= 5.0
-            else -> (rcs == null || rcs >= 3) && worldSpeed >= 3.5
+            3 -> (rcs == null || rcs >= 2) && signedWorldSpeed >= 2.2
+            0 -> (rcs == null || rcs >= 8) && signedWorldSpeed >= 5.0
+            else -> (rcs == null || rcs >= 3) && signedWorldSpeed >= 3.5
         }
     }
 

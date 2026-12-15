@@ -271,6 +271,7 @@ class MultiEntityTracker {
     private val tracks = ArrayList<TrackState>()
     private var nextTrackId = 1
     private var lastUpdateMs = 0L
+    private var lastCameraFovScale = 0.0
     private var slopeScaleFactor = 1.0
     private var lastAlertTrackId = -1
     private var lastAlertKind = PathIntersectKind.NONE
@@ -281,6 +282,7 @@ class MultiEntityTracker {
         tracks.clear()
         nextTrackId = 1
         lastUpdateMs = 0L
+        lastCameraFovScale = 0.0
         slopeScaleFactor = 1.0
         lastAlertTrackId = -1
         lastAlertKind = PathIntersectKind.NONE
@@ -307,6 +309,28 @@ class MultiEntityTracker {
         val dtSec = dtMs / 1000.0
         if (lastUpdateMs > 0L && (nowMs - lastUpdateMs) > 4_500L) {
             tracks.clear()
+        }
+        // Detect camera lens / FOV transitions (e.g. wide focal/w=0.316 <-> narrow focal/w=0.849):
+        // immediately drop stale 2D screen boxes from the old lens so boxes never misalign across a zoom jump!
+        val curFovScale = camera.focalPx / camera.camWidth.coerceAtLeast(1).toDouble()
+        if (lastCameraFovScale > 0.0 && curFovScale.isFinite() && curFovScale > 0.0) {
+            val fovRatio = max(curFovScale, lastCameraFovScale) / min(curFovScale, lastCameraFovScale)
+            if (fovRatio > 1.15) {
+                val itLens = tracks.iterator()
+                while (itLens.hasNext()) {
+                    val tr = itLens.next()
+                    if (tr.radarAnchored) {
+                        tr.x1 = 0f; tr.y1 = 0f; tr.x2 = 0f; tr.y2 = 0f
+                        tr.radarOnly = true
+                    } else {
+                        itLens.remove()
+                    }
+                }
+                slopeScaleFactor = 1.0
+            }
+        }
+        if (curFovScale.isFinite() && curFovScale > 0.0) {
+            lastCameraFovScale = curFovScale
         }
         lastUpdateMs = nowMs
 
@@ -387,6 +411,7 @@ class MultiEntityTracker {
             matchedObsIdx.add(c.obsIdx)
             val po = projected[c.obsIdx]
             val prevHadBox = tr.x2 > tr.x1 + 0.005f && tr.y2 > tr.y1 + 0.005f
+            val wasRadarOnly = tr.radarOnly
             tr.updatePosition(po.xFwdM, po.yRightM, po.measVarX, po.measVarY)
             if (po.radarAnchored && po.radarVxRelMps != null && po.radarVxRelMps.isFinite()) {
                 tr.fuseRadarVelocity(po.radarVxRelMps)
@@ -407,10 +432,15 @@ class MultiEntityTracker {
             tr.conf = (tr.conf * 0.45f + po.raw.conf * 0.55f).coerceIn(0f, 1f)
 
             // Truck-sticky class promotion & hysteresis:
+            // - When upgrading a former radar-only track onto its first camera visual lock, trust the
+            //   camera class directly so a high-RCS SUV/pickup/barrier reflection isn't locked as TRUCK!
             // - Promote CAR -> TRUCK/BUS promptly when full-trailer evidence arrives.
-            // - NEVER downgrade TRUCK/BUS -> CAR from a low-conf taillight pair or top-clipped HORIZON_ZOOM
-            //   pass; require 4 consecutive high-confidence full-frame CAR reads to downgrade.
-            if (po.raw.kind.isHeavyVehicle) {
+            // - NEVER downgrade camera-verified TRUCK/BUS -> CAR from a low-conf taillight pair or
+            //   top-clipped HORIZON_ZOOM pass; require 4 consecutive high-conf full-frame CAR reads.
+            if (wasRadarOnly) {
+                tr.kind = po.raw.kind
+                tr.carDowngradeStreak = 0
+            } else if (po.raw.kind.isHeavyVehicle) {
                 tr.kind = po.raw.kind
                 tr.carDowngradeStreak = 0
             } else if (tr.kind.isHeavyVehicle && po.raw.kind == TrackedEntityKind.CAR) {
@@ -781,8 +811,9 @@ class MultiEntityTracker {
                             winner.radarTrackId = loser.radarTrackId ?: winner.radarTrackId
                             if (loser.radarLeadIndex >= 0) winner.radarLeadIndex = loser.radarLeadIndex
                         }
-                        // Always preserve TRUCK/BUS identity & full vehicle+trailer bounding envelope!
-                        if (loser.kind.isHeavyVehicle && !winner.kind.isHeavyVehicle) {
+                        // Preserve camera-verified TRUCK/BUS identity & full vehicle+trailer bounding envelope,
+                        // but NEVER let an unboxed radar-only RCS heuristic override a camera-boxed CAR!
+                        if (!loser.radarOnly && loser.kind.isHeavyVehicle && !winner.kind.isHeavyVehicle) {
                             winner.kind = loser.kind
                             winner.carDowngradeStreak = 0
                         }
@@ -821,10 +852,13 @@ class MultiEntityTracker {
                 latFromEgoLane >= 4.2 &&
                 worldSpeedX <= 3.5
 
+            val edgeClippedUnanchoredHeavy = !tr.radarAnchored &&
+                tr.kind.isHeavyVehicle &&
+                (tr.x1 <= 0.04f || tr.x2 >= 0.96f)
             val confirmed = !stationaryOffLaneClutter && (
                 tr.ageFrames >= MIN_CONFIRMED_FRAMES ||
                     (tr.radarAnchored && tr.ageFrames >= 2) ||
-                    (tr.conf >= 0.46f && tr.ageFrames >= 2)
+                    (!edgeClippedUnanchoredHeavy && tr.conf >= 0.46f && tr.ageFrames >= 2)
                 )
             val predictedPath = if (confirmed || tr.radarAnchored) {
                 buildPredictedWorldPath(
@@ -1082,9 +1116,11 @@ class MultiEntityTracker {
                 if (rId != null && rId in claimedRadarTrackIds) continue
                 if (trk.isLikelyClutter) continue
                 val isConfirmedLead = trk.isConfirmedLead
-                val worldSpeed = abs(trk.resolvedWorldSpeedMps(vEgoMps))
+                val signedWorldSpeed = trk.resolvedWorldSpeedMps(vEgoMps)
+                // Never anchor forward traffic to oncoming opposite-lane radar returns
+                if (!isConfirmedLead && signedWorldSpeed < -1.5) continue
                 // At cruising speed, ignore stationary guardrail clutter behind a moving camera vehicle
-                if (!isConfirmedLead && vEgoMps >= 6.0 && !trk.isLikelyVehicle(vEgoMps) && worldSpeed < 2.5) continue
+                if (!isConfirmedLead && vEgoMps >= 6.0 && !trk.isLikelyVehicle(vEgoMps) && signedWorldSpeed < 2.5) continue
                 val trkYRight = trk.yRightM
                 val dy = abs(scaledY - trkYRight)
                 val dx = abs(scaledX - trk.dRel)
