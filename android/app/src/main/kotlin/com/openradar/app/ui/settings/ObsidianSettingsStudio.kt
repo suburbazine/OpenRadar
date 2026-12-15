@@ -3317,18 +3317,129 @@ private fun CommaArLinkPane(
             accent = Obsidian.Emerald,
             onSelect = { controller.setArDisplayModeSetting(it) },
         )
+        val dashcamState by controller.dashcamState.collectAsState()
         ObsidianChipSelector(
             label = "Comma Camera Lens",
-            options = listOf(
-                ArCameraLens.AUTO to "Auto",
-                ArCameraLens.WIDE to "Wide 120°",
-                ArCameraLens.NARROW to "Narrow",
-                ArCameraLens.QCAM to "Qcam H.264",
-            ),
+            options = buildList {
+                add(ArCameraLens.AUTO to "Auto")
+                add(ArCameraLens.WIDE to "Wide 120°")
+                add(ArCameraLens.NARROW to "Narrow")
+                add(ArCameraLens.WIDE_HQ to "4MP Wide")
+                add(ArCameraLens.NARROW_HQ to "4MP Narrow")
+                add(ArCameraLens.QCAM to "Qcam H.264")
+            },
             selected = ar.cameraLens,
             accent = Obsidian.Cyan,
             onSelect = { controller.setArCameraLens(it) },
         )
+        HorizontalDivider(color = Obsidian.Border)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("4MP HQ Multi-Stream & Dashcam", color = Obsidian.TextPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    text = when {
+                        arState.hqStreamActive -> "Streaming ${arState.hqStreamName ?: "4MP"} (${arState.hqVideoWidth}×${arState.hqVideoHeight} · ${arState.hqBitrateBps / 1_000_000} Mbps @ ${arState.hqTargetFps} fps)"
+                        arState.hqReady -> "Comma Four 4MP HQ encoder ready (${arState.capabilities.maxHqWidth}×${arState.capabilities.maxHqHeight})"
+                        else -> "Auto-activates on Comma 4 Linux 7 / 4MP bridges (falls back to 1344×760 on older bridges)"
+                    },
+                    color = Obsidian.TextSecondary,
+                    fontSize = 10.5.sp,
+                )
+            }
+            ObsidianStatusPill(
+                label = when {
+                    arState.hqStreamActive -> "4MP LIVE"
+                    arState.hqReady -> "4MP READY"
+                    else -> "STD"
+                },
+                color = when {
+                    arState.hqStreamActive -> Obsidian.Emerald
+                    arState.hqReady -> Obsidian.Cyan
+                    else -> Obsidian.TextMuted
+                },
+            )
+        }
+        ObsidianToggleRow(
+            title = "Dual-Stream 4MP Telephoto Sign OCR",
+            subtitle = "Streams 2688×1520 narrow_hq alongside wide AR on local Wi-Fi (~29× more pixels on speed signs)",
+            checked = ar.hqDualStreamVisionEnabled,
+            accent = Obsidian.Cyan,
+            onCheckedChange = { on -> controller.updateSettings { it.copy(commaAr = it.commaAr.copy(hqDualStreamVisionEnabled = on)) } },
+        )
+        ObsidianToggleRow(
+            title = "Zero-Reencode 4MP Ring Dashcam",
+            subtitle = if (dashcamState.recording) {
+                "Recording ${dashcamState.sourceCamera} (${dashcamState.activeClipSeconds}s · ${dashcamState.savedClipsCount} loop / ${dashcamState.lockedClipsCount} locked · ${dashcamState.usedStorageMb} MB)"
+            } else {
+                "Writes raw 4MP HEVC CARV packets directly to rolling MP4 clips (0% re-encode CPU)"
+            },
+            checked = ar.hqDashcamEnabled,
+            accent = Obsidian.Crimson,
+            onCheckedChange = { on -> controller.updateSettings { it.copy(commaAr = it.commaAr.copy(hqDashcamEnabled = on)) } },
+        )
+        if (ar.hqDashcamEnabled) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = { controller.lockDashcamEventClip("MANUAL") },
+                    enabled = dashcamState.recording,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(
+                        text = if (dashcamState.recording) "Save / Lock Clip Now" else "Waiting for Stream…",
+                        color = if (dashcamState.recording) Obsidian.Emerald else Obsidian.TextMuted,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            }
+            ObsidianToggleRow(
+                title = "Auto-Lock Clips on Critical Events",
+                subtitle = "Protects current + prior clip on Critical FCW / Cut-In warnings",
+                checked = ar.hqDashcamAutoLockEvents,
+                accent = Obsidian.Amber,
+                onCheckedChange = { on -> controller.updateSettings { it.copy(commaAr = it.commaAr.copy(hqDashcamAutoLockEvents = on)) } },
+            )
+            ObsidianSliderRow(
+                title = "Dashcam Ring Storage Cap",
+                valueLabel = "${ar.hqDashcamMaxStorageGb} GB",
+                value = ar.hqDashcamMaxStorageGb.toFloat(),
+                range = 2f..32f,
+                accent = Obsidian.Crimson,
+                onValueChange = { v -> controller.updateSettings { it.copy(commaAr = it.commaAr.copy(hqDashcamMaxStorageGb = v.roundToInt().coerceIn(2, 32))) } },
+            )
+        }
+        ObsidianSliderRow(
+            title = "4MP HQ Stream Bitrate",
+            subtitle = "Live-adjusted via set_hq_config (auto-scales down when warm/throttled)",
+            valueLabel = "${ar.hqBitrateMbps} Mbps",
+            value = ar.hqBitrateMbps.toFloat(),
+            range = 4f..25f,
+            accent = Obsidian.Cyan,
+            onValueChange = { v -> controller.updateSettings { it.copy(commaAr = it.commaAr.copy(hqBitrateMbps = v.roundToInt().coerceIn(4, 25))) } },
+        )
+        ObsidianSliderRow(
+            title = "4MP HQ Target FPS",
+            valueLabel = "${ar.hqFps} fps",
+            value = ar.hqFps.toFloat(),
+            range = 5f..20f,
+            accent = Obsidian.Cyan,
+            onValueChange = { v -> controller.updateSettings { it.copy(commaAr = it.commaAr.copy(hqFps = v.roundToInt().coerceIn(5, 20))) } },
+        )
+        ObsidianToggleRow(
+            title = "Allow 4MP Over Non-LAN Links",
+            subtitle = "Keep off for LTE/WireGuard remote connections (local 5 GHz Wi-Fi always allowed)",
+            checked = ar.allowHqOverNonLan,
+            accent = Obsidian.Amber,
+            onCheckedChange = { on -> controller.updateSettings { it.copy(commaAr = it.commaAr.copy(allowHqOverNonLan = on)) } },
+        )
+        HorizontalDivider(color = Obsidian.Border)
         ObsidianSliderRow(
             title = "Auto-AR Turn Trigger Distance",
             subtitle = "Expands wide AR camera automatically before upcoming maneuvers",

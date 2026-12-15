@@ -27,6 +27,8 @@ enum class ArCameraLens {
     WIDE,
     NARROW,
     QCAM,
+    NARROW_HQ,
+    WIDE_HQ,
     ;
 
     val wireName: String
@@ -34,13 +36,26 @@ enum class ArCameraLens {
             AUTO, WIDE -> "wide"
             NARROW -> "narrow"
             QCAM -> "qcam"
+            NARROW_HQ -> "narrow_hq"
+            WIDE_HQ -> "wide_hq"
         }
+
+    val isHq: Boolean
+        get() = this == NARROW_HQ || this == WIDE_HQ
+
+    fun fallbackStandard(): ArCameraLens = when (this) {
+        NARROW_HQ -> NARROW
+        WIDE_HQ -> WIDE
+        else -> this
+    }
 
     companion object {
         fun fromWireName(name: String?): ArCameraLens = when (name?.trim()?.lowercase(Locale.US)) {
             "wide", "wide_road", "ecam" -> WIDE
             "narrow", "road", "fcam" -> NARROW
             "qcam" -> QCAM
+            "narrow_hq" -> NARROW_HQ
+            "wide_hq" -> WIDE_HQ
             else -> AUTO
         }
     }
@@ -102,6 +117,52 @@ data class CommaArSettings(
     val showBlindSpotIndicators: Boolean = true,
     val showParkingOverlay: Boolean = true,
     val mfcFusionEnabled: Boolean = true,
+    // Comma AR Link v1 — 4MP HQ (2688x1520) Multi-Stream Vision & Zero-Reencode Ring Dashcam
+    val hqDualStreamVisionEnabled: Boolean = true,
+    val hqDashcamEnabled: Boolean = false,
+    val hqDashcamMaxStorageGb: Int = 4,
+    val hqDashcamSegmentSeconds: Int = 60,
+    val hqDashcamAutoLockEvents: Boolean = true,
+    val hqBitrateMbps: Int = 15,
+    val hqFps: Int = 20,
+    val allowHqOverNonLan: Boolean = false,
+)
+
+/**
+ * Server capability block advertised in both UDP :8092 discovery beacons and `GET /health`.
+ */
+@Serializable
+data class CommaArCapabilities(
+    val multiStream: Boolean = false,
+    val hq4mp: Boolean = false,
+    val maxHqWidth: Int = 2688,
+    val maxHqHeight: Int = 1520,
+    val maxHqBitrateBps: Int = 25_000_000,
+)
+
+/**
+ * Live 4MP HQ encoder health block from `GET /health` (`hq`).
+ */
+@Serializable
+data class CommaArHqHealth(
+    val connected: Boolean = false,
+    val activeMask: Int = 0,
+    val activeCameras: List<String> = emptyList(),
+    val bitrateBps: Int = 15_000_000,
+    val fps: Int = 20,
+)
+
+/**
+ * Per-stream camera calibration exported in telemetry `streamCalibs` when subscribed to 2+ streams.
+ */
+@Serializable
+data class CommaArStreamCalib(
+    val camId: Int = 0,
+    val camWidth: Int = 1344,
+    val camHeight: Int = 760,
+    val focalPx: Double = 425.25,
+    val isFisheye: Boolean = false,
+    val calibTransform: List<Double> = emptyList(),
 )
 
 /**
@@ -115,6 +176,8 @@ data class CommaArBeacon(
     val carFingerprint: String = "",
     val wsPort: Int = 8091,
     val cameras: List<String> = emptyList(),
+    val hqCameras: List<String> = emptyList(),
+    val capabilities: CommaArCapabilities = CommaArCapabilities(),
     val started: Boolean = false,
 )
 
@@ -516,6 +579,8 @@ data class CommaArTelemetry(
     val parking: CommaArParkingState? = null,
     /** Optional OEM Mobileye Q3 MFC (`LKAS11`/`LKAS12`/`FCA11` + Bus 1 vision tracks). */
     val mfc: CommaArMfcState? = null,
+    /** Per-stream exact camera calibrations when subscribed to >1 simultaneous camera streams. */
+    val streamCalibs: Map<String, CommaArStreamCalib> = emptyMap(),
 ) {
     /**
      * Returns finite-checked, in-bounds native radar tracks ONLY when hardware radar is available
@@ -587,8 +652,13 @@ data class CommaArVideoFrameHeader(
             CAM_WIDE -> "wide"
             CAM_NARROW -> "narrow"
             CAM_QCAM -> "qcam"
+            CAM_NARROW_HQ -> "narrow_hq"
+            CAM_WIDE_HQ -> "wide_hq"
             else -> "cam_$camId"
         }
+
+    val isHqStream: Boolean
+        get() = camId == CAM_NARROW_HQ || camId == CAM_WIDE_HQ
 
     val codecName: String
         get() = when (codec) {
@@ -631,6 +701,17 @@ data class CommaArVideoFrameHeader(
         const val CAM_WIDE = 0
         const val CAM_NARROW = 1
         const val CAM_QCAM = 2
+        const val CAM_NARROW_HQ = 3
+        const val CAM_WIDE_HQ = 4
+
+        fun camIdForName(name: String): Int = when (name.trim().lowercase(Locale.US)) {
+            "wide", "wide_road", "ecam" -> CAM_WIDE
+            "narrow", "road", "fcam" -> CAM_NARROW
+            "qcam" -> CAM_QCAM
+            "narrow_hq" -> CAM_NARROW_HQ
+            "wide_hq" -> CAM_WIDE_HQ
+            else -> -1
+        }
 
         const val CODEC_H264 = 1
         const val CODEC_HEVC = 2
@@ -757,6 +838,31 @@ data class CommaArLinkState(
     val latencyMs: Int = 0,
     val frameId: Long = 0L,
     val telemetry: CommaArTelemetry? = null,
+    val lastError: String? = null,
+    val capabilities: CommaArCapabilities = CommaArCapabilities(),
+    val hqConnected: Boolean = false,
+    val activeStreams: List<String> = emptyList(),
+    val hqStreamActive: Boolean = false,
+    val hqStreamName: String? = null,
+    val hqVideoWidth: Int = 0,
+    val hqVideoHeight: Int = 0,
+    val hqVideoFps: Float = 0f,
+    val hqBitrateBps: Int = 15_000_000,
+    val hqTargetFps: Int = 20,
+) {
+    /** True ONLY when the connected Comma bridge reports both `capabilities.hq4mp` and `hq.connected`. */
+    val hqReady: Boolean get() = capabilities.hq4mp && hqConnected
+}
+
+data class DashcamStatusState(
+    val enabled: Boolean = false,
+    val recording: Boolean = false,
+    val sourceCamera: String = "",
+    val activeClipSeconds: Int = 0,
+    val savedClipsCount: Int = 0,
+    val lockedClipsCount: Int = 0,
+    val usedStorageMb: Long = 0L,
+    val lastEventLabel: String? = null,
     val lastError: String? = null,
 )
 

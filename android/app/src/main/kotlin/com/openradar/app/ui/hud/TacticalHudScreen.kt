@@ -230,6 +230,10 @@ fun TacticalHudScreen(
     val leadAssistState by controller.leadAssistState.collectAsState()
     val visionState by controller.visionState.collectAsState()
     val multiEntityState by controller.multiEntityState.collectAsState()
+    val dashcamState by controller.dashcamState.collectAsState()
+    val secondaryHqOcrActive = commaArState.hqStreamActive &&
+        commaArState.activeStreams.size > 1 &&
+        settings.commaAr.hqDualStreamVisionEnabled
     val thermalState by controller.thermalState.collectAsState()
     val effectiveArMode by controller.effectiveArDisplayMode.collectAsState()
     val liveAircraftTracks by controller.liveAircraftTracks.collectAsState()
@@ -411,6 +415,9 @@ fun TacticalHudScreen(
                 visionSnapshot = visionState,
                 multiEntityState = multiEntityState,
                 thermalState = thermalState,
+                dashcamState = dashcamState,
+                secondaryHqSignOcrActive = secondaryHqOcrActive,
+                onLockDashcamClip = { controller.lockDashcamEventClip("MANUAL") },
                 onVisionBitmapSample = controller::submitArVisionBitmap,
                 onVisionStrobeBitmap = controller::submitArStrobeBitmap,
                 onVisionSignOcrBitmap = controller::submitArSignOcrBitmap,
@@ -473,6 +480,9 @@ fun TacticalHudScreen(
                     visionSnapshot = visionState,
                     multiEntityState = multiEntityState,
                     thermalState = thermalState,
+                    dashcamState = dashcamState,
+                    secondaryHqSignOcrActive = secondaryHqOcrActive,
+                    onLockDashcamClip = { controller.lockDashcamEventClip("MANUAL") },
                     onVisionBitmapSample = controller::submitArVisionBitmap,
                     onVisionStrobeBitmap = controller::submitArStrobeBitmap,
                     onVisionSignOcrBitmap = controller::submitArSignOcrBitmap,

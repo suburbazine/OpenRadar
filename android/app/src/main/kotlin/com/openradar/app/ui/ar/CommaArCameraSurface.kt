@@ -100,6 +100,7 @@ import com.openradar.core.engine.ar.ArViewport
 import com.openradar.core.engine.ar.CommaArConnectionStatus
 import com.openradar.core.engine.ar.CommaArLinkState
 import com.openradar.core.engine.ar.CommaArSettings
+import com.openradar.core.engine.ar.DashcamStatusState
 import com.openradar.core.engine.model.EngineState
 import com.openradar.core.engine.model.MPS_TO_KPH
 import com.openradar.core.engine.model.MPS_TO_MPH
@@ -137,6 +138,9 @@ fun CommaArCameraSurface(
     visionSnapshot: TboxVisionSnapshot = TboxVisionSnapshot(),
     multiEntityState: MultiEntityTrackingSnapshot = MultiEntityTrackingSnapshot(),
     thermalState: TboxThermalState = TboxThermalState(),
+    dashcamState: DashcamStatusState = DashcamStatusState(),
+    secondaryHqSignOcrActive: Boolean = false,
+    onLockDashcamClip: (() -> Unit)? = null,
     onVisionBitmapSample: ((Bitmap, Float, Float, Boolean) -> Unit)? = null,
     onVisionStrobeBitmap: ((Bitmap) -> Unit)? = null,
     onVisionSignOcrBitmap: ((Bitmap) -> Unit)? = null,
@@ -156,6 +160,7 @@ fun CommaArCameraSurface(
     val latestMultiEntityEnabled by rememberUpdatedState(arSettings.visionMultiEntityTrackingEnabled)
     val latestEmergencyLightsEnabled by rememberUpdatedState(arSettings.visionEmergencyLightsEnabled)
     val latestSignOcrEnabled by rememberUpdatedState(arSettings.visionSpeedSignOcrEnabled)
+    val latestSecondaryHqSignOcr by rememberUpdatedState(secondaryHqSignOcrActive)
     val latestThermalState by rememberUpdatedState(thermalState)
     val latestVisionSampler by rememberUpdatedState(onVisionBitmapSample)
     val latestStrobeSampler by rememberUpdatedState(onVisionStrobeBitmap)
@@ -286,6 +291,7 @@ fun CommaArCameraSurface(
                             val ocrProbeIntervalMs = if (thermal.tier == ThermalThrottleTier.THROTTLED) 300L else 180L
                             if (ocrSampler != null &&
                                 latestSignOcrEnabled &&
+                                !latestSecondaryHqSignOcr &&
                                 thermal.signOcrAllowed &&
                                 now - lastSignOcrSampleMs[0] >= ocrProbeIntervalMs
                             ) {
@@ -697,6 +703,8 @@ fun CommaArCameraSurface(
                 compact = compactChrome,
                 trackedCount = multiEntityState.confirmedCount,
                 thermalState = thermalState,
+                dashcamState = dashcamState,
+                onLockDashcamClip = onLockDashcamClip,
                 onCycleLens = onCycleLens,
                 onToggleFullscreenSplit = onToggleFullscreenSplit,
                 onCloseToMap = onCloseToMap,
@@ -1522,6 +1530,8 @@ private fun CommaArTopBar(
     compact: Boolean,
     trackedCount: Int,
     thermalState: TboxThermalState,
+    dashcamState: DashcamStatusState = DashcamStatusState(),
+    onLockDashcamClip: (() -> Unit)? = null,
     onCycleLens: () -> Unit,
     onToggleFullscreenSplit: () -> Unit,
     onCloseToMap: () -> Unit,
@@ -1653,6 +1663,17 @@ private fun CommaArTopBar(
                             maxLines = 1,
                         )
                     }
+                    if (arState.hqStreamActive) {
+                        val hqLabel = if (arState.hqVideoFps > 0.5f) "4MP:${arState.hqVideoFps.roundToInt()}f" else "4MP"
+                        Text(
+                            text = hqLabel,
+                            color = Obsidian.Cyan,
+                            fontSize = if (compact) 9.sp else 10.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                        )
+                    }
                 }
                 if (arState.videoFps > 0.5f || arState.latencyMs > 0) {
                     val metrics = buildString {
@@ -1698,15 +1719,34 @@ private fun CommaArTopBar(
             }
         }
 
-        // Right cluster: Lens switcher + Split/Full toggle + Map close
+        // Right cluster: Optional REC save pill + Lens switcher + Split/Full toggle + Map close
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            val lensChipText = if (configuredLens == ArCameraLens.AUTO) {
-                "A:${arState.activeCamera.take(1).uppercase(Locale.US)}"
-            } else {
-                configuredLens.name.take(4)
+            if (dashcamState.recording) {
+                Surface(
+                    onClick = { onLockDashcamClip?.invoke() },
+                    shape = RoundedCornerShape(8.dp),
+                    color = Color(0xCC22060A),
+                    border = BorderStroke(1.dp, Obsidian.Crimson.copy(alpha = 0.85f)),
+                ) {
+                    Text(
+                        text = "● REC",
+                        color = Obsidian.Crimson,
+                        fontSize = if (compact) 8.5.sp else 9.5.sp,
+                        fontWeight = FontWeight.Black,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                    )
+                }
+            }
+            val lensChipText = when (configuredLens) {
+                ArCameraLens.AUTO -> "A:${arState.activeCamera.take(1).uppercase(Locale.US)}"
+                ArCameraLens.NARROW_HQ -> "4MP·N"
+                ArCameraLens.WIDE_HQ -> "4MP·W"
+                else -> configuredLens.name.take(4)
             }
             Surface(
                 onClick = onCycleLens,

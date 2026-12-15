@@ -219,6 +219,8 @@ class ArCameraModel(
         const val DEFAULT_WIDE_FOCAL_PX = 567.0
         const val DEFAULT_NARROW_FOCAL_PX = 2648.0
         const val DEFAULT_QCAM_FOCAL_PX = 910.0
+        const val DEFAULT_NARROW_HQ_FOCAL_PX = 2283.0
+        const val DEFAULT_WIDE_HQ_FOCAL_PX = 850.5
 
         // Matches openpilot/common/transformations/camera.py: view_frame_from_device_frame
         // device (x->fwd, y->right, z->down) -> view (x->right, y->down, z->fwd)
@@ -229,18 +231,21 @@ class ArCameraModel(
         )
 
         fun fromTelemetry(telemetry: CommaArTelemetry): ArCameraModel {
+            val camNorm = telemetry.cam.trim().lowercase(Locale.US)
             val w = if (telemetry.camWidth > 0) telemetry.camWidth else DEFAULT_CAM_WIDTH
             val h = if (telemetry.camHeight > 0) telemetry.camHeight else DEFAULT_CAM_HEIGHT
             val f = if (telemetry.focalPx.isFinite() && telemetry.focalPx > 1.0) {
                 telemetry.focalPx
             } else {
-                when (telemetry.cam.trim().lowercase(Locale.US)) {
+                when (camNorm) {
+                    "narrow_hq" -> DEFAULT_NARROW_HQ_FOCAL_PX
+                    "wide_hq" -> DEFAULT_WIDE_HQ_FOCAL_PX
                     "narrow", "road", "fcam" -> DEFAULT_NARROW_FOCAL_PX
                     "qcam" -> DEFAULT_QCAM_FOCAL_PX
                     else -> DEFAULT_WIDE_FOCAL_PX
                 }
             }
-            val wideEuler = if (telemetry.cam.trim().lowercase(Locale.US) in setOf("wide", "wide_road", "ecam")) {
+            val wideEuler = if (camNorm in setOf("wide", "wide_road", "ecam", "wide_hq")) {
                 telemetry.wideFromDeviceEuler
             } else {
                 emptyList()
@@ -250,6 +255,49 @@ class ArCameraModel(
                 camHeight = h,
                 focalPx = f,
                 calibTransform = telemetry.calibTransform,
+                rpyCalib = telemetry.rpyCalib,
+                wideFromDeviceEuler = wideEuler,
+            )
+        }
+
+        /**
+         * Resolves the exact [ArCameraModel] for a specific subscribed stream (e.g. `"narrow_hq"`
+         * or `"wide"`) using `telemetry.streamCalibs[streamName]` when available, falling back
+         * cleanly to [fromTelemetry] when single-stream or legacy telemetry is active.
+         */
+        fun fromStream(telemetry: CommaArTelemetry, streamName: String?): ArCameraModel {
+            val key = streamName?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() }
+                ?: return fromTelemetry(telemetry)
+            val sc = telemetry.streamCalibs[key]
+                ?: if (telemetry.cam.trim().equals(key, ignoreCase = true)) {
+                    return fromTelemetry(telemetry)
+                } else {
+                    null
+                }
+                ?: return fromTelemetry(telemetry)
+            val w = if (sc.camWidth > 0) sc.camWidth else if (key.endsWith("_hq")) 2688 else 1344
+            val h = if (sc.camHeight > 0) sc.camHeight else if (key.endsWith("_hq")) 1520 else 760
+            val f = if (sc.focalPx.isFinite() && sc.focalPx > 1.0) {
+                sc.focalPx
+            } else {
+                when (key) {
+                    "narrow_hq" -> DEFAULT_NARROW_HQ_FOCAL_PX
+                    "wide_hq" -> DEFAULT_WIDE_HQ_FOCAL_PX
+                    "narrow" -> 1141.5
+                    "qcam" -> DEFAULT_QCAM_FOCAL_PX
+                    else -> 425.25
+                }
+            }
+            val wideEuler = if (key in setOf("wide", "wide_road", "ecam", "wide_hq")) {
+                telemetry.wideFromDeviceEuler
+            } else {
+                emptyList()
+            }
+            return ArCameraModel(
+                camWidth = w,
+                camHeight = h,
+                focalPx = f,
+                calibTransform = sc.calibTransform,
                 rpyCalib = telemetry.rpyCalib,
                 wideFromDeviceEuler = wideEuler,
             )
@@ -2173,11 +2221,14 @@ class ArModeArbiter {
         speedMph: Double,
         navState: ActiveNavigationState?,
         currentLens: ArCameraLens = ArCameraLens.WIDE,
+        hqAvailable: Boolean = true,
     ): ArCameraLens {
         when (settings.cameraLens) {
             ArCameraLens.WIDE -> return ArCameraLens.WIDE
             ArCameraLens.NARROW -> return ArCameraLens.NARROW
             ArCameraLens.QCAM -> return ArCameraLens.QCAM
+            ArCameraLens.NARROW_HQ -> return if (hqAvailable) ArCameraLens.NARROW_HQ else ArCameraLens.NARROW
+            ArCameraLens.WIDE_HQ -> return if (hqAvailable) ArCameraLens.WIDE_HQ else ArCameraLens.WIDE
             ArCameraLens.AUTO -> Unit
         }
 
@@ -2195,26 +2246,143 @@ class ArModeArbiter {
         return when {
             nearTurn || speedMph <= wideThresholdMph -> ArCameraLens.WIDE
             speedMph > narrowThresholdMph -> ArCameraLens.NARROW
-            else -> if (currentLens == ArCameraLens.NARROW) ArCameraLens.NARROW else ArCameraLens.WIDE
+            else -> if (currentLens == ArCameraLens.NARROW || currentLens == ArCameraLens.NARROW_HQ) ArCameraLens.NARROW else ArCameraLens.WIDE
         }
     }
 
-    /** Convenience wire-name variant (`"wide"`, `"narrow"`, `"qcam"`) for WebSocket camera selection. */
+    /** Convenience wire-name variant (`"wide"`, `"narrow"`, `"qcam"`, `"narrow_hq"`, `"wide_hq"`). */
     fun desiredCameraName(
         settings: CommaArSettings,
         speedMph: Double,
         navState: ActiveNavigationState?,
         currentCameraName: String = "wide",
+        hqAvailable: Boolean = true,
     ): String = desiredCameraLens(
         settings = settings,
         speedMph = speedMph,
         navState = navState,
         currentLens = ArCameraLens.fromWireName(currentCameraName),
+        hqAvailable = hqAvailable,
     ).wireName
 
     companion object {
         const val LENS_SPEED_HYSTERESIS_MPH = 6.0
         const val TURN_WIDE_LOOKAHEAD_MARGIN_M = 60.0
         private const val AUTO_TURN_RELEASE_HYSTERESIS_M = 25.0
+    }
+}
+
+/**
+ * Resolved Comma AR Link v1 multi-stream subscription plan (`set_streams` / query params).
+ */
+data class CommaArStreamPlan(
+    val cams: List<String>,
+    val primary: String,
+    val hqBitrateBps: Int,
+    val hqFps: Int,
+    val hqActive: Boolean,
+    val hqCameraName: String?,
+)
+
+/**
+ * Pure-Kotlin planner governing safe 4MP HQ & multi-stream subscriptions per the Comma AR Link v1
+ * 4MP extension contract (capability gate, local LAN guard, thermal bitrate/FPS scaling, and
+ * seamless fallback to standard `wide`/`narrow`/`qcam` on legacy bridges).
+ */
+object CommaArStreamPlanner {
+    const val MIN_HQ_BITRATE_BPS = 4_000_000
+    const val DEFAULT_HQ_BITRATE_BPS = 15_000_000
+    const val MAX_HQ_BITRATE_BPS = 25_000_000
+    const val MIN_HQ_FPS = 5
+    const val MAX_HQ_FPS = 20
+
+    fun isLocalLanHost(host: String?): Boolean {
+        val h = host?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() } ?: return false
+        if (h == "localhost" || h == "127.0.0.1" || h == "::1" || h.endsWith(".local")) return true
+        val parts = h.split('.')
+        if (parts.size != 4) return false
+        val a = parts[0].toIntOrNull() ?: return false
+        val b = parts[1].toIntOrNull() ?: return false
+        val c = parts[2].toIntOrNull() ?: return false
+        val d = parts[3].toIntOrNull() ?: return false
+        if (a !in 0..255 || b !in 0..255 || c !in 0..255 || d !in 0..255) return false
+        return a == 10 ||
+            a == 127 ||
+            (a == 192 && b == 168) ||
+            (a == 172 && b in 16..31) ||
+            (a == 169 && b == 254)
+    }
+
+    fun plan(
+        settings: CommaArSettings,
+        primaryCameraName: String,
+        capabilities: CommaArCapabilities,
+        hqConnected: Boolean,
+        host: String?,
+        thermalTier: ThermalThrottleTier = ThermalThrottleTier.NOMINAL,
+        hevcUnsupported: Boolean = false,
+        commaOnroad: Boolean = true,
+    ): CommaArStreamPlan {
+        val normPrimary = when (primaryCameraName.trim().lowercase(Locale.US)) {
+            "narrow", "road", "fcam" -> "narrow"
+            "qcam" -> "qcam"
+            "narrow_hq" -> "narrow_hq"
+            "wide_hq" -> "wide_hq"
+            else -> "wide"
+        }
+
+        val networkAllowsHq = settings.allowHqOverNonLan || isLocalLanHost(host)
+        val serverReadyForHq = capabilities.hq4mp && hqConnected
+        val thermalAllowsHq = thermalTier != ThermalThrottleTier.CRITICAL
+        val hqEligible = serverReadyForHq && networkAllowsHq && thermalAllowsHq && !hevcUnsupported && commaOnroad
+
+        val maxCapBps = capabilities.maxHqBitrateBps.coerceIn(MIN_HQ_BITRATE_BPS, MAX_HQ_BITRATE_BPS)
+        val requestedBps = (settings.hqBitrateMbps.coerceIn(4, 25) * 1_000_000).coerceIn(MIN_HQ_BITRATE_BPS, maxCapBps)
+        val requestedFps = settings.hqFps.coerceIn(MIN_HQ_FPS, MAX_HQ_FPS)
+
+        val (effBps, effFps) = when (thermalTier) {
+            ThermalThrottleTier.NOMINAL -> requestedBps to requestedFps
+            ThermalThrottleTier.WARM -> minOf(requestedBps, 12_000_000) to minOf(requestedFps, 15)
+            ThermalThrottleTier.THROTTLED -> minOf(requestedBps, 8_000_000) to minOf(requestedFps, 10)
+            ThermalThrottleTier.CRITICAL -> MIN_HQ_BITRATE_BPS to MIN_HQ_FPS
+        }
+
+        if (hevcUnsupported) {
+            return CommaArStreamPlan(
+                cams = listOf("qcam"),
+                primary = "qcam",
+                hqBitrateBps = effBps,
+                hqFps = effFps,
+                hqActive = false,
+                hqCameraName = null,
+            )
+        }
+
+        val resolvedPrimary = when {
+            normPrimary == "narrow_hq" && !hqEligible -> "narrow"
+            normPrimary == "wide_hq" && !hqEligible -> "wide"
+            else -> normPrimary
+        }
+
+        val wantSecondaryNarrowHq = hqEligible &&
+            capabilities.multiStream &&
+            resolvedPrimary != "qcam" &&
+            resolvedPrimary != "narrow_hq" &&
+            resolvedPrimary != "wide_hq" &&
+            ((settings.hqDualStreamVisionEnabled && settings.tboxVisionEnabled) || settings.hqDashcamEnabled)
+
+        val cams = when {
+            wantSecondaryNarrowHq -> listOf(resolvedPrimary, "narrow_hq")
+            else -> listOf(resolvedPrimary)
+        }
+        val hqCam = cams.firstOrNull { it == "narrow_hq" || it == "wide_hq" }
+        return CommaArStreamPlan(
+            cams = cams,
+            primary = resolvedPrimary,
+            hqBitrateBps = effBps,
+            hqFps = effFps,
+            hqActive = hqCam != null,
+            hqCameraName = hqCam,
+        )
     }
 }

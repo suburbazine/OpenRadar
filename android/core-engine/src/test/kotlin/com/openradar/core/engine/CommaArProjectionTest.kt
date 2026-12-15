@@ -1160,4 +1160,202 @@ class CommaArProjectionTest {
             parsed.mfc!!.activeObjects().single().inferredVehicleKind(),
         )
     }
+
+    @Test
+    fun fourMpContract_beaconCapabilitiesStreamCalibsCarvDemuxStreamPlannerAndAnnexBCsd() {
+        // 1. Parse UDP :8092 discovery beacon with capabilities & hqCameras (§1)
+        val beaconJson = """
+            {
+              "proto": "comma_ar_v1",
+              "dongleId": "208f95b6156cdcad",
+              "deviceType": "mici",
+              "carFingerprint": "KIA_STINGER",
+              "wsPort": 8091,
+              "cameras": ["wide", "narrow", "qcam", "narrow_hq", "wide_hq"],
+              "hqCameras": ["narrow_hq", "wide_hq"],
+              "capabilities": {
+                "multiStream": true,
+                "hq4mp": true,
+                "maxHqWidth": 2688,
+                "maxHqHeight": 1520,
+                "maxHqBitrateBps": 25000000
+              },
+              "started": true
+            }
+        """.trimIndent()
+        val beacon = CommaArCodec.parseBeacon(beaconJson).getOrThrow()
+        assertTrue(beacon.capabilities.multiStream)
+        assertTrue(beacon.capabilities.hq4mp)
+        assertEquals(2688, beacon.capabilities.maxHqWidth)
+        assertEquals(1520, beacon.capabilities.maxHqHeight)
+        assertEquals(25_000_000, beacon.capabilities.maxHqBitrateBps)
+        assertEquals(listOf("narrow_hq", "wide_hq"), beacon.hqCameras)
+
+        // 2. Parse multi-stream telemetry with streamCalibs (§4) & verify exact 2.0x narrow_hq projection!
+        val narrowCalib = ArCameraModel(camWidth = 1344, camHeight = 760, focalPx = 1141.5).calibTransformList()
+        val narrowHqCalib = ArCameraModel(camWidth = 2688, camHeight = 1520, focalPx = 2283.0).calibTransformList()
+        val wideCalib = ArCameraModel(camWidth = 1344, camHeight = 760, focalPx = 425.25).calibTransformList()
+        val telemJson = """
+            {
+              "type": "telemetry",
+              "frameId": 42150,
+              "cam": "wide",
+              "camWidth": 1344,
+              "camHeight": 760,
+              "focalPx": 425.25,
+              "isFisheye": true,
+              "calibTransform": ${wideCalib.joinToString(prefix = "[", postfix = "]")},
+              "streamCalibs": {
+                "wide": {
+                  "camId": 0, "camWidth": 1344, "camHeight": 760, "focalPx": 425.25,
+                  "isFisheye": true, "calibTransform": ${wideCalib.joinToString(prefix = "[", postfix = "]")}
+                },
+                "narrow": {
+                  "camId": 1, "camWidth": 1344, "camHeight": 760, "focalPx": 1141.5,
+                  "isFisheye": false, "calibTransform": ${narrowCalib.joinToString(prefix = "[", postfix = "]")}
+                },
+                "narrow_hq": {
+                  "camId": 3, "camWidth": 2688, "camHeight": 1520, "focalPx": 2283.0,
+                  "isFisheye": false, "calibTransform": ${narrowHqCalib.joinToString(prefix = "[", postfix = "]")}
+                }
+              }
+            }
+        """.trimIndent()
+        val telem = CommaArCodec.parseTelemetry(telemJson).getOrThrow()
+        assertEquals(3, telem.streamCalibs.size)
+        val narrowModel = ArCameraModel.fromStream(telem, "narrow")
+        val hqModel = ArCameraModel.fromStream(telem, "narrow_hq")
+        val p1 = narrowModel.projectToCameraPixel(35.0, 2.2, 1.22)!!
+        val p2 = hqModel.projectToCameraPixel(35.0, 2.2, 1.22)!!
+        assertEquals("narrow_hq u must equal exactly 2.0x narrow u", p1.u * 2.0, p2.u, 0.05)
+        assertEquals("narrow_hq v must equal exactly 2.0x narrow v", p1.v * 2.0, p2.v, 0.05)
+
+        // 3. CARV v1 binary header round-trip for cam_id=3 (narrow_hq 2688x1520), cam_id=4 (wide_hq),
+        //    dynamic mainline qcam (672x380), and large 4MP IDR (> 512 KB)!
+        val bigPayload = ByteArray(600_000) { (it and 0xFF).toByte() }
+        val hqHdr = CommaArVideoFrameHeader(
+            camId = CommaArVideoFrameHeader.CAM_NARROW_HQ,
+            codec = CommaArVideoFrameHeader.CODEC_HEVC,
+            flags = CommaArVideoFrameHeader.FLAG_KEYFRAME,
+            width = 2688,
+            height = 1520,
+            frameId = 42150L,
+            timestampEofNs = 123_456_789_000L,
+            payloadLen = bigPayload.size,
+        )
+        val parsedHq = CommaArVideoFrameHeader.parse(hqHdr.encodePacket(bigPayload))!!
+        assertEquals("narrow_hq", parsedHq.first.camName)
+        assertTrue(parsedHq.first.isHqStream)
+        assertTrue(parsedHq.first.isKeyframe)
+        assertEquals(2688, parsedHq.first.width)
+        assertEquals(1520, parsedHq.first.height)
+        assertEquals(600_000, parsedHq.second.size)
+
+        val qcamHdr = CommaArVideoFrameHeader(
+            camId = CommaArVideoFrameHeader.CAM_QCAM,
+            codec = CommaArVideoFrameHeader.CODEC_H264,
+            flags = CommaArVideoFrameHeader.FLAG_KEYFRAME,
+            width = 672,
+            height = 380,
+            frameId = 99L,
+            timestampEofNs = 999L,
+            payloadLen = 4,
+        )
+        val parsedQcam = CommaArVideoFrameHeader.parse(qcamHdr.encodePacket(byteArrayOf(0, 0, 0, 1)))!!
+        assertEquals(672, parsedQcam.first.width)
+        assertEquals(380, parsedQcam.first.height)
+
+        // 4. CommaArStreamPlanner rules (LAN dual-stream, legacy fallback, WAN guard, thermal scaling, offroad teardown)
+        val fullCaps = beacon.capabilities
+        val lanDual = com.openradar.core.engine.ar.CommaArStreamPlanner.plan(
+            settings = CommaArSettings(hqDualStreamVisionEnabled = true, hqBitrateMbps = 15, hqFps = 20),
+            primaryCameraName = "wide",
+            capabilities = fullCaps,
+            hqConnected = true,
+            host = "192.168.43.1",
+            thermalTier = com.openradar.core.engine.ar.ThermalThrottleTier.NOMINAL,
+            commaOnroad = true,
+        )
+        assertEquals(listOf("wide", "narrow_hq"), lanDual.cams)
+        assertEquals("wide", lanDual.primary)
+        assertTrue(lanDual.hqActive)
+        assertEquals(15_000_000, lanDual.hqBitrateBps)
+        assertEquals(20, lanDual.hqFps)
+
+        val wanBlocked = com.openradar.core.engine.ar.CommaArStreamPlanner.plan(
+            settings = CommaArSettings(hqDualStreamVisionEnabled = true, allowHqOverNonLan = false),
+            primaryCameraName = "narrow_hq",
+            capabilities = fullCaps,
+            hqConnected = true,
+            host = "203.0.113.10",
+            commaOnroad = true,
+        )
+        assertFalse("Public non-LAN host must not subscribe to 4MP HQ by default", wanBlocked.hqActive)
+        assertEquals(listOf("narrow"), wanBlocked.cams)
+
+        val legacyFallback = com.openradar.core.engine.ar.CommaArStreamPlanner.plan(
+            settings = CommaArSettings(hqDualStreamVisionEnabled = true),
+            primaryCameraName = "wide_hq",
+            capabilities = com.openradar.core.engine.ar.CommaArCapabilities(multiStream = false, hq4mp = false),
+            hqConnected = false,
+            host = "192.168.1.50",
+            commaOnroad = true,
+        )
+        assertEquals(listOf("wide"), legacyFallback.cams)
+        assertFalse(legacyFallback.hqActive)
+
+        val thermalThrottled = com.openradar.core.engine.ar.CommaArStreamPlanner.plan(
+            settings = CommaArSettings(hqDualStreamVisionEnabled = true, hqBitrateMbps = 22, hqFps = 20),
+            primaryCameraName = "wide",
+            capabilities = fullCaps,
+            hqConnected = true,
+            host = "10.0.0.5",
+            thermalTier = com.openradar.core.engine.ar.ThermalThrottleTier.THROTTLED,
+            commaOnroad = true,
+        )
+        assertEquals(8_000_000, thermalThrottled.hqBitrateBps)
+        assertEquals(10, thermalThrottled.hqFps)
+
+        val thermalCritical = com.openradar.core.engine.ar.CommaArStreamPlanner.plan(
+            settings = CommaArSettings(hqDualStreamVisionEnabled = true),
+            primaryCameraName = "narrow_hq",
+            capabilities = fullCaps,
+            hqConnected = true,
+            host = "10.0.0.5",
+            thermalTier = com.openradar.core.engine.ar.ThermalThrottleTier.CRITICAL,
+            commaOnroad = true,
+        )
+        assertFalse("CRITICAL thermal tier must drop 4MP HQ stream", thermalCritical.hqActive)
+        assertEquals(listOf("narrow"), thermalCritical.cams)
+
+        val offroadIdle = com.openradar.core.engine.ar.CommaArStreamPlanner.plan(
+            settings = CommaArSettings(hqDualStreamVisionEnabled = true),
+            primaryCameraName = "wide",
+            capabilities = fullCaps,
+            hqConnected = true,
+            host = "192.168.43.1",
+            commaOnroad = false,
+        )
+        assertFalse("Offroad idle must not hold open Venus HQ session", offroadIdle.hqActive)
+
+        // 5. AnnexBCsdExtractor extracts HEVC VPS+SPS+PPS + detects IDR_W_RADL (NALU 19) for zero-reencode MP4 muxing
+        val hevcIdrPayload = byteArrayOf(
+            0, 0, 0, 1, 0x40, 0x01, 0x0C, 0x01, // NALU 32 (VPS)
+            0, 0, 0, 1, 0x42, 0x01, 0x01, 0x60, // NALU 33 (SPS)
+            0, 0, 0, 1, 0x44, 0x01, 0xC1.toByte(), // NALU 34 (PPS)
+            0, 0, 0, 1, 0x26, 0x01, 0xAF.toByte(), 0x11, // NALU 19 (IDR_W_RADL: 19<<1 = 0x26)
+        )
+        val hevcCsd = com.openradar.core.engine.ar.AnnexBCsdExtractor.extract(
+            CommaArVideoFrameHeader.CODEC_HEVC,
+            hevcIdrPayload,
+        )
+        assertNotNull("HEVC keyframe must produce valid csd-0", hevcCsd)
+        assertTrue(hevcCsd!!.hasKeySlice)
+        assertNull(hevcCsd.csd1)
+        assertEquals(4 + 4 + 4 + 4 + 4 + 3, hevcCsd.csd0.size)
+
+        // Non-keyframe HEVC P-frame (NALU 1) returns null CSD cleanly
+        val hevcPFrame = byteArrayOf(0, 0, 0, 1, 0x02, 0x01, 0x55, 0x66)
+        assertNull(com.openradar.core.engine.ar.AnnexBCsdExtractor.extract(CommaArVideoFrameHeader.CODEC_HEVC, hevcPFrame))
+    }
 }

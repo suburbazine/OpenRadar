@@ -12,6 +12,7 @@ import android.util.Log
 import android.view.Surface
 import com.openradar.app.BuildConfig
 import com.openradar.app.ar.CommaArClient
+import com.openradar.app.ar.CommaDashcamRecorder
 import com.openradar.app.ar.TboxThermalMonitor
 import com.openradar.app.ar.TboxVisionEngine
 import com.openradar.app.navigation.CarPlayHudBridge
@@ -56,6 +57,7 @@ import com.openradar.core.engine.ar.CommaArLinkState
 import com.openradar.core.engine.ar.CommaArTelemetry
 import com.openradar.core.engine.ar.CommaLeadAssistEngine
 import com.openradar.core.engine.ar.CommaLeadAssistState
+import com.openradar.core.engine.ar.DashcamStatusState
 import com.openradar.core.engine.ar.EnforcementPostPassHoldTracker
 import com.openradar.core.engine.ar.LeadAssistAlert
 import com.openradar.core.engine.ar.LeadAssistAlertKind
@@ -218,6 +220,9 @@ class RadarEngineController(private val appContext: Context) {
         onEntityObservations = ::handleEntityObservations,
         thermalStateProvider = { thermalMonitor.state.value },
     )
+    val dashcamRecorder = CommaDashcamRecorder(appContext)
+    val dashcamState: StateFlow<DashcamStatusState> = dashcamRecorder.state
+
     val commaArClient = CommaArClient(
         appContext = appContext,
         onTelemetrySample = ::handleCommaTelemetrySample,
@@ -227,6 +232,7 @@ class RadarEngineController(private val appContext: Context) {
         onVisionSignOcrArgb = ::handleHeadlessSignOcrArgbFrame,
         onVisionSignBurstJob = ::handleHeadlessSignBurstJob,
         onAssistAck = ::handleBridgeAssistAck,
+        onRawVideoPacket = dashcamRecorder::onVideoPacket,
     )
     private val arModeArbiter = ArModeArbiter()
     private val leadAssistLock = Any()
@@ -632,6 +638,11 @@ class RadarEngineController(private val appContext: Context) {
         val vc = settings.value.voice
         voiceListener.configure(vc.handsFreeWakeWordEnabled, vc.wakePhrase, vc.preferOfflineRecognition)
         commaArClient.configure(settings.value.commaAr, shouldRun = true)
+        dashcamRecorder.configure(
+            enabled = settings.value.commaAr.enabled && settings.value.commaAr.hqDashcamEnabled,
+            maxStorageGb = settings.value.commaAr.hqDashcamMaxStorageGb,
+            segmentSeconds = settings.value.commaAr.hqDashcamSegmentSeconds,
+        )
         refreshArModeAndLens()
         startHealthWatchdog()
         startLiveDataLoop()
@@ -670,6 +681,7 @@ class RadarEngineController(private val appContext: Context) {
         sabreClient.stop(sendShutdownBroadcast = true)
         voiceListener.stop()
         commaArClient.stop()
+        dashcamRecorder.stopAndFlush()
         tboxVisionEngine.reset()
         handleCommaDisconnected()
         carPlayHudBridge.clear(settings.value.navigation.autoNaviBroadcastEnabled)
@@ -745,6 +757,9 @@ class RadarEngineController(private val appContext: Context) {
             }
             if (alert.severity == LeadAssistSeverity.CRITICAL && cfg.audio.visualScreenFlashOnCritical) {
                 _engineState.update { it.copy(criticalFlashEpochMs = nowMs) }
+            }
+            if (alert.severity == LeadAssistSeverity.CRITICAL && cfg.commaAr.hqDashcamEnabled && cfg.commaAr.hqDashcamAutoLockEvents) {
+                dashcamRecorder.lockCurrentEvent(alert.kind.name)
             }
         }
 
@@ -1220,6 +1235,7 @@ class RadarEngineController(private val appContext: Context) {
         lastLoggedNativeRadarAvailable = null
         lastLoggedNativeRadarErrors = emptyList()
         lastLoggedVehicleSensorSig = null
+        dashcamRecorder.stopAndFlush()
         tboxVisionEngine.reset()
         multiEntityTracker.reset()
         enforcementHoldTracker.reset()
@@ -1329,11 +1345,18 @@ class RadarEngineController(private val appContext: Context) {
         refreshArModeAndLens()
     }
 
+    fun lockDashcamEventClip(reason: String = "MANUAL") {
+        dashcamRecorder.lockCurrentEvent(reason)
+    }
+
     fun cycleArCameraLens() {
+        val hqReady = commaArState.value.hqReady
         val next = when (settings.value.commaAr.cameraLens) {
             ArCameraLens.AUTO -> ArCameraLens.WIDE
             ArCameraLens.WIDE -> ArCameraLens.NARROW
-            ArCameraLens.NARROW -> ArCameraLens.QCAM
+            ArCameraLens.NARROW -> if (hqReady) ArCameraLens.WIDE_HQ else ArCameraLens.QCAM
+            ArCameraLens.WIDE_HQ -> if (hqReady) ArCameraLens.NARROW_HQ else ArCameraLens.QCAM
+            ArCameraLens.NARROW_HQ -> ArCameraLens.QCAM
             ArCameraLens.QCAM -> ArCameraLens.AUTO
         }
         setArCameraLens(next)
@@ -1381,6 +1404,7 @@ class RadarEngineController(private val appContext: Context) {
             speedMph = speedMph,
             navState = nav,
             currentCameraName = commaArState.value.activeCamera,
+            hqAvailable = commaArState.value.hqReady,
         )
         commaArClient.setCamera(desiredCam, userRequested = userRequestedLens)
     }
@@ -2455,8 +2479,13 @@ class RadarEngineController(private val appContext: Context) {
             )
         }
 
-        // 5e. Comma Four AR Link sync
+        // 5e. Comma Four AR Link & Zero-Reencode Dashcam sync
         commaArClient.configure(cfg.commaAr, shouldRun = started)
+        dashcamRecorder.configure(
+            enabled = started && cfg.commaAr.enabled && cfg.commaAr.hqDashcamEnabled,
+            maxStorageGb = cfg.commaAr.hqDashcamMaxStorageGb,
+            segmentSeconds = cfg.commaAr.hqDashcamSegmentSeconds,
+        )
         refreshArModeAndLens()
 
         // 6. Resolve Theme (Manual or Astronomical Sunrise/Sunset)
@@ -3090,6 +3119,7 @@ class RadarEngineController(private val appContext: Context) {
                         visionIntervalMs = th.targetVisionIntervalMs,
                         ocrIntervalMs = th.targetOcrIntervalMs,
                         signOcrAllowed = th.signOcrAllowed,
+                        thermalTier = th.tier,
                     )
                 }
             }

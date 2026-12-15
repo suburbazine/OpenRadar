@@ -11,16 +11,21 @@ import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import com.openradar.core.engine.ar.ArCameraLens
+import com.openradar.core.engine.ar.CommaArCapabilities
 import com.openradar.core.engine.ar.CommaArCodec
 import com.openradar.core.engine.ar.CommaArConnectionStatus
+import com.openradar.core.engine.ar.CommaArHqHealth
 import com.openradar.core.engine.ar.CommaArLinkState
 import com.openradar.core.engine.ar.CommaArSettings
+import com.openradar.core.engine.ar.CommaArStreamPlan
+import com.openradar.core.engine.ar.CommaArStreamPlanner
 import com.openradar.core.engine.ar.CommaArTelemetry
 import com.openradar.core.engine.ar.CommaArVideoFrameHeader
 import com.openradar.core.engine.ar.PassingSignBurstDetector
 import com.openradar.core.engine.ar.PassingSignBurstTracker
 import com.openradar.core.engine.ar.SignBurstJob
 import com.openradar.core.engine.ar.SignOcrToneMapper
+import com.openradar.core.engine.ar.ThermalThrottleTier
 import com.openradar.core.engine.ar.VisionRoi
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -34,6 +39,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.intOrNull
@@ -79,6 +85,7 @@ class CommaArClient(
     private val onVisionSignOcrArgb: ((IntArray, Int, Int, SignOcrToneMapper.BrightSignCrop?, Long) -> Unit)? = null,
     private val onVisionSignBurstJob: ((SignBurstJob) -> Unit)? = null,
     private val onAssistAck: ((Long, String, Double) -> Unit)? = null,
+    private val onRawVideoPacket: ((CommaArVideoFrameHeader, ByteArray, Boolean) -> Unit)? = null,
 ) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -96,11 +103,20 @@ class CommaArClient(
         .writeTimeout(2500, TimeUnit.MILLISECONDS)
         .build()
 
-    // Dedicated single-thread executor serializes all MediaCodec & Surface mutations safely
+    // Dedicated single-thread executor serializes all primary MediaCodec & Surface mutations safely
     private val decoderExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "CommaArDecoder").apply {
             isDaemon = true
             priority = Thread.NORM_PRIORITY + 1
+        }
+    }
+
+    // Independent single-thread executor for secondary 4MP HQ headless Sign OCR / Vision decoding
+    // (completely decoupled from primary wide AR Surface rendering).
+    private val hqDecoderExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "CommaArHqDecoder").apply {
+            isDaemon = true
+            priority = Thread.NORM_PRIORITY
         }
     }
 
@@ -112,8 +128,30 @@ class CommaArClient(
     @Volatile private var desiredCamera: String = "wide"
     @Volatile private var lastKnownHost: String? = null
     @Volatile private var lastKnownWsPort: Int = 8091
+    @Volatile private var connectedHost: String? = null
     @Volatile private var activeWebSocket: WebSocket? = null
     @Volatile private var activeServerCamera: String? = null
+    @Volatile private var serverCapabilities: CommaArCapabilities = CommaArCapabilities()
+    @Volatile private var serverHqConnected: Boolean = false
+    @Volatile private var currentThermalTier: ThermalThrottleTier = ThermalThrottleTier.NOMINAL
+    @Volatile private var currentStreamPlan: CommaArStreamPlan = CommaArStreamPlan(
+        cams = listOf("wide"),
+        primary = "wide",
+        hqBitrateBps = CommaArStreamPlanner.DEFAULT_HQ_BITRATE_BPS,
+        hqFps = CommaArStreamPlanner.MAX_HQ_FPS,
+        hqActive = false,
+        hqCameraName = null,
+    )
+    @Volatile private var primaryCamId: Int = CommaArVideoFrameHeader.CAM_WIDE
+    @Volatile private var activeServerStreams: List<String> = emptyList()
+    @Volatile private var activeServerHqBitrateBps: Int = 0
+    @Volatile private var activeServerHqFps: Int = 0
+    @Volatile private var secondaryHqSignOcrRunning: Boolean = false
+    private val streamSyncLock = Any()
+
+    /** True when the dedicated headless 4MP `narrow_hq` decoder is actively handling Sign OCR. */
+    val isSecondaryHqSignOcrActive: Boolean
+        get() = secondaryHqSignOcrRunning && currentStreamPlan.hqActive && currentStreamPlan.cams.size > 1
 
     private var connectionLoopJob: Job? = null
     private var pingLoopJob: Job? = null
@@ -135,10 +173,20 @@ class CommaArClient(
     @Volatile private var dynamicSignOcrIntervalMs: Long = SIGN_OCR_MIN_INTERVAL_MS
     @Volatile private var dynamicSignOcrAllowed: Boolean = true
 
-    fun updateThermalBudget(visionIntervalMs: Long, ocrIntervalMs: Long, signOcrAllowed: Boolean) {
+    fun updateThermalBudget(
+        visionIntervalMs: Long,
+        ocrIntervalMs: Long,
+        signOcrAllowed: Boolean,
+        thermalTier: ThermalThrottleTier = ThermalThrottleTier.NOMINAL,
+    ) {
         dynamicVisionIntervalMs = visionIntervalMs.coerceIn(150L, 2_000L)
         dynamicSignOcrIntervalMs = ocrIntervalMs.coerceIn(300L, 6_000L)
         dynamicSignOcrAllowed = signOcrAllowed
+        val tierChanged = currentThermalTier != thermalTier
+        currentThermalTier = thermalTier
+        if (tierChanged && wsConnected.get()) {
+            syncStreamsWithServer(forceResend = false)
+        }
     }
 
     private var lastVisionEmitMs: Long = 0L
@@ -168,6 +216,27 @@ class CommaArClient(
     @Volatile private var hevcUnsupportedOnDevice: Boolean = false
     @Volatile private var lastRecoveryKeyframeReqMs: Long = 0L
 
+    // Secondary 4MP HQ headless decoder state (ONLY accessed on hqDecoderExecutor!)
+    private var hqMediaCodec: MediaCodec? = null
+    private var hqConfiguredMime: String? = null
+    private var hqConfiguredWidth: Int = 0
+    private var hqConfiguredHeight: Int = 0
+    private var hqAwaitingKeyframe: Boolean = true
+    private var hqFpsWindowStartMs: Long = 0L
+    private var hqFpsFrameCount: Int = 0
+    private var hqCurrentFps: Float = 0f
+    private var hqLastSignProbeEmitMs: Long = 0L
+    private var hqLastSignOcrEmitMs: Long = 0L
+    private var hqLastNightBlindOcrMs: Long = 0L
+    private var hqSignOcrSlotIndex: Int = 0
+    private var hqLastSignToneLogMs: Long = 0L
+    private var hqLastRecoveryKeyframeReqMs: Long = 0L
+    private var hqLoggedNullOutputImage: Boolean = false
+    private val hqSignOcrScratch: IntArray = IntArray(SIGN_OCR_MAX_W * SIGN_OCR_MAX_H)
+    private val hqSignRawLumaScratch: ByteArray = ByteArray(SIGN_OCR_MAX_W * SIGN_OCR_MAX_H)
+    private val hqSignLumaHistScratch: IntArray = IntArray(256)
+    private val hqSignBurstTracker = PassingSignBurstTracker()
+
     fun configure(settings: CommaArSettings, shouldRun: Boolean) {
         val prev = currentSettings
         currentSettings = settings
@@ -177,6 +246,12 @@ class CommaArClient(
             prev.wsPort != settings.wsPort ||
             prev.discoveryPort != settings.discoveryPort ||
             prev.autoDiscover != settings.autoDiscover
+        val streamParamsChanged = prev.hqDualStreamVisionEnabled != settings.hqDualStreamVisionEnabled ||
+            prev.hqDashcamEnabled != settings.hqDashcamEnabled ||
+            prev.hqBitrateMbps != settings.hqBitrateMbps ||
+            prev.hqFps != settings.hqFps ||
+            prev.allowHqOverNonLan != settings.allowHqOverNonLan ||
+            prev.tboxVisionEnabled != settings.tboxVisionEnabled
 
         if (!targetActive) {
             stop()
@@ -187,6 +262,8 @@ class CommaArClient(
             start()
         } else if (connectionParamsChanged) {
             reconnectNow()
+        } else if (streamParamsChanged && wsConnected.get()) {
+            syncStreamsWithServer(forceResend = false)
         }
     }
 
@@ -209,6 +286,11 @@ class CommaArClient(
         pingLoopJob = null
         wsConnected.set(false)
         activeServerCamera = null
+        activeServerStreams = emptyList()
+        activeServerHqBitrateBps = 0
+        activeServerHqFps = 0
+        connectedHost = null
+        secondaryHqSignOcrRunning = false
         runCatching { activeWebSocket?.close(1000, "Client stopped") }
         activeWebSocket = null
 
@@ -217,6 +299,12 @@ class CommaArClient(
             fpsFrameCount = 0
             currentFps = 0f
             lastDecodedFrameId = 0L
+        }
+        hqDecoderExecutor.execute {
+            releaseHqCodecLocked()
+            hqFpsFrameCount = 0
+            hqCurrentFps = 0f
+            secondaryHqSignOcrRunning = false
         }
 
         synchronized(telemetryLock) {
@@ -246,14 +334,16 @@ class CommaArClient(
     }
 
     /**
-     * Switches the active Comma camera stream (`"wide"`, `"narrow"`, or `"qcam"`).
-     * Sends `set_camera` immediately over the active WebSocket; the server bursts the cached
-     * IDR GOP for <50 ms lens switching.
+     * Switches the active primary Comma camera stream (`"wide"`, `"narrow"`, `"qcam"`, `"narrow_hq"`, or `"wide_hq"`).
+     * Automatically reconciles multi-stream subscriptions (`set_streams`) on 4MP-capable bridges or
+     * falls back cleanly to legacy `set_camera` on older bridges.
      */
     fun setCamera(cameraName: String, userRequested: Boolean = false) {
         val normalized = when (cameraName.trim().lowercase()) {
             "narrow", "road", "fcam" -> "narrow"
             "qcam" -> "qcam"
+            "narrow_hq" -> "narrow_hq"
+            "wide_hq" -> "wide_hq"
             else -> "wide"
         }
         if (userRequested) {
@@ -265,21 +355,106 @@ class CommaArClient(
         val effective = if (hevcUnsupportedOnDevice && normalized != "qcam") "qcam" else normalized
         desiredCamera = effective
 
-        val ws = activeWebSocket
         val forceResend = userRequested && (mediaCodec == null || awaitingKeyframe)
-        if (ws != null && wsConnected.get() && (activeServerCamera != effective || forceResend)) {
-            activeServerCamera = effective
-            val sent = runCatching {
-                ws.send("""{"cmd":"set_camera","cam":"$effective"}""")
-            }.getOrDefault(false)
-            if (sent) {
-                decoderExecutor.execute {
-                    awaitingKeyframe = true
-                }
-                _state.update { it.copy(activeCamera = effective) }
-            }
+        if (wsConnected.get()) {
+            syncStreamsWithServer(forceResend = forceResend)
         } else {
             _state.update { it.copy(activeCamera = effective) }
+        }
+    }
+
+    /** Sends `{"cmd":"request_keyframe","cam":"<cam>"}` on 4MP-capable bridges (or `set_camera` fallback). */
+    fun requestKeyframe(cameraName: String) {
+        val ws = activeWebSocket ?: return
+        if (!wsConnected.get()) return
+        if (serverCapabilities.multiStream || serverCapabilities.hq4mp) {
+            runCatching { ws.send("""{"cmd":"request_keyframe","cam":"$cameraName"}""") }
+        } else {
+            runCatching { ws.send("""{"cmd":"set_camera","cam":"$cameraName"}""") }
+        }
+    }
+
+    private fun computeStreamPlan(hostOverride: String? = null, commaOnroadOverride: Boolean? = null): CommaArStreamPlan =
+        CommaArStreamPlanner.plan(
+            settings = currentSettings,
+            primaryCameraName = desiredCamera,
+            capabilities = serverCapabilities,
+            hqConnected = serverHqConnected,
+            host = hostOverride ?: connectedHost ?: lastKnownHost,
+            thermalTier = currentThermalTier,
+            hevcUnsupported = hevcUnsupportedOnDevice,
+            commaOnroad = commaOnroadOverride ?: (latestTelemetry?.started != false),
+        )
+
+    private fun syncStreamsWithServer(forceResend: Boolean = false) = synchronized(streamSyncLock) {
+        val ws = activeWebSocket ?: return
+        if (!wsConnected.get()) return
+        val plan = computeStreamPlan()
+        currentStreamPlan = plan
+        primaryCamId = CommaArVideoFrameHeader.camIdForName(plan.primary)
+            .takeIf { it >= 0 } ?: CommaArVideoFrameHeader.CAM_WIDE
+
+        if (!plan.hqActive || plan.cams.size <= 1) {
+            hqDecoderExecutor.execute {
+                releaseHqCodecLocked()
+                hqCurrentFps = 0f
+                secondaryHqSignOcrRunning = false
+            }
+        }
+
+        val useMultiStreamCmd = serverCapabilities.multiStream
+        val streamsChanged = forceResend ||
+            activeServerStreams != plan.cams ||
+            activeServerCamera != plan.primary
+        val hqConfigChanged = plan.hqActive &&
+            (activeServerHqBitrateBps != plan.hqBitrateBps || activeServerHqFps != plan.hqFps)
+
+        if (useMultiStreamCmd) {
+            if (streamsChanged) {
+                val camsJson = plan.cams.joinToString(prefix = "[", postfix = "]") { "\"$it\"" }
+                val cmd = """{"cmd":"set_streams","cams":$camsJson,"primary":"${plan.primary}","hqBitrateBps":${plan.hqBitrateBps},"hqFps":${plan.hqFps}}"""
+                val sent = runCatching { ws.send(cmd) }.getOrDefault(false)
+                if (sent) {
+                    val primaryChanged = activeServerCamera != plan.primary
+                    activeServerStreams = plan.cams
+                    activeServerCamera = plan.primary
+                    activeServerHqBitrateBps = plan.hqBitrateBps
+                    activeServerHqFps = plan.hqFps
+                    if (primaryChanged || forceResend) {
+                        decoderExecutor.execute { awaitingKeyframe = true }
+                    }
+                    Log.i(TAG, "set_streams -> cams=${plan.cams} primary=${plan.primary} hq=${plan.hqBitrateBps / 1_000_000}Mbps@${plan.hqFps}fps")
+                }
+            } else if (hqConfigChanged) {
+                val cmd = """{"cmd":"set_hq_config","bitrateBps":${plan.hqBitrateBps},"fps":${plan.hqFps}}"""
+                val sent = runCatching { ws.send(cmd) }.getOrDefault(false)
+                if (sent) {
+                    activeServerHqBitrateBps = plan.hqBitrateBps
+                    activeServerHqFps = plan.hqFps
+                    Log.i(TAG, "set_hq_config -> ${plan.hqBitrateBps / 1_000_000}Mbps @ ${plan.hqFps}fps")
+                }
+            }
+        } else if (streamsChanged) {
+            val sent = runCatching { ws.send("""{"cmd":"set_camera","cam":"${plan.primary}"}""") }.getOrDefault(false)
+            if (sent) {
+                activeServerStreams = listOf(plan.primary)
+                activeServerCamera = plan.primary
+                decoderExecutor.execute { awaitingKeyframe = true }
+            }
+        }
+
+        _state.update {
+            it.copy(
+                activeCamera = plan.primary,
+                activeStreams = plan.cams,
+                hqStreamActive = plan.hqActive,
+                hqStreamName = plan.hqCameraName,
+                hqBitrateBps = plan.hqBitrateBps,
+                hqTargetFps = plan.hqFps,
+                hqVideoFps = if (plan.hqActive) it.hqVideoFps else 0f,
+                hqVideoWidth = if (plan.hqActive) it.hqVideoWidth else 0,
+                hqVideoHeight = if (plan.hqActive) it.hqVideoHeight else 0,
+            )
         }
     }
 
@@ -303,10 +478,9 @@ class CommaArClient(
                 configuredHeadless = false
                 awaitingKeyframe = true
                 // Ask server to immediately burst cached IDR GOP so new Surface renders in <50 ms!
-                val ws = activeWebSocket
-                val cam = desiredCamera
-                if (ws != null && wsConnected.get()) {
-                    runCatching { ws.send("""{"cmd":"set_camera","cam":"$cam"}""") }
+                val cam = currentStreamPlan.primary
+                if (activeWebSocket != null && wsConnected.get()) {
+                    requestKeyframe(cam)
                 }
             }
         }
@@ -377,12 +551,17 @@ class CommaArClient(
                     val camsObj = obj?.get("cameras") as? JsonObject
                     val wideReady = (camsObj?.get("wide") as? JsonObject)
                         ?.get("hasKeyframe")?.jsonPrimitive?.booleanOrNull == true
+                    val capsObj = obj?.get("capabilities") as? JsonObject
+                    val hqObj = obj?.get("hq") as? JsonObject
+                    val hqCap = capsObj?.get("hq4mp")?.jsonPrimitive?.booleanOrNull == true
+                    val hqConn = hqObj?.get("connected")?.jsonPrimitive?.booleanOrNull == true
                     val modeTxt = if (started) {
                         if (wideReady) "Onroad · HEVC IDR ready" else "Onroad · Warming cameras"
                     } else {
                         "Parked (Idle)"
                     }
-                    "OK ($host:$port · ${rttMs} ms) · $modeTxt · $clients client(s)"
+                    val hqTxt = if (hqCap && hqConn) " · 4MP HQ ready" else ""
+                    "OK ($host:$port · ${rttMs} ms) · $modeTxt$hqTxt · $clients client(s)"
                 }
             }
         }
@@ -442,10 +621,23 @@ class CommaArClient(
                     continue
                 }
 
+                // 1b. Probe GET /health for 4MP HQ capability & live encoder status before connecting
+                probeHealthCapabilities(targetHost, targetPort)
+
                 // 2. Open WebSocket & hold until closed/errored
                 val gen = wsGeneration.incrementAndGet()
-                val cam = desiredCamera
-                val url = "ws://$targetHost:$targetPort/ar?cam=$cam"
+                val initialPlan = computeStreamPlan(hostOverride = targetHost, commaOnroadOverride = true)
+                currentStreamPlan = initialPlan
+                primaryCamId = CommaArVideoFrameHeader.camIdForName(initialPlan.primary)
+                    .takeIf { it >= 0 } ?: CommaArVideoFrameHeader.CAM_WIDE
+                val cam = initialPlan.primary
+                val url = if (serverCapabilities.multiStream && (initialPlan.cams.size > 1 || initialPlan.hqActive)) {
+                    val camsParam = initialPlan.cams.joinToString(",")
+                    "ws://$targetHost:$targetPort/ar?cams=$camsParam&cam=${initialPlan.primary}" +
+                        "&hqBitrateBps=${initialPlan.hqBitrateBps}&hqFps=${initialPlan.hqFps}"
+                } else {
+                    "ws://$targetHost:$targetPort/ar?cam=$cam"
+                }
                 _state.update {
                     it.copy(
                         status = if (consecutiveFailures == 0) {
@@ -455,6 +647,13 @@ class CommaArClient(
                         },
                         host = targetHost,
                         activeCamera = cam,
+                        capabilities = serverCapabilities,
+                        hqConnected = serverHqConnected,
+                        activeStreams = initialPlan.cams,
+                        hqStreamActive = initialPlan.hqActive,
+                        hqStreamName = initialPlan.hqCameraName,
+                        hqBitrateBps = initialPlan.hqBitrateBps,
+                        hqTargetFps = initialPlan.hqFps,
                     )
                 }
 
@@ -469,7 +668,11 @@ class CommaArClient(
                         }
                         openedSuccessfully = true
                         wsConnected.set(true)
-                        activeServerCamera = cam
+                        connectedHost = targetHost
+                        activeServerCamera = initialPlan.primary
+                        activeServerStreams = initialPlan.cams
+                        activeServerHqBitrateBps = initialPlan.hqBitrateBps
+                        activeServerHqFps = initialPlan.hqFps
                         lastKnownHost = targetHost
                         lastKnownWsPort = targetPort
                         backoffMs = 1_000L
@@ -479,17 +682,17 @@ class CommaArClient(
                             it.copy(
                                 status = CommaArConnectionStatus.CONNECTED_IDLE,
                                 host = targetHost,
-                                activeCamera = cam,
+                                activeCamera = initialPlan.primary,
+                                activeStreams = initialPlan.cams,
+                                hqStreamActive = initialPlan.hqActive,
+                                hqStreamName = initialPlan.hqCameraName,
                                 lastError = null,
                             )
                         }
                         startPingLoop(gen, webSocket)
 
-                        // Sync desired camera immediately if it changed while connecting
-                        val latestDesired = desiredCamera
-                        if (latestDesired != cam) {
-                            setCamera(latestDesired)
-                        }
+                        // Sync desired camera/streams immediately if settings changed while connecting
+                        syncStreamsWithServer(forceResend = false)
                     }
 
                     override fun onMessage(webSocket: WebSocket, text: String) {
@@ -511,6 +714,10 @@ class CommaArClient(
                             wsConnected.set(false)
                             activeWebSocket = null
                             activeServerCamera = null
+                            activeServerStreams = emptyList()
+                            connectedHost = null
+                            secondaryHqSignOcrRunning = false
+                            hqDecoderExecutor.execute { releaseHqCodecLocked() }
                             onConnectionLost?.invoke()
                         }
                         closedSignal.set(true)
@@ -521,11 +728,17 @@ class CommaArClient(
                             wsConnected.set(false)
                             activeWebSocket = null
                             activeServerCamera = null
+                            activeServerStreams = emptyList()
+                            connectedHost = null
+                            secondaryHqSignOcrRunning = false
+                            hqDecoderExecutor.execute { releaseHqCodecLocked() }
                             onConnectionLost?.invoke()
                             _state.update {
                                 it.copy(
                                     status = CommaArConnectionStatus.RECONNECTING,
                                     videoFps = 0f,
+                                    hqVideoFps = 0f,
+                                    hqStreamActive = false,
                                     lastError = t.message ?: "Connection lost",
                                 )
                             }
@@ -583,7 +796,56 @@ class CommaArClient(
             "camera_switched" -> {
                 val newCam = root["cam"]?.jsonPrimitive?.content ?: return
                 activeServerCamera = newCam
-                _state.update { it.copy(activeCamera = newCam) }
+                activeServerStreams = listOf(newCam)
+                primaryCamId = CommaArVideoFrameHeader.camIdForName(newCam)
+                    .takeIf { it >= 0 } ?: primaryCamId
+                _state.update {
+                    it.copy(
+                        activeCamera = newCam,
+                        activeStreams = listOf(newCam),
+                        hqStreamActive = newCam == "narrow_hq" || newCam == "wide_hq",
+                        hqStreamName = newCam.takeIf { c -> c == "narrow_hq" || c == "wide_hq" },
+                    )
+                }
+            }
+
+            "streams_updated" -> {
+                val cams = (root["cams"] as? JsonArray)
+                    ?.mapNotNull { it.jsonPrimitive.content.takeIf { s -> s.isNotBlank() } }
+                    .orEmpty()
+                val primary = root["primary"]?.jsonPrimitive?.content ?: cams.firstOrNull() ?: return
+                val bps = root["hqBitrateBps"]?.jsonPrimitive?.intOrNull ?: activeServerHqBitrateBps
+                val fps = root["hqFps"]?.jsonPrimitive?.intOrNull ?: activeServerHqFps
+                activeServerStreams = cams
+                activeServerCamera = primary
+                activeServerHqBitrateBps = bps
+                activeServerHqFps = fps
+                primaryCamId = CommaArVideoFrameHeader.camIdForName(primary)
+                    .takeIf { it >= 0 } ?: primaryCamId
+                val hqCam = cams.firstOrNull { it == "narrow_hq" || it == "wide_hq" }
+                _state.update {
+                    it.copy(
+                        activeCamera = primary,
+                        activeStreams = cams,
+                        hqStreamActive = hqCam != null,
+                        hqStreamName = hqCam,
+                        hqBitrateBps = if (bps > 0) bps else it.hqBitrateBps,
+                        hqTargetFps = if (fps > 0) fps else it.hqTargetFps,
+                    )
+                }
+            }
+
+            "hq_config_updated" -> {
+                val bps = root["bitrateBps"]?.jsonPrimitive?.intOrNull
+                val fps = root["fps"]?.jsonPrimitive?.intOrNull
+                if (bps != null) activeServerHqBitrateBps = bps
+                if (fps != null) activeServerHqFps = fps
+                _state.update {
+                    it.copy(
+                        hqBitrateBps = bps ?: it.hqBitrateBps,
+                        hqTargetFps = fps ?: it.hqTargetFps,
+                    )
+                }
             }
 
             "tbox_assist_ack" -> {
@@ -596,12 +858,17 @@ class CommaArClient(
             "telemetry" -> {
                 val telem = CommaArCodec.parseTelemetry(text).getOrNull() ?: return
                 val nowMs = System.currentTimeMillis()
+                val prevStarted = latestTelemetry?.started
                 synchronized(telemetryLock) {
                     if (telemetryRing.size >= TELEMETRY_RING_CAPACITY) {
                         telemetryRing.removeFirst()
                     }
                     telemetryRing.addLast(telem)
                     latestTelemetry = telem
+                }
+                if (prevStarted != null && prevStarted != telem.started && serverCapabilities.multiStream) {
+                    // Release 4MP HQ session cleanly when going offroad; re-subscribe automatically when onroad!
+                    syncStreamsWithServer(forceResend = false)
                 }
                 onTelemetrySample?.invoke(telem, nowMs)
                 _state.update { prev ->
@@ -626,8 +893,19 @@ class CommaArClient(
         val (hdr, payload) = parsed
         if (payload.isEmpty()) return
 
-        decoderExecutor.execute {
-            decodeVideoPacketLocked(hdr, payload)
+        // Zero-reencode raw CARV tap for 4MP HEVC ring dashcam muxer
+        onRawVideoPacket?.invoke(hdr, payload, !currentStreamPlan.hqActive)
+
+        // Demux strictly by cam_id into independent decoder executors (primary display vs secondary 4MP HQ)
+        val isPrimaryStream = hdr.camId == primaryCamId || currentStreamPlan.cams.size <= 1
+        if (isPrimaryStream) {
+            decoderExecutor.execute {
+                decodeVideoPacketLocked(hdr, payload)
+            }
+        } else if (hdr.isHqStream) {
+            hqDecoderExecutor.execute {
+                decodeSecondaryHqPacketLocked(hdr, payload)
+            }
         }
     }
 
@@ -735,6 +1013,7 @@ class CommaArClient(
                             val wantSignProbe = (onVisionSignOcrArgb != null || onVisionSignBurstJob != null) &&
                                 currentSettings.visionSpeedSignOcrEnabled &&
                                 dynamicSignOcrAllowed &&
+                                !isSecondaryHqSignOcrActive &&
                                 (nowMs - lastSignProbeEmitMs) >= SIGN_PROBE_MIN_INTERVAL_MS
                             if (wantVision || wantStrobe || wantSignProbe) {
                                 val outImg = runCatching { codec.getOutputImage(outIdx) }.getOrNull()
@@ -846,7 +1125,416 @@ class CommaArClient(
             val ws = activeWebSocket
             if (ws != null && wsConnected.get() && (nowElapsed - lastRecoveryKeyframeReqMs) >= 1_500L) {
                 lastRecoveryKeyframeReqMs = nowElapsed
-                runCatching { ws.send("""{"cmd":"set_camera","cam":"$desiredCamera"}""") }
+                requestKeyframe(currentStreamPlan.primary)
+            }
+        }
+    }
+
+    /**
+     * Independent headless 4MP (`2688×1520` HEVC, `focalPx = 2283.0`) telephoto decoder for
+     * secondary `narrow_hq` streams running alongside the primary `wide` AR display.
+     * Feeds full 1:1 native telephoto crops straight into Sign OCR & Passing-Sign Burst tracking
+     * with zero TextureView GPU readback and zero interference with `wide` AR rendering.
+     */
+    private fun decodeSecondaryHqPacketLocked(hdr: CommaArVideoFrameHeader, payload: ByteArray) {
+        val nowMs = SystemClock.elapsedRealtime()
+        if (hqFpsWindowStartMs == 0L) hqFpsWindowStartMs = nowMs
+        hqFpsFrameCount++
+        val elapsedMs = nowMs - hqFpsWindowStartMs
+        if (elapsedMs >= 1_000L) {
+            hqCurrentFps = (hqFpsFrameCount * 1000f) / elapsedMs.toFloat()
+            hqFpsFrameCount = 0
+            hqFpsWindowStartMs = nowMs
+            _state.update {
+                it.copy(
+                    hqStreamActive = true,
+                    hqStreamName = hdr.camName,
+                    hqVideoWidth = hdr.width,
+                    hqVideoHeight = hdr.height,
+                    hqVideoFps = hqCurrentFps,
+                )
+            }
+        }
+
+        // Only run secondary 4MP decode when Sign OCR is enabled & thermal headroom allows;
+        // zero-reencode Dashcam recording still runs above even if decode is paused under THROTTLED!
+        val wantHqDecode = currentSettings.tboxVisionEnabled &&
+            currentSettings.hqDualStreamVisionEnabled &&
+            currentSettings.visionSpeedSignOcrEnabled &&
+            dynamicSignOcrAllowed &&
+            (onVisionSignOcrArgb != null || onVisionSignBurstJob != null) &&
+            latestTelemetry?.started == true &&
+            currentThermalTier != ThermalThrottleTier.THROTTLED &&
+            currentThermalTier != ThermalThrottleTier.CRITICAL
+
+        if (!wantHqDecode) {
+            if (hqMediaCodec != null) {
+                releaseHqCodecLocked()
+            }
+            secondaryHqSignOcrRunning = false
+            return
+        }
+
+        val mime = when (hdr.codec) {
+            CommaArVideoFrameHeader.CODEC_HEVC -> MediaFormat.MIMETYPE_VIDEO_HEVC
+            CommaArVideoFrameHeader.CODEC_H264 -> MediaFormat.MIMETYPE_VIDEO_AVC
+            else -> return
+        }
+
+        val needsReconfigure = hqMediaCodec == null ||
+            hqConfiguredMime != mime ||
+            hqConfiguredWidth != hdr.width ||
+            hqConfiguredHeight != hdr.height
+
+        if (needsReconfigure) {
+            if (!hdr.isKeyframe) {
+                hqAwaitingKeyframe = true
+                return
+            }
+            if (!reconfigureHqCodecLocked(mime, hdr.width, hdr.height)) {
+                return
+            }
+            hqAwaitingKeyframe = false
+        } else if (hqAwaitingKeyframe) {
+            if (!hdr.isKeyframe) return
+            hqAwaitingKeyframe = false
+        }
+
+        val codec = hqMediaCodec ?: return
+        try {
+            val inIdx = codec.dequeueInputBuffer(INPUT_DEQUEUE_TIMEOUT_US)
+            if (inIdx >= 0) {
+                val inputBuf = codec.getInputBuffer(inIdx)
+                if (inputBuf != null) {
+                    inputBuf.clear()
+                    if (payload.size <= inputBuf.capacity()) {
+                        inputBuf.put(payload)
+                        val ptsUs = if (hdr.timestampEofNs > 0L) {
+                            (hdr.timestampEofNs / 1_000L) and 0x7FFFFFFFFFFFFFFFL
+                        } else {
+                            SystemClock.elapsedRealtimeNanos() / 1_000L
+                        }
+                        val flags = if (hdr.isKeyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                        codec.queueInputBuffer(inIdx, 0, payload.size, ptsUs, flags)
+                    } else {
+                        Log.w(TAG, "HQ IDR payload (${payload.size}B) exceeded MediaCodec input capacity (${inputBuf.capacity()}B)")
+                        codec.queueInputBuffer(inIdx, 0, 0, 0L, 0)
+                    }
+                }
+            }
+
+            val info = MediaCodec.BufferInfo()
+            while (true) {
+                val outIdx = codec.dequeueOutputBuffer(info, 0L)
+                when {
+                    outIdx >= 0 -> {
+                        secondaryHqSignOcrRunning = true
+                        val wantSignProbe = (nowMs - hqLastSignProbeEmitMs) >= SIGN_PROBE_MIN_INTERVAL_MS
+                        if (wantSignProbe) {
+                            val outImg = runCatching { codec.getOutputImage(outIdx) }.getOrNull()
+                            if (outImg != null) {
+                                val wallNow = System.currentTimeMillis()
+                                try {
+                                    hqLastSignProbeEmitMs = nowMs
+                                    val slot = hqSignOcrSlotIndex++
+                                    val scanLeft = !hqSignBurstTracker.isBurstActive && (slot % 10) >= 8
+                                    val frame = extractHqTelephotoSignOcrLuma(outImg, scanLeft, slot, nowMs, wallNow)
+                                    if (frame != null) {
+                                        frame.burstJob?.let { onVisionSignBurstJob?.invoke(it) }
+                                        if (frame.emitLiveOcr) {
+                                            hqLastSignOcrEmitMs = nowMs
+                                            onVisionSignOcrArgb?.invoke(
+                                                hqSignOcrScratch,
+                                                frame.width,
+                                                frame.height,
+                                                frame.brightCrop,
+                                                wallNow,
+                                            )
+                                        }
+                                    }
+                                } finally {
+                                    runCatching { outImg.close() }
+                                }
+                            } else if (!hqLoggedNullOutputImage) {
+                                hqLoggedNullOutputImage = true
+                                Log.w(TAG, "HQ MediaCodec getOutputImage returned null for ${hdr.codecName} ${hdr.width}x${hdr.height}")
+                            }
+                        }
+                        codec.releaseOutputBuffer(outIdx, false)
+                    }
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> Unit
+                    else -> break
+                }
+            }
+        } catch (err: Exception) {
+            Log.w(TAG, "HQ MediaCodec decode error (${hdr.codecName} ${hdr.width}x${hdr.height}): ${err.message}")
+            releaseHqCodecLocked()
+            hqAwaitingKeyframe = true
+            secondaryHqSignOcrRunning = false
+            val nowElapsed = SystemClock.elapsedRealtime()
+            if (wsConnected.get() && (nowElapsed - hqLastRecoveryKeyframeReqMs) >= 2_000L) {
+                hqLastRecoveryKeyframeReqMs = nowElapsed
+                requestKeyframe(hdr.camName)
+            }
+        }
+    }
+
+    /**
+     * Extracts a 1:1 native 4MP (`2688×1520` telephoto, `focalPx=2283`) Y-luma crop of the road
+     * shoulder (`step=1`, ~5.4× linear / ~29× pixel-area zoom vs wide!) for PassingSignBurstTracker
+     * and daylight/night Sign OCR.
+     */
+    private fun extractHqTelephotoSignOcrLuma(
+        image: Image,
+        scanLeftSide: Boolean,
+        slotIndex: Int,
+        nowMs: Long,
+        wallNowMs: Long,
+    ): NativeSignOcrFrame? {
+        val planes = image.planes
+        if (planes.isEmpty()) return null
+        val crop = image.cropRect
+        val cropLeft = crop.left.coerceAtLeast(0)
+        val cropTop = crop.top.coerceAtLeast(0)
+        val srcW = crop.width().takeIf { it > 0 } ?: image.width
+        val srcH = crop.height().takeIf { it > 0 } ?: image.height
+        if (srcW < 64 || srcH < 64) return null
+
+        // On 8 mm telephoto (narrow_hq 2688x1520), roadside signs sit squarely in the outer 50% horizontally
+        // and middle 48% vertically -> ~1370x729 native pixels (fits inside 1408x768 at step=1!).
+        val xFrac0 = if (scanLeftSide) 0.01f else 0.48f
+        val xFrac1 = if (scanLeftSide) 0.52f else 0.99f
+        val yFrac0 = 0.18f
+        val yFrac1 = 0.66f
+
+        val rx0 = cropLeft + (srcW * xFrac0).toInt().coerceIn(0, srcW - 2)
+        val rx1 = cropLeft + (srcW * xFrac1).toInt().coerceIn(rx0 - cropLeft + 16, srcW)
+        val ry0 = cropTop + (srcH * yFrac0).toInt().coerceIn(0, srcH - 2)
+        val ry1 = cropTop + (srcH * yFrac1).toInt().coerceIn(ry0 - cropTop + 16, srcH)
+
+        val rawW = (rx1 - rx0).coerceAtLeast(16)
+        val rawH = (ry1 - ry0).coerceAtLeast(16)
+        val step = if (rawW > SIGN_OCR_MAX_W || rawH > SIGN_OCR_MAX_H) 2 else 1
+        val dstW = (rawW / step).coerceIn(16, SIGN_OCR_MAX_W)
+        val dstH = (rawH / step).coerceIn(16, SIGN_OCR_MAX_H)
+        if (hqSignOcrScratch.size < dstW * dstH) return null
+
+        val yPlane = planes[0]
+        val yBuf = yPlane.buffer
+        val yOffset = yBuf.position()
+        val yRowStride = yPlane.rowStride
+        val yPixStride = yPlane.pixelStride
+        val yLimit = yBuf.limit()
+
+        hqSignLumaHistScratch.fill(0)
+        var sum = 0L
+        var count = 0
+        var maxY = 0
+        var probeY = 0
+        while (probeY < dstH) {
+            val sy = ry0 + probeY * step
+            val rowBase = yOffset + sy * yRowStride
+            var probeX = 0
+            while (probeX < dstW) {
+                val sx = rx0 + probeX * step
+                val pos = rowBase + sx * yPixStride
+                if (pos < yLimit) {
+                    val luma = yBuf.get(pos).toInt() and 0xFF
+                    hqSignLumaHistScratch[luma]++
+                    sum += luma
+                    if (luma > maxY) maxY = luma
+                    count++
+                }
+                probeX += 16
+            }
+            probeY += 16
+        }
+        val stats = SignOcrToneMapper.finalizeHistogram(hqSignLumaHistScratch, sum, count, maxY)
+        val mode = SignOcrToneMapper.selectMode(stats, slotIndex)
+        val lut = SignOcrToneMapper.lutFor(mode)
+
+        var burstJob: SignBurstJob? = null
+        val wantLiveOcr: Boolean
+
+        if (stats.isNightScene) {
+            var lumaIdx = 0
+            for (dy in 0 until dstH) {
+                val sy = ry0 + dy * step
+                val rowBase = yOffset + sy * yRowStride
+                for (dx in 0 until dstW) {
+                    val sx = rx0 + dx * step
+                    val pos = rowBase + sx * yPixStride
+                    hqSignRawLumaScratch[lumaIdx++] = if (pos < yLimit) yBuf.get(pos) else 0
+                }
+            }
+            val uvChromaCheck: ((Int, Int) -> Boolean)? = if (planes.size >= 3) {
+                val uPlane = planes[1]
+                val vPlane = planes[2]
+                val uBuf = uPlane.buffer
+                val vBuf = vPlane.buffer
+                val uOff = uBuf.position()
+                val vOff = vBuf.position()
+                val uRowStride = uPlane.rowStride
+                val vRowStride = vPlane.rowStride
+                val uPixStride = uPlane.pixelStride
+                val vPixStride = vPlane.pixelStride
+                val uLim = uBuf.limit()
+                val vLim = vBuf.limit()
+                val checker: (Int, Int) -> Boolean = { roiX, roiY ->
+                    val sy = ry0 + roiY * step
+                    val sx = rx0 + roiX * step
+                    val uPos = uOff + (sy ushr 1) * uRowStride + (sx ushr 1) * uPixStride
+                    val vPos = vOff + (sy ushr 1) * vRowStride + (sx ushr 1) * vPixStride
+                    if (uPos in 0 until uLim && vPos in 0 until vLim) {
+                        val u = (uBuf.get(uPos).toInt() and 0xFF) - 128
+                        val v = (vBuf.get(vPos).toInt() and 0xFF) - 128
+                        abs(u) <= 28 && abs(v) <= 28 && u >= -24
+                    } else {
+                        false
+                    }
+                }
+                checker
+            } else {
+                null
+            }
+            val cand = PassingSignBurstDetector.extractCandidateFromLuma(
+                roiLuma = hqSignRawLumaScratch,
+                width = dstW,
+                height = dstH,
+                stats = stats,
+                scanLeftSide = scanLeftSide,
+                nowMs = wallNowMs,
+                isNeutralWhiteChromaAt = uvChromaCheck,
+            )
+            burstJob = hqSignBurstTracker.update(cand, wallNowMs)
+            wantLiveOcr = !hqSignBurstTracker.isBurstActive &&
+                (nowMs - hqLastNightBlindOcrMs) >= NIGHT_BLIND_OCR_INTERVAL_MS
+            if (wantLiveOcr) {
+                hqLastNightBlindOcrMs = nowMs
+                for (i in 0 until (dstW * dstH)) {
+                    hqSignOcrScratch[i] = lut[hqSignRawLumaScratch[i].toInt() and 0xFF]
+                }
+            }
+        } else {
+            burstJob = hqSignBurstTracker.update(null, wallNowMs)
+            wantLiveOcr = (nowMs - hqLastSignOcrEmitMs) >= dynamicSignOcrIntervalMs
+            if (wantLiveOcr) {
+                var outIdx = 0
+                for (dy in 0 until dstH) {
+                    val sy = ry0 + dy * step
+                    val rowBase = yOffset + sy * yRowStride
+                    for (dx in 0 until dstW) {
+                        val sx = rx0 + dx * step
+                        val pos = rowBase + sx * yPixStride
+                        val luma = if (pos < yLimit) (yBuf.get(pos).toInt() and 0xFF) else 0
+                        hqSignOcrScratch[outIdx++] = lut[luma]
+                    }
+                }
+            }
+        }
+
+        val brightCrop = if (wantLiveOcr && stats.isNightScene) {
+            val rawThresh = maxOf(95, (stats.p95Luma + 35).coerceAtMost(175))
+            val mappedThresh = lut[rawThresh] and 0xFF
+            SignOcrToneMapper.findBrightSignCrop(
+                argb = hqSignOcrScratch,
+                width = dstW,
+                height = dstH,
+                stats = stats,
+                scanLeftSide = scanLeftSide,
+                overrideBrightThresh = mappedThresh,
+            )
+        } else {
+            null
+        }
+        if (hqLastSignToneLogMs == 0L || (nowMs - hqLastSignToneLogMs) >= 15_000L) {
+            hqLastSignToneLogMs = nowMs
+            val burstLabel = if (hqSignBurstTracker.isBurstActive) "CAPTURING" else "idle"
+            val cropLabel = brightCrop?.let { "${it.width}x${it.height}->2x" } ?: "full"
+            Log.i(
+                "SignOcrTone",
+                "mode=$mode mean=${stats.meanLuma} p95=${stats.p95Luma} max=${stats.maxLuma} " +
+                    "roi=${dstW}x${dstH} step=$step burst=$burstLabel crop=$cropLabel side=${if (scanLeftSide) "L" else "R"} src=narrow_hq_4mp",
+            )
+        }
+        return NativeSignOcrFrame(dstW, dstH, brightCrop, burstJob, wantLiveOcr)
+    }
+
+    private fun reconfigureHqCodecLocked(mime: String, width: Int, height: Int): Boolean {
+        releaseHqCodecLocked()
+        return try {
+            val codec = MediaCodec.createDecoderByType(mime)
+            val format = MediaFormat.createVideoFormat(mime, width, height)
+            format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(width * height, 4 * 1024 * 1024))
+            format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+            runCatching { format.setInteger(MediaFormat.KEY_PRIORITY, 1) }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                runCatching { format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1) }
+            }
+            codec.configure(format, null, null, 0)
+            codec.start()
+
+            hqMediaCodec = codec
+            hqConfiguredMime = mime
+            hqConfiguredWidth = width
+            hqConfiguredHeight = height
+            Log.i(TAG, "Secondary 4MP HQ decoder active ($mime ${width}x${height})")
+            true
+        } catch (err: Exception) {
+            Log.w(TAG, "Failed to configure HQ MediaCodec ($mime ${width}x${height}): ${err.message}")
+            releaseHqCodecLocked()
+            secondaryHqSignOcrRunning = false
+            false
+        }
+    }
+
+    private fun releaseHqCodecLocked() {
+        val codec = hqMediaCodec ?: return
+        hqMediaCodec = null
+        hqConfiguredMime = null
+        hqConfiguredWidth = 0
+        hqConfiguredHeight = 0
+        hqLoggedNullOutputImage = false
+        secondaryHqSignOcrRunning = false
+        runCatching { codec.stop() }
+        runCatching { codec.release() }
+    }
+
+    /**
+     * Queries `GET http://<host>:<port>/health` (fast 2.5 s timeout, non-fatal on legacy bridges)
+     * to detect `capabilities.hq4mp` and `hq.connected` before negotiating 4MP / multi-stream mode.
+     */
+    private fun probeHealthCapabilities(host: String, port: Int) {
+        runCatching {
+            val req = Request.Builder()
+                .url("http://$host:$port/health")
+                .get()
+                .build()
+            healthClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use
+                val body = resp.body?.string().orEmpty()
+                val root = CommaArCodec.json.parseToJsonElement(body).jsonObject
+                val capsObj = root["capabilities"] as? JsonObject
+                val caps = if (capsObj != null) {
+                    CommaArCapabilities(
+                        multiStream = capsObj["multiStream"]?.jsonPrimitive?.booleanOrNull == true,
+                        hq4mp = capsObj["hq4mp"]?.jsonPrimitive?.booleanOrNull == true,
+                        maxHqWidth = capsObj["maxHqWidth"]?.jsonPrimitive?.intOrNull ?: 2688,
+                        maxHqHeight = capsObj["maxHqHeight"]?.jsonPrimitive?.intOrNull ?: 1520,
+                        maxHqBitrateBps = capsObj["maxHqBitrateBps"]?.jsonPrimitive?.intOrNull ?: 25_000_000,
+                    )
+                } else {
+                    CommaArCapabilities()
+                }
+                val hqObj = root["hq"] as? JsonObject
+                val hqConnected = hqObj?.get("connected")?.jsonPrimitive?.booleanOrNull == true
+                serverCapabilities = caps
+                serverHqConnected = hqConnected
+                Log.i(
+                    TAG,
+                    "Health capabilities ($host:$port): multiStream=${caps.multiStream} " +
+                        "hq4mp=${caps.hq4mp} hqConnected=$hqConnected max=${caps.maxHqWidth}x${caps.maxHqHeight}",
+                )
             }
         }
     }
@@ -1129,7 +1817,7 @@ class CommaArClient(
         return try {
             val codec = MediaCodec.createDecoderByType(mime)
             val format = MediaFormat.createVideoFormat(mime, width, height)
-            format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(width * height, 512 * 1024))
+            format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(width * height, 4 * 1024 * 1024))
             if (surface == null) {
                 format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
             }
@@ -1242,11 +1930,19 @@ class CommaArClient(
 
                     val senderHost = packet.address?.hostAddress?.takeIf { it.isNotBlank() } ?: continue
                     val wsPort = beacon.wsPort.takeIf { it in 1..65535 } ?: currentSettings.wsPort
+                    if (beacon.capabilities.hq4mp || beacon.capabilities.multiStream) {
+                        serverCapabilities = beacon.capabilities
+                    }
                     _state.update {
                         it.copy(
                             host = senderHost,
                             dongleId = beacon.dongleId.ifBlank { it.dongleId },
                             carFingerprint = beacon.carFingerprint.ifBlank { it.carFingerprint },
+                            capabilities = if (beacon.capabilities.hq4mp || beacon.capabilities.multiStream) {
+                                beacon.capabilities
+                            } else {
+                                it.capabilities
+                            },
                         )
                     }
                     return senderHost to wsPort
@@ -1297,7 +1993,7 @@ class CommaArClient(
         private const val SIGN_OCR_MIN_INTERVAL_MS = 320L // ~3.1 Hz native-res highway sign OCR (daylight)
         private const val SIGN_PROBE_MIN_INTERVAL_MS = 150L // ~6.6 Hz lightweight passing-sign burst probe (<0.4 ms)
         private const val NIGHT_BLIND_OCR_INTERVAL_MS = 2_500L // Light night fallback when no sign burst is active
-        private const val SIGN_OCR_MAX_W = 800
-        private const val SIGN_OCR_MAX_H = 440
+        private const val SIGN_OCR_MAX_W = 1408
+        private const val SIGN_OCR_MAX_H = 768
     }
 }
