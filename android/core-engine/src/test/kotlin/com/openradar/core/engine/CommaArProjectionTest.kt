@@ -1366,6 +1366,20 @@ class CommaArProjectionTest {
             ),
         )
 
+        // Manual on-demand recording engages 4MP narrow_hq even when continuous dashcam & HQ vision are disabled!
+        val manualRecPlan = com.openradar.core.engine.ar.CommaArStreamPlanner.plan(
+            settings = CommaArSettings(hqDualStreamVisionEnabled = false, hqDashcamEnabled = false),
+            primaryCameraName = "wide",
+            capabilities = fullCaps,
+            hqConnected = true,
+            host = "192.168.1.117",
+            thermalTier = com.openradar.core.engine.ar.ThermalThrottleTier.NOMINAL,
+            commaOnroad = true,
+            manualRecording = true,
+        )
+        assertEquals(listOf("wide", "narrow_hq"), manualRecPlan.cams)
+        assertTrue("Manual record must activate 4MP HQ stream when eligible", manualRecPlan.hqActive)
+
         // 5. AnnexBCsdExtractor extracts HEVC VPS+SPS+PPS + detects IDR_W_RADL (NALU 19) for zero-reencode MP4 muxing
         val hevcIdrPayload = byteArrayOf(
             0, 0, 0, 1, 0x40, 0x01, 0x0C, 0x01, // NALU 32 (VPS)

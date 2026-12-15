@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.Campaign
 import androidx.compose.material.icons.filled.CarCrash
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.LightMode
@@ -46,6 +47,7 @@ import androidx.compose.material.icons.filled.Route
 import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Traffic
@@ -85,7 +87,9 @@ import com.openradar.app.voice.VoiceListenMode
 import com.openradar.app.voice.VoiceListenerState
 import com.openradar.core.data.sabre.SabrePluginState
 import com.openradar.core.data.update.UpdateState
+import com.openradar.core.engine.ar.ArCameraLens
 import com.openradar.core.engine.ar.CommaLeadAssistState
+import com.openradar.core.engine.ar.DashcamStatusState
 import com.openradar.core.engine.ar.LeadAssistAlert
 import com.openradar.core.engine.ar.LeadAssistAlertKind
 import com.openradar.core.engine.ar.LeadAssistSeverity
@@ -131,6 +135,13 @@ internal fun LeftControlRibbon(
     sabreState: SabrePluginState,
     voiceState: VoiceListenerState,
     compact: Boolean,
+    showArControls: Boolean = false,
+    arViewActive: Boolean = false,
+    configuredLens: ArCameraLens = ArCameraLens.AUTO,
+    activeCameraName: String = "wide",
+    dashcamState: DashcamStatusState = DashcamStatusState(),
+    onCycleArLens: (() -> Unit)? = null,
+    onToggleRecord: (() -> Unit)? = null,
     onOpenReport: () -> Unit,
     onTriggerVoice: () -> Unit,
     onToggleMute: () -> Unit,
@@ -143,11 +154,77 @@ internal fun LeftControlRibbon(
     val iconSize = if (compact) 17.dp else 18.dp
     val voiceAwaiting = voiceState.mode == VoiceListenMode.AWAITING_COMMAND
     val voiceStandby = voiceState.mode == VoiceListenMode.WAKE_STANDBY
+    val isRecording = dashcamState.recording || dashcamState.manualRecording
 
     Column(
         modifier = modifier,
         verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 5.dp),
     ) {
+        if (showArControls && onCycleArLens != null) {
+            val (lensLine1, lensLine2) = when (configuredLens) {
+                ArCameraLens.AUTO -> "AUTO" to activeCameraName.take(1).uppercase(Locale.US)
+                ArCameraLens.WIDE -> "CAM" to "WIDE"
+                ArCameraLens.NARROW -> "CAM" to "NARR"
+                ArCameraLens.WIDE_HQ -> "4MP" to "W"
+                ArCameraLens.NARROW_HQ -> "4MP" to "N"
+                ArCameraLens.QCAM -> "CAM" to "QCAM"
+            }
+            SmallMapButton(
+                onClick = onCycleArLens,
+                highlight = arViewActive,
+                accent = AccentCyan,
+                sizeDp = btnSize,
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    Text(
+                        text = lensLine1,
+                        color = if (arViewActive) AccentCyan.copy(alpha = 0.80f) else TextMuted,
+                        fontSize = if (compact) 6.5.sp else 7.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        lineHeight = 7.sp,
+                        maxLines = 1,
+                    )
+                    Text(
+                        text = lensLine2,
+                        color = if (arViewActive) AccentCyan else TextPrimary,
+                        fontSize = if (compact) 9.sp else 9.5.sp,
+                        fontWeight = FontWeight.Black,
+                        fontFamily = FontFamily.Monospace,
+                        lineHeight = 10.sp,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+        if (showArControls && onToggleRecord != null) {
+            SmallMapButton(
+                onClick = onToggleRecord,
+                highlight = isRecording,
+                accent = AccentRed,
+                sizeDp = btnSize,
+                badgeDotColor = if (isRecording) AccentRed else null,
+            ) {
+                if (isRecording) {
+                    Icon(
+                        imageVector = Icons.Default.Stop,
+                        contentDescription = "Stop Recording",
+                        tint = AccentRed,
+                        modifier = Modifier.size(iconSize),
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Default.FiberManualRecord,
+                        contentDescription = "Start Recording",
+                        tint = AccentRed.copy(alpha = 0.90f),
+                        modifier = Modifier.size(if (compact) 15.dp else 16.dp),
+                    )
+                }
+            }
+        }
         if (sabreEnabled) {
             SmallMapButton(
                 onClick = onOpenReport,

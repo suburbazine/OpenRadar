@@ -43,9 +43,15 @@ class CommaDashcamRecorder(
     private val _state = MutableStateFlow(DashcamStatusState())
     val state: StateFlow<DashcamStatusState> = _state.asStateFlow()
 
-    @Volatile private var enabled: Boolean = false
+    @Volatile private var loopEnabled: Boolean = false
+    @Volatile private var manualActive: Boolean = false
     @Volatile private var maxStorageBytes: Long = 4L * 1024L * 1024L * 1024L
     @Volatile private var segmentDurationMs: Long = 60_000L
+
+    private val isRecordingEnabled: Boolean
+        get() = loopEnabled || manualActive
+
+    fun isActive(): Boolean = isRecordingEnabled || _state.value.recording || _state.value.manualRecording
 
     // All mutable fields below are accessed ONLY on muxerExecutor
     private var muxer: MediaMuxer? = null
@@ -79,13 +85,13 @@ class CommaDashcamRecorder(
         maxStorageGb: Int,
         segmentSeconds: Int,
     ) {
-        val prevEnabled = this.enabled
-        this.enabled = enabled
+        val prevEffective = isRecordingEnabled
+        this.loopEnabled = enabled
         this.maxStorageBytes = maxStorageGb.coerceIn(1, 64).toLong() * 1024L * 1024L * 1024L
         this.segmentDurationMs = segmentSeconds.coerceIn(20, 180).toLong() * 1_000L
         muxerExecutor.execute {
-            if (!enabled) {
-                if (muxer != null || prevEnabled) {
+            if (!isRecordingEnabled) {
+                if (muxer != null || prevEffective) {
                     finalizeActiveSegmentLocked()
                 }
                 publishStatusLocked(force = true)
@@ -96,8 +102,52 @@ class CommaDashcamRecorder(
         }
     }
 
-    fun stopAndFlush() {
+    /**
+     * Starts an on-demand manual recording session without turning on continuous loop recording.
+     * The clip writes directly with zero re-encoding and saves into `OpenRadarDashcam/locked/`
+     * when stopped so it is never overwritten by rolling loop cleanup.
+     */
+    fun startManualRecording() {
+        manualActive = true
         muxerExecutor.execute {
+            activeClipLockedReason = "MANUAL"
+            pruneStorageLocked()
+            publishStatusLocked(force = true, eventOverride = "MANUAL")
+        }
+        Log.i(TAG, "Manual dashcam recording armed")
+    }
+
+    /**
+     * Stops an active manual recording session and cleanly finalizes/saves the MP4 into `locked/`.
+     */
+    fun stopManualRecording(onSaved: ((elapsedSeconds: Int) -> Unit)? = null) {
+        val wasManual = manualActive
+        manualActive = false
+        muxerExecutor.execute {
+            val elapsedSec = if (muxer != null && segmentStartWallMs > 0L) {
+                ((System.currentTimeMillis() - segmentStartWallMs) / 1_000L).toInt().coerceAtLeast(1)
+            } else {
+                0
+            }
+            if (muxer != null) {
+                if (wasManual && activeClipLockedReason == null) {
+                    activeClipLockedReason = "MANUAL"
+                }
+                finalizeActiveSegmentLocked()
+            }
+            publishStatusLocked(force = true)
+            onSaved?.invoke(elapsedSec)
+        }
+        Log.i(TAG, "Manual dashcam recording stopped")
+    }
+
+    fun stopAndFlush() {
+        val wasManual = manualActive
+        manualActive = false
+        muxerExecutor.execute {
+            if (wasManual && muxer != null && activeClipLockedReason == null) {
+                activeClipLockedReason = "MANUAL"
+            }
             finalizeActiveSegmentLocked()
             publishStatusLocked(force = true)
         }
@@ -108,7 +158,7 @@ class CommaDashcamRecorder(
      * in `locked/` so rolling loop pruning never overwrites it.
      */
     fun lockCurrentEvent(reasonLabel: String) {
-        if (!enabled) return
+        if (!isRecordingEnabled) return
         val cleanTag = reasonLabel
             .uppercase(Locale.US)
             .replace(Regex("[^A-Z0-9]+"), "_")
@@ -133,7 +183,7 @@ class CommaDashcamRecorder(
      * Cheap early-return when disabled so zero work happens on the WebSocket thread.
      */
     fun onVideoPacket(hdr: CommaArVideoFrameHeader, payload: ByteArray, isPrimaryPreferred: Boolean) {
-        if (!enabled || payload.isEmpty()) return
+        if (!isRecordingEnabled || payload.isEmpty()) return
         // Prefer 4MP HQ stream whenever active; fall back to primary stream only when no HQ stream is running
         if (!hdr.isHqStream && !isPrimaryPreferred) return
         val copy = payload.copyOf()
@@ -143,7 +193,7 @@ class CommaDashcamRecorder(
     }
 
     private fun writePacketLocked(hdr: CommaArVideoFrameHeader, payload: ByteArray) {
-        if (!enabled) {
+        if (!isRecordingEnabled) {
             if (muxer != null) finalizeActiveSegmentLocked()
             return
         }
@@ -162,9 +212,11 @@ class CommaDashcamRecorder(
                 activeWidth != hdr.width ||
                 activeHeight != hdr.height
             )
+        // Manual recordings stay one unbroken MP4 up to 10 minutes before seamless locked roll-over
+        val effectiveSegMs = if (manualActive) maxOf(segmentDurationMs, MANUAL_MAX_SEGMENT_MS) else segmentDurationMs
         val rotationDue = muxer != null &&
             hdr.isKeyframe &&
-            (nowMs - segmentStartWallMs) >= segmentDurationMs
+            (nowMs - segmentStartWallMs) >= effectiveSegMs
 
         if (upgradingToHq || formatChanged || rotationDue) {
             if (!hdr.isKeyframe) {
@@ -245,7 +297,7 @@ class CommaDashcamRecorder(
             segmentStartWallMs = nowMs
             segmentStartTsNs = hdr.timestampEofNs
             lastPtsUs = -1L
-            activeClipLockedReason = null
+            activeClipLockedReason = if (manualActive) "MANUAL" else null
 
             Log.i(TAG, "Dashcam recording started: ${outFile.name} (${hdr.codecName} ${hdr.width}x${hdr.height})")
             publishStatusLocked(force = true)
@@ -350,8 +402,9 @@ class CommaDashcamRecorder(
         }
         val prev = _state.value
         _state.value = DashcamStatusState(
-            enabled = enabled,
+            enabled = isRecordingEnabled,
             recording = muxer != null,
+            manualRecording = manualActive,
             sourceCamera = if (muxer != null) activeCamName else "",
             activeClipSeconds = activeSec,
             savedClipsCount = loopFiles.size,
@@ -368,5 +421,6 @@ class CommaDashcamRecorder(
     companion object {
         private const val TAG = "CommaDashcam"
         private const val PRE_EVENT_LOCK_WINDOW_MS = 45_000L
+        private const val MANUAL_MAX_SEGMENT_MS = 600_000L // 10 min unbroken manual clip
     }
 }

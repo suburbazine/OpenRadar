@@ -2329,6 +2329,7 @@ object CommaArStreamPlanner {
         thermalTier: ThermalThrottleTier = ThermalThrottleTier.NOMINAL,
         hevcUnsupported: Boolean = false,
         commaOnroad: Boolean = true,
+        manualRecording: Boolean = false,
     ): CommaArStreamPlan {
         val normPrimary = when (primaryCameraName.trim().lowercase(Locale.US)) {
             "narrow", "road", "fcam" -> "narrow"
@@ -2372,7 +2373,8 @@ object CommaArStreamPlanner {
         }
 
         val wantHqFeatures = (settings.hqDualStreamVisionEnabled && settings.tboxVisionEnabled) ||
-            settings.hqDashcamEnabled
+            settings.hqDashcamEnabled ||
+            manualRecording
 
         // Never redundantly subscribe BOTH `narrow` (1344x760) AND `narrow_hq` (2688x1520) of the
         // exact same 8 mm camera: if primary is `narrow` and 4MP HQ is eligible + wanted, upgrade

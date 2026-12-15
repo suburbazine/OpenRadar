@@ -861,6 +861,7 @@ data class CommaArLinkState(
 data class DashcamStatusState(
     val enabled: Boolean = false,
     val recording: Boolean = false,
+    val manualRecording: Boolean = false,
     val sourceCamera: String = "",
     val activeClipSeconds: Int = 0,
     val savedClipsCount: Int = 0,

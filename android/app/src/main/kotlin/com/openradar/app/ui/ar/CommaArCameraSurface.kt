@@ -20,6 +20,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -32,6 +33,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -140,7 +142,9 @@ fun CommaArCameraSurface(
     thermalState: TboxThermalState = TboxThermalState(),
     dashcamState: DashcamStatusState = DashcamStatusState(),
     secondaryHqSignOcrActive: Boolean = false,
+    showLensAndRecInTopBar: Boolean = false,
     onLockDashcamClip: (() -> Unit)? = null,
+    onToggleManualRecord: (() -> Unit)? = null,
     onVisionBitmapSample: ((Bitmap, Float, Float, Boolean) -> Unit)? = null,
     onVisionStrobeBitmap: ((Bitmap) -> Unit)? = null,
     onVisionSignOcrBitmap: ((Bitmap) -> Unit)? = null,
@@ -706,7 +710,9 @@ fun CommaArCameraSurface(
                 trackedCount = multiEntityState.confirmedCount,
                 thermalState = thermalState,
                 dashcamState = dashcamState,
+                showLensAndRecInTopBar = showLensAndRecInTopBar,
                 onLockDashcamClip = onLockDashcamClip,
+                onToggleManualRecord = onToggleManualRecord,
                 onCycleLens = onCycleLens,
                 onToggleFullscreenSplit = onToggleFullscreenSplit,
                 onCloseToMap = onCloseToMap,
@@ -1533,7 +1539,9 @@ private fun CommaArTopBar(
     trackedCount: Int,
     thermalState: TboxThermalState,
     dashcamState: DashcamStatusState = DashcamStatusState(),
+    showLensAndRecInTopBar: Boolean = false,
     onLockDashcamClip: (() -> Unit)? = null,
+    onToggleManualRecord: (() -> Unit)? = null,
     onCycleLens: () -> Unit,
     onToggleFullscreenSplit: () -> Unit,
     onCloseToMap: () -> Unit,
@@ -1560,16 +1568,27 @@ private fun CommaArTopBar(
     Row(
         modifier = modifier,
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
+        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.Start),
     ) {
-        // Left cluster: Live dot + ADAS (PIDD / HBA) + FPS/ms
+        // Left cluster: Live dot + ADAS + FPS/ms bounded with weight(1f, fill=false) + horizontalScroll
+        // so growing status badges can NEVER push the right-side Split/Map buttons off the screen!
         Surface(
+            modifier = Modifier.weight(1f, fill = false),
             shape = RoundedCornerShape(10.dp),
             color = Color(0xCC09101C),
-            border = BorderStroke(1.dp, statusColor.copy(alpha = 0.55f)),
+            border = BorderStroke(
+                1.dp,
+                if (dashcamState.recording || dashcamState.manualRecording) {
+                    Obsidian.Crimson.copy(alpha = 0.75f)
+                } else {
+                    statusColor.copy(alpha = 0.55f)
+                },
+            ),
         ) {
             Row(
-                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                modifier = Modifier
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 7.dp, vertical = 3.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
@@ -1587,6 +1606,22 @@ private fun CommaArTopBar(
                     fontFamily = FontFamily.Monospace,
                     maxLines = 1,
                 )
+                if (dashcamState.recording || dashcamState.manualRecording) {
+                    val recSec = dashcamState.activeClipSeconds.coerceAtLeast(0)
+                    val recTimer = if (dashcamState.recording) {
+                        String.format(Locale.US, "● %d:%02d", recSec / 60, recSec % 60)
+                    } else {
+                        "● REC"
+                    }
+                    Text(
+                        text = recTimer,
+                        color = Obsidian.Crimson,
+                        fontSize = if (compact) 9.sp else 10.sp,
+                        fontWeight = FontWeight.Black,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                    )
+                }
                 if (telem != null && telem.started) {
                     val latTag = when {
                         telem.latMode.contains("pid", ignoreCase = true) -> "PIDD"
@@ -1721,21 +1756,29 @@ private fun CommaArTopBar(
             }
         }
 
-        // Right cluster: Optional REC save pill + Lens switcher + Split/Full toggle + Map close
+        // Push right-side Split/Map buttons cleanly to the right edge while keeping them 100% pinned
+        Spacer(Modifier.weight(0.01f, fill = true))
+
+        // Right cluster: Pinned Split/Full + Map buttons (Lens switcher & Record button live in the
+        // stationary LeftControlRibbon on landscape/Tbox; shown here only in portrait/compact layouts!)
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            if (dashcamState.recording) {
+            if (showLensAndRecInTopBar) {
+                val isRec = dashcamState.recording || dashcamState.manualRecording
                 Surface(
-                    onClick = { onLockDashcamClip?.invoke() },
+                    onClick = { (onToggleManualRecord ?: onLockDashcamClip)?.invoke() },
                     shape = RoundedCornerShape(8.dp),
-                    color = Color(0xCC22060A),
-                    border = BorderStroke(1.dp, Obsidian.Crimson.copy(alpha = 0.85f)),
+                    color = if (isRec) Color(0xCC22060A) else Color(0xCC09101C),
+                    border = BorderStroke(
+                        1.dp,
+                        if (isRec) Obsidian.Crimson.copy(alpha = 0.85f) else Obsidian.BorderHi,
+                    ),
                 ) {
                     Text(
-                        text = "● REC",
-                        color = Obsidian.Crimson,
+                        text = if (isRec) "■ REC" else "● REC",
+                        color = if (isRec) Obsidian.Crimson else Obsidian.TextSecondary,
                         fontSize = if (compact) 8.5.sp else 9.5.sp,
                         fontWeight = FontWeight.Black,
                         fontFamily = FontFamily.Monospace,
@@ -1743,28 +1786,28 @@ private fun CommaArTopBar(
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
                     )
                 }
-            }
-            val lensChipText = when (configuredLens) {
-                ArCameraLens.AUTO -> "A:${arState.activeCamera.take(1).uppercase(Locale.US)}"
-                ArCameraLens.NARROW_HQ -> "4MP·N"
-                ArCameraLens.WIDE_HQ -> "4MP·W"
-                else -> configuredLens.name.take(4)
-            }
-            Surface(
-                onClick = onCycleLens,
-                shape = RoundedCornerShape(8.dp),
-                color = Color(0xCC09101C),
-                border = BorderStroke(1.dp, Obsidian.Cyan.copy(alpha = 0.6f)),
-            ) {
-                Text(
-                    text = lensChipText,
-                    color = Obsidian.Cyan,
-                    fontSize = if (compact) 9.sp else 10.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    fontFamily = FontFamily.Monospace,
-                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-                    maxLines = 1,
-                )
+                val lensChipText = when (configuredLens) {
+                    ArCameraLens.AUTO -> "A:${arState.activeCamera.take(1).uppercase(Locale.US)}"
+                    ArCameraLens.NARROW_HQ -> "4MP·N"
+                    ArCameraLens.WIDE_HQ -> "4MP·W"
+                    else -> configuredLens.name.take(4)
+                }
+                Surface(
+                    onClick = onCycleLens,
+                    shape = RoundedCornerShape(8.dp),
+                    color = Color(0xCC09101C),
+                    border = BorderStroke(1.dp, Obsidian.Cyan.copy(alpha = 0.6f)),
+                ) {
+                    Text(
+                        text = lensChipText,
+                        color = Obsidian.Cyan,
+                        fontSize = if (compact) 9.sp else 10.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontFamily = FontFamily.Monospace,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                        maxLines = 1,
+                    )
+                }
             }
 
             Surface(

@@ -417,7 +417,9 @@ fun TacticalHudScreen(
                 thermalState = thermalState,
                 dashcamState = dashcamState,
                 secondaryHqSignOcrActive = secondaryHqOcrActive,
+                showLensAndRecInTopBar = layoutSpec.mode != HudLayoutMode.SIDE_RAIL_LEFT,
                 onLockDashcamClip = { controller.lockDashcamEventClip("MANUAL") },
+                onToggleManualRecord = controller::toggleManualDashcamRecording,
                 onVisionBitmapSample = controller::submitArVisionBitmap,
                 onVisionStrobeBitmap = controller::submitArStrobeBitmap,
                 onVisionSignOcrBitmap = controller::submitArSignOcrBitmap,
@@ -482,7 +484,9 @@ fun TacticalHudScreen(
                     thermalState = thermalState,
                     dashcamState = dashcamState,
                     secondaryHqSignOcrActive = secondaryHqOcrActive,
+                    showLensAndRecInTopBar = layoutSpec.mode != HudLayoutMode.SIDE_RAIL_LEFT,
                     onLockDashcamClip = { controller.lockDashcamEventClip("MANUAL") },
+                    onToggleManualRecord = controller::toggleManualDashcamRecording,
                     onVisionBitmapSample = controller::submitArVisionBitmap,
                     onVisionStrobeBitmap = controller::submitArStrobeBitmap,
                     onVisionSignOcrBitmap = controller::submitArSignOcrBitmap,
@@ -507,6 +511,8 @@ fun TacticalHudScreen(
         when (layoutSpec.mode) {
             HudLayoutMode.SIDE_RAIL_LEFT -> {
                 // Symmetric Left Control Ribbon matching the Right Map Control Ribbon
+                val arConnectedNow = commaArState.status == CommaArConnectionStatus.STREAMING ||
+                    commaArState.status == CommaArConnectionStatus.CONNECTED_IDLE
                 LeftControlRibbon(
                     state = engineState,
                     rallyEnabled = settings.rally.enabled,
@@ -514,6 +520,13 @@ fun TacticalHudScreen(
                     sabreState = sabreState,
                     voiceState = voiceState,
                     compact = layoutSpec.denseTypography,
+                    showArControls = settings.commaAr.enabled && (effectiveArMode != ArDisplayMode.OFF || arConnectedNow),
+                    arViewActive = effectiveArMode != ArDisplayMode.OFF,
+                    configuredLens = settings.commaAr.cameraLens,
+                    activeCameraName = commaArState.activeCamera,
+                    dashcamState = dashcamState,
+                    onCycleArLens = controller::cycleArCameraLens,
+                    onToggleRecord = controller::toggleManualDashcamRecording,
                     onOpenReport = { showSabreReportDialog = true },
                     onTriggerVoice = onTriggerVoiceCommand,
                     onToggleMute = controller::toggleMute,

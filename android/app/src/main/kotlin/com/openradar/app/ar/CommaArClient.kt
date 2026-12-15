@@ -134,6 +134,7 @@ class CommaArClient(
     @Volatile private var serverCapabilities: CommaArCapabilities = CommaArCapabilities()
     @Volatile private var serverHqConnected: Boolean = false
     @Volatile private var currentThermalTier: ThermalThrottleTier = ThermalThrottleTier.NOMINAL
+    @Volatile private var manualRecordingActive: Boolean = false
     @Volatile private var currentStreamPlan: CommaArStreamPlan = CommaArStreamPlan(
         cams = listOf("wide"),
         primary = "wide",
@@ -363,6 +364,23 @@ class CommaArClient(
         }
     }
 
+    /**
+     * Enables/disables on-demand manual video recording. When activated, ensures HQ stream
+     * subscription (if eligible) and requests an immediate IDR keyframe so MP4 muxing starts < 100 ms.
+     */
+    fun setManualRecording(active: Boolean) {
+        val changed = manualRecordingActive != active
+        manualRecordingActive = active
+        if (!wsConnected.get()) return
+        if (changed) {
+            syncStreamsWithServer(forceResend = false)
+        }
+        if (active) {
+            val targetCam = currentStreamPlan.hqCameraName ?: currentStreamPlan.primary
+            requestKeyframe(targetCam)
+        }
+    }
+
     /** Sends `{"cmd":"request_keyframe","cam":"<cam>"}` on 4MP-capable bridges (or `set_camera` fallback). */
     fun requestKeyframe(cameraName: String) {
         val ws = activeWebSocket ?: return
@@ -384,6 +402,7 @@ class CommaArClient(
             thermalTier = currentThermalTier,
             hevcUnsupported = hevcUnsupportedOnDevice,
             commaOnroad = commaOnroadOverride ?: (latestTelemetry?.started != false),
+            manualRecording = manualRecordingActive,
         )
 
     private fun syncStreamsWithServer(forceResend: Boolean = false) = synchronized(streamSyncLock) {
@@ -889,9 +908,14 @@ class CommaArClient(
                     telemetryRing.addLast(telem)
                     latestTelemetry = telem
                 }
-                if (prevStarted != null && prevStarted != telem.started && serverCapabilities.multiStream) {
-                    // Release 4MP HQ session cleanly when going offroad; re-subscribe automatically when onroad!
-                    syncStreamsWithServer(forceResend = false)
+                if (prevStarted != null && prevStarted != telem.started) {
+                    if (!telem.started) {
+                        manualRecordingActive = false
+                    }
+                    if (serverCapabilities.multiStream) {
+                        // Release 4MP HQ session cleanly when going offroad; re-subscribe automatically when onroad!
+                        syncStreamsWithServer(forceResend = false)
+                    }
                 }
                 onTelemetrySample?.invoke(telem, nowMs)
                 _state.update { prev ->

@@ -53,6 +53,7 @@ import com.openradar.core.engine.ar.ArDisplayMode
 import com.openradar.core.engine.ar.ArModeArbiter
 import com.openradar.core.engine.ar.ArViewport
 import com.openradar.core.engine.ar.CommaArCodec
+import com.openradar.core.engine.ar.CommaArConnectionStatus
 import com.openradar.core.engine.ar.CommaArLinkState
 import com.openradar.core.engine.ar.CommaArTelemetry
 import com.openradar.core.engine.ar.CommaLeadAssistEngine
@@ -703,6 +704,10 @@ class RadarEngineController(private val appContext: Context) {
 
     private fun handleCommaTelemetrySample(telem: CommaArTelemetry, nowMs: Long) {
         val cfg = settings.value
+        if (!telem.started && dashcamState.value.manualRecording) {
+            commaArClient.setManualRecording(false)
+            dashcamRecorder.stopManualRecording()
+        }
         val radarOnline = telem.radarAvailable && telem.radarErrors.isEmpty()
         if (lastLoggedNativeRadarAvailable != radarOnline || lastLoggedNativeRadarErrors != telem.radarErrors) {
             lastLoggedNativeRadarAvailable = radarOnline
@@ -1235,6 +1240,7 @@ class RadarEngineController(private val appContext: Context) {
         lastLoggedNativeRadarAvailable = null
         lastLoggedNativeRadarErrors = emptyList()
         lastLoggedVehicleSensorSig = null
+        commaArClient.setManualRecording(false)
         dashcamRecorder.stopAndFlush()
         tboxVisionEngine.reset()
         multiEntityTracker.reset()
@@ -1349,6 +1355,44 @@ class RadarEngineController(private val appContext: Context) {
         dashcamRecorder.lockCurrentEvent(reason)
     }
 
+    /**
+     * One-tap HUD manual video record toggle:
+     * - When idle: starts an on-demand MP4 recording (saved to `OpenRadarDashcam/locked/` on stop)
+     *   without turning on continuous background loop recording.
+     * - When recording (manual or continuous): stops recording cleanly and saves the completed MP4.
+     */
+    fun toggleManualDashcamRecording() {
+        val ds = dashcamState.value
+        val cfg = settings.value.commaAr
+        val currentlyRecording = dashcamRecorder.isActive() || ds.recording || ds.manualRecording
+        if (currentlyRecording) {
+            commaArClient.setManualRecording(false)
+            if (cfg.hqDashcamEnabled) {
+                // Stop continuous loop recording too when user explicitly hits Stop
+                updateSettings { it.copy(commaAr = it.commaAr.copy(hqDashcamEnabled = false)) }
+            }
+            dashcamRecorder.stopManualRecording { elapsedSec ->
+                val msg = if (elapsedSec > 0) "Clip saved (${elapsedSec}s)" else "Recording stopped"
+                _sabreFeedback.value = System.currentTimeMillis() to msg
+            }
+            refreshArModeAndLens()
+            return
+        }
+
+        val arSt = commaArState.value
+        val onroad = arSt.status == CommaArConnectionStatus.STREAMING || arSt.telemetry?.started == true
+        if (!cfg.enabled || !onroad) {
+            _sabreFeedback.value = System.currentTimeMillis() to "Comma Four must be live to record"
+            return
+        }
+
+        dashcamRecorder.startManualRecording()
+        commaArClient.setManualRecording(true)
+        refreshArModeAndLens()
+        val qualityLabel = if (arSt.hqStreamActive || arSt.hqReady) "4MP" else arSt.activeCamera.uppercase(Locale.US)
+        _sabreFeedback.value = System.currentTimeMillis() to "Recording started ($qualityLabel)"
+    }
+
     fun cycleArCameraLens() {
         val hqReady = commaArState.value.hqReady
         val next = when (settings.value.commaAr.cameraLens) {
@@ -1402,7 +1446,7 @@ class RadarEngineController(private val appContext: Context) {
         val arSt = commaArState.value
         val preferWideDualHq = arSt.hqReady &&
             arSt.capabilities.multiStream &&
-            ((cfg.hqDualStreamVisionEnabled && cfg.tboxVisionEnabled) || cfg.hqDashcamEnabled)
+            ((cfg.hqDualStreamVisionEnabled && cfg.tboxVisionEnabled) || cfg.hqDashcamEnabled || dashcamState.value.manualRecording)
         val desiredCam = arModeArbiter.desiredCameraName(
             settings = cfg,
             speedMph = speedMph,
