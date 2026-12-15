@@ -73,10 +73,14 @@ class ArCameraModel(
     calibTransform: List<Double> = emptyList(),
     rpyCalib: List<Double> = emptyList(),
     wideFromDeviceEuler: List<Double> = emptyList(),
+    cx: Double? = null,
+    cy: Double? = null,
 ) {
     private val safeWidth: Double = camWidth.coerceAtLeast(1).toDouble()
     private val safeHeight: Double = camHeight.coerceAtLeast(1).toDouble()
     private val safeFocalPx: Double = if (focalPx.isFinite() && focalPx > 1.0) focalPx else DEFAULT_WIDE_FOCAL_PX
+    private val safeCx: Double = if (cx != null && cx.isFinite() && cx > 0.0) cx else safeWidth * 0.5
+    private val safeCy: Double = if (cy != null && cy.isFinite() && cy > 0.0) cy else safeHeight * 0.5
 
     private val matrix: DoubleArray = if (calibTransform.size == 9 && calibTransform.all { it.isFinite() }) {
         DoubleArray(9) { idx -> calibTransform[idx] }
@@ -87,6 +91,8 @@ class ArCameraModel(
             focalPx = safeFocalPx,
             rpyCalib = rpyCalib,
             wideFromDeviceEuler = wideFromDeviceEuler,
+            cx = safeCx,
+            cy = safeCy,
         )
     }
 
@@ -221,6 +227,12 @@ class ArCameraModel(
         const val DEFAULT_QCAM_FOCAL_PX = 910.0
         const val DEFAULT_NARROW_HQ_FOCAL_PX = 2283.0
         const val DEFAULT_WIDE_HQ_FOCAL_PX = 850.5
+        const val DEFAULT_ATLAS_WIDTH = 2688
+        const val DEFAULT_ATLAS_HEIGHT = 2160
+        const val DEFAULT_ATLAS_NARROW_HEIGHT = 1520
+        const val DEFAULT_ATLAS_WIDE_HEIGHT = 640
+        const val DEFAULT_ATLAS_NARROW_CY = 760.0
+        const val DEFAULT_ATLAS_WIDE_CY = 400.0
 
         // Matches openpilot/common/transformations/camera.py: view_frame_from_device_frame
         // device (x->fwd, y->right, z->down) -> view (x->right, y->down, z->fwd)
@@ -232,6 +244,9 @@ class ArCameraModel(
 
         fun fromTelemetry(telemetry: CommaArTelemetry): ArCameraModel {
             val camNorm = telemetry.cam.trim().lowercase(Locale.US)
+            if (camNorm == "atlas_hq" || camNorm == "atlas") {
+                return fromAtlasPanel(telemetry, panelName = "narrow", fullAtlasCoords = false)
+            }
             val w = if (telemetry.camWidth > 0) telemetry.camWidth else DEFAULT_CAM_WIDTH
             val h = if (telemetry.camHeight > 0) telemetry.camHeight else DEFAULT_CAM_HEIGHT
             val f = if (telemetry.focalPx.isFinite() && telemetry.focalPx > 1.0) {
@@ -261,13 +276,113 @@ class ArCameraModel(
         }
 
         /**
-         * Resolves the exact [ArCameraModel] for a specific subscribed stream (e.g. `"narrow_hq"`
-         * or `"wide"`) using `telemetry.streamCalibs[streamName]` when available, falling back
-         * cleanly to [fromTelemetry] when single-stream or legacy telemetry is active.
+         * Resolves the exact [ArCameraModel] for either panel (`"narrow"` top `[0..1520)` or
+         * `"wide"` bottom `[1520..2160)`) inside the 4K WDR `atlas_hq` (`2688×2160`) frame.
+         *
+         * - When [fullAtlasCoords] is `false` (default), uses `panel.calibTransform` to project
+         *   into cropped panel-local coordinates `[0..panel.w) × [0..panel.h)` (exact parity with
+         *   GPU `TextureView` panel-crop rendering and panel-isolated YUV buffers).
+         * - When [fullAtlasCoords] is `true`, uses `panel.atlasCalibTransform` to project directly
+         *   into full-Atlas coordinates `[panel.x..panel.x+panel.w) × [panel.y..panel.y+panel.h)`.
+         */
+        fun fromAtlasPanel(
+            telemetry: CommaArTelemetry,
+            panelName: String = "narrow",
+            fullAtlasCoords: Boolean = false,
+        ): ArCameraModel {
+            val normPanel = if (panelName.trim().equals("wide", ignoreCase = true)) "wide" else "narrow"
+            val isWide = normPanel == "wide"
+            val atlas = telemetry.atlas
+            val panel = atlas?.panels?.get(normPanel)
+            val wideEuler = if (isWide) telemetry.wideFromDeviceEuler else emptyList()
+
+            if (panel != null) {
+                val f = if (panel.focalPx.isFinite() && panel.focalPx > 1.0) {
+                    panel.focalPx
+                } else {
+                    if (isWide) DEFAULT_WIDE_HQ_FOCAL_PX else DEFAULT_NARROW_HQ_FOCAL_PX
+                }
+                val pw = panel.w.takeIf { it > 0 } ?: DEFAULT_ATLAS_WIDTH
+                val ph = panel.h.takeIf { it > 0 } ?: if (isWide) DEFAULT_ATLAS_WIDE_HEIGHT else DEFAULT_ATLAS_NARROW_HEIGHT
+                val localCx = if (panel.cx.isFinite() && panel.cx > 0.0) panel.cx else pw * 0.5
+                val localCy = if (panel.cy.isFinite() && panel.cy > 0.0) {
+                    panel.cy
+                } else {
+                    if (isWide) DEFAULT_ATLAS_WIDE_CY else DEFAULT_ATLAS_NARROW_CY
+                }
+                return if (fullAtlasCoords) {
+                    val fullW = atlas.width.takeIf { it > 0 } ?: DEFAULT_ATLAS_WIDTH
+                    val fullH = atlas.height.takeIf { it > 0 } ?: DEFAULT_ATLAS_HEIGHT
+                    val mat = if (panel.atlasCalibTransform.size == 9) panel.atlasCalibTransform else emptyList()
+                    ArCameraModel(
+                        camWidth = fullW,
+                        camHeight = fullH,
+                        focalPx = f,
+                        calibTransform = mat,
+                        rpyCalib = telemetry.rpyCalib,
+                        wideFromDeviceEuler = wideEuler,
+                        cx = localCx + panel.x.toDouble(),
+                        cy = localCy + panel.y.toDouble(),
+                    )
+                } else {
+                    val mat = if (panel.calibTransform.size == 9) panel.calibTransform else emptyList()
+                    ArCameraModel(
+                        camWidth = pw,
+                        camHeight = ph,
+                        focalPx = f,
+                        calibTransform = mat,
+                        rpyCalib = telemetry.rpyCalib,
+                        wideFromDeviceEuler = wideEuler,
+                        cx = localCx,
+                        cy = localCy,
+                    )
+                }
+            }
+
+            // Defensive fallback when telemetry.atlas is not yet attached
+            val defaultW = if (fullAtlasCoords) DEFAULT_ATLAS_WIDTH else DEFAULT_ATLAS_WIDTH
+            val defaultH = when {
+                fullAtlasCoords -> DEFAULT_ATLAS_HEIGHT
+                isWide -> DEFAULT_ATLAS_WIDE_HEIGHT
+                else -> DEFAULT_ATLAS_NARROW_HEIGHT
+            }
+            val defaultF = if (isWide) DEFAULT_WIDE_HQ_FOCAL_PX else DEFAULT_NARROW_HQ_FOCAL_PX
+            val defaultCy = when {
+                isWide && fullAtlasCoords -> DEFAULT_ATLAS_NARROW_HEIGHT.toDouble() + DEFAULT_ATLAS_WIDE_CY
+                isWide -> DEFAULT_ATLAS_WIDE_CY
+                else -> DEFAULT_ATLAS_NARROW_CY
+            }
+            val topLevelMat = if (!isWide && telemetry.cam.trim().equals("atlas_hq", ignoreCase = true)) {
+                telemetry.calibTransform
+            } else {
+                emptyList()
+            }
+            return ArCameraModel(
+                camWidth = defaultW,
+                camHeight = defaultH,
+                focalPx = defaultF,
+                calibTransform = topLevelMat,
+                rpyCalib = telemetry.rpyCalib,
+                wideFromDeviceEuler = wideEuler,
+                cx = DEFAULT_ATLAS_WIDTH * 0.5,
+                cy = defaultCy,
+            )
+        }
+
+        /**
+         * Resolves the exact [ArCameraModel] for a specific subscribed stream (e.g. `"atlas_hq"`,
+         * `"narrow_hq"`, or `"wide"`) using `telemetry.atlas` / `telemetry.streamCalibs[streamName]`
+         * when available, falling back cleanly to [fromTelemetry] on legacy single-stream bridges.
          */
         fun fromStream(telemetry: CommaArTelemetry, streamName: String?): ArCameraModel {
             val key = streamName?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() }
                 ?: return fromTelemetry(telemetry)
+            if (key == "atlas_hq" || key == "atlas") {
+                return fromAtlasPanel(telemetry, panelName = "narrow", fullAtlasCoords = false)
+            }
+            if (key == "atlas_wide") {
+                return fromAtlasPanel(telemetry, panelName = "wide", fullAtlasCoords = false)
+            }
             val sc = telemetry.streamCalibs[key]
                 ?: if (telemetry.cam.trim().equals(key, ignoreCase = true)) {
                     return fromTelemetry(telemetry)
@@ -313,10 +428,12 @@ class ArCameraModel(
             focalPx: Double,
             rpyCalib: List<Double> = emptyList(),
             wideFromDeviceEuler: List<Double> = emptyList(),
+            cx: Double = camWidth * 0.5,
+            cy: Double = camHeight * 0.5,
         ): DoubleArray {
             val k = doubleArrayOf(
-                focalPx, 0.0, camWidth * 0.5,
-                0.0, focalPx, camHeight * 0.5,
+                focalPx, 0.0, cx,
+                0.0, focalPx, cy,
                 0.0, 0.0, 1.0,
             )
             val deviceFromCalib = if (rpyCalib.size == 3 && rpyCalib.all { it.isFinite() }) {
@@ -2227,14 +2344,20 @@ class ArModeArbiter {
         currentLens: ArCameraLens = ArCameraLens.WIDE,
         hqAvailable: Boolean = true,
         preferWideForDualHq: Boolean = false,
+        atlasAvailable: Boolean = false,
     ): ArCameraLens {
         when (settings.cameraLens) {
             ArCameraLens.WIDE -> return ArCameraLens.WIDE
             ArCameraLens.NARROW -> return ArCameraLens.NARROW
             ArCameraLens.QCAM -> return ArCameraLens.QCAM
+            ArCameraLens.ATLAS_HQ -> return when {
+                atlasAvailable -> ArCameraLens.ATLAS_HQ
+                hqAvailable -> ArCameraLens.NARROW_HQ
+                else -> ArCameraLens.NARROW
+            }
             ArCameraLens.NARROW_HQ -> return if (hqAvailable) ArCameraLens.NARROW_HQ else ArCameraLens.NARROW
             ArCameraLens.WIDE_HQ -> return if (hqAvailable) ArCameraLens.WIDE_HQ else ArCameraLens.WIDE
-            ArCameraLens.AUTO -> if (preferWideForDualHq && hqAvailable) return ArCameraLens.WIDE
+            ArCameraLens.AUTO -> if (preferWideForDualHq && (hqAvailable || atlasAvailable)) return ArCameraLens.WIDE
         }
 
         val wideThresholdMph = settings.wideLensBelowMph.coerceAtLeast(0.0)
@@ -2251,11 +2374,11 @@ class ArModeArbiter {
         return when {
             nearTurn || speedMph <= wideThresholdMph -> ArCameraLens.WIDE
             speedMph > narrowThresholdMph -> ArCameraLens.NARROW
-            else -> if (currentLens == ArCameraLens.NARROW || currentLens == ArCameraLens.NARROW_HQ) ArCameraLens.NARROW else ArCameraLens.WIDE
+            else -> if (currentLens == ArCameraLens.NARROW || currentLens == ArCameraLens.NARROW_HQ || currentLens == ArCameraLens.ATLAS_HQ) ArCameraLens.NARROW else ArCameraLens.WIDE
         }
     }
 
-    /** Convenience wire-name variant (`"wide"`, `"narrow"`, `"qcam"`, `"narrow_hq"`, `"wide_hq"`). */
+    /** Convenience wire-name variant (`"wide"`, `"narrow"`, `"qcam"`, `"narrow_hq"`, `"wide_hq"`, `"atlas_hq"`). */
     fun desiredCameraName(
         settings: CommaArSettings,
         speedMph: Double,
@@ -2263,6 +2386,7 @@ class ArModeArbiter {
         currentCameraName: String = "wide",
         hqAvailable: Boolean = true,
         preferWideForDualHq: Boolean = false,
+        atlasAvailable: Boolean = false,
     ): String = desiredCameraLens(
         settings = settings,
         speedMph = speedMph,
@@ -2270,6 +2394,7 @@ class ArModeArbiter {
         currentLens = ArCameraLens.fromWireName(currentCameraName),
         hqAvailable = hqAvailable,
         preferWideForDualHq = preferWideForDualHq,
+        atlasAvailable = atlasAvailable,
     ).wireName
 
     companion object {
@@ -2289,18 +2414,22 @@ data class CommaArStreamPlan(
     val hqFps: Int,
     val hqActive: Boolean,
     val hqCameraName: String?,
-)
+) {
+    val atlasActive: Boolean get() = hqCameraName == "atlas_hq" || primary == "atlas_hq"
+}
 
 /**
- * Pure-Kotlin planner governing safe 4MP HQ & multi-stream subscriptions per the Comma AR Link v1
- * 4MP extension contract (capability gate, local LAN guard, thermal bitrate/FPS scaling, and
- * seamless fallback to standard `wide`/`narrow`/`qcam` on legacy bridges).
+ * Pure-Kotlin planner governing safe 4K WDR Atlas (`atlas_hq`, `2688×2160`) and 4MP HQ (`2688×1520`)
+ * multi-stream subscriptions per the Comma AR Link v1 extension contract (capability gate, local LAN
+ * guard, thermal bitrate/FPS scaling, and seamless fallback to `narrow_hq` -> `wide`/`narrow`/`qcam`).
  */
 object CommaArStreamPlanner {
     const val MIN_HQ_BITRATE_BPS = 4_000_000
     const val DEFAULT_HQ_BITRATE_BPS = 15_000_000
-    const val MAX_HQ_BITRATE_BPS = 25_000_000
+    const val DEFAULT_ATLAS_BITRATE_BPS = 20_000_000
+    const val MAX_HQ_BITRATE_BPS = 30_000_000
     const val MIN_HQ_FPS = 5
+    const val DEFAULT_ATLAS_FPS = 15
     const val MAX_HQ_FPS = 20
 
     fun isLocalLanHost(host: String?): Boolean {
@@ -2330,45 +2459,59 @@ object CommaArStreamPlanner {
         hevcUnsupported: Boolean = false,
         commaOnroad: Boolean = true,
         manualRecording: Boolean = false,
+        atlasUnsupported: Boolean = false,
     ): CommaArStreamPlan {
         val normPrimary = when (primaryCameraName.trim().lowercase(Locale.US)) {
             "narrow", "road", "fcam" -> "narrow"
             "qcam" -> "qcam"
             "narrow_hq" -> "narrow_hq"
             "wide_hq" -> "wide_hq"
+            "atlas_hq", "atlas" -> "atlas_hq"
             else -> "wide"
         }
 
         val networkAllowsHq = settings.allowHqOverNonLan || isLocalLanHost(host)
         val serverReadyForHq = capabilities.hq4mp && hqConnected
+        val serverReadyForAtlas = capabilities.atlas4k && hqConnected
         val thermalAllowsHq = thermalTier != ThermalThrottleTier.CRITICAL
         val hqEligible = serverReadyForHq && networkAllowsHq && thermalAllowsHq && !hevcUnsupported && commaOnroad
+        val atlasEligible = settings.atlas4kEnabled &&
+            serverReadyForAtlas &&
+            networkAllowsHq &&
+            thermalAllowsHq &&
+            !hevcUnsupported &&
+            !atlasUnsupported &&
+            commaOnroad
 
         val maxCapBps = capabilities.maxHqBitrateBps.coerceIn(MIN_HQ_BITRATE_BPS, MAX_HQ_BITRATE_BPS)
-        val requestedBps = (settings.hqBitrateMbps.coerceIn(4, 25) * 1_000_000).coerceIn(MIN_HQ_BITRATE_BPS, maxCapBps)
-        val requestedFps = settings.hqFps.coerceIn(MIN_HQ_FPS, MAX_HQ_FPS)
-
-        val (effBps, effFps) = when (thermalTier) {
-            ThermalThrottleTier.NOMINAL -> requestedBps to requestedFps
-            ThermalThrottleTier.WARM -> minOf(requestedBps, 12_000_000) to minOf(requestedFps, 15)
-            ThermalThrottleTier.THROTTLED -> minOf(requestedBps, 8_000_000) to minOf(requestedFps, 10)
-            ThermalThrottleTier.CRITICAL -> MIN_HQ_BITRATE_BPS to MIN_HQ_FPS
-        }
+        val requestedHqBps = (settings.hqBitrateMbps.coerceIn(4, 30) * 1_000_000).coerceIn(MIN_HQ_BITRATE_BPS, maxCapBps)
+        val requestedHqFps = settings.hqFps.coerceIn(MIN_HQ_FPS, MAX_HQ_FPS)
+        val requestedAtlasBps = (settings.atlasBitrateMbps.coerceIn(4, 30) * 1_000_000).coerceIn(MIN_HQ_BITRATE_BPS, maxCapBps)
+        val requestedAtlasFps = settings.atlasFps.coerceIn(MIN_HQ_FPS, MAX_HQ_FPS)
 
         if (hevcUnsupported) {
             return CommaArStreamPlan(
                 cams = listOf("qcam"),
                 primary = "qcam",
-                hqBitrateBps = effBps,
-                hqFps = effFps,
+                hqBitrateBps = MIN_HQ_BITRATE_BPS,
+                hqFps = MIN_HQ_FPS,
                 hqActive = false,
                 hqCameraName = null,
             )
         }
 
-        val resolvedPrimary = when {
-            normPrimary == "narrow_hq" && !hqEligible -> "narrow"
-            normPrimary == "wide_hq" && !hqEligible -> "wide"
+        val resolvedPrimary = when (normPrimary) {
+            "atlas_hq" -> when {
+                atlasEligible -> "atlas_hq"
+                hqEligible -> "narrow_hq"
+                else -> "narrow"
+            }
+            "narrow_hq" -> when {
+                hqEligible -> "narrow_hq"
+                atlasEligible -> "atlas_hq"
+                else -> "narrow"
+            }
+            "wide_hq" -> if (hqEligible) "wide_hq" else "wide"
             else -> normPrimary
         }
 
@@ -2376,25 +2519,45 @@ object CommaArStreamPlanner {
             settings.hqDashcamEnabled ||
             manualRecording
 
-        // Never redundantly subscribe BOTH `narrow` (1344x760) AND `narrow_hq` (2688x1520) of the
-        // exact same 8 mm camera: if primary is `narrow` and 4MP HQ is eligible + wanted, upgrade
-        // cleanly to single-stream `narrow_hq`! Dual-stream is reserved for `[wide, narrow_hq]`.
-        val effectivePrimary = if (resolvedPrimary == "narrow" && hqEligible && wantHqFeatures) {
-            "narrow_hq"
+        // Never redundantly subscribe BOTH `narrow` (1344x760) AND `narrow_hq`/`atlas_hq` of the
+        // exact same 8 mm camera: if primary is `narrow` and 4K Atlas or 4MP HQ is eligible + wanted,
+        // upgrade cleanly to a single stream (`atlas_hq` preferred for 12-bit WDR + dual-cam archive).
+        val effectivePrimary = when {
+            resolvedPrimary == "narrow" && atlasEligible && wantHqFeatures -> "atlas_hq"
+            resolvedPrimary == "narrow" && hqEligible && wantHqFeatures -> "narrow_hq"
+            else -> resolvedPrimary
+        }
+
+        val secondaryHqCam = when {
+            effectivePrimary != "wide" || !capabilities.multiStream || !wantHqFeatures -> null
+            atlasEligible -> "atlas_hq"
+            hqEligible -> "narrow_hq"
+            else -> null
+        }
+
+        val cams = if (secondaryHqCam != null) {
+            listOf(effectivePrimary, secondaryHqCam)
         } else {
-            resolvedPrimary
+            listOf(effectivePrimary)
+        }
+        val hqCam = cams.firstOrNull { CommaArVideoFrameHeader.isHqCameraName(it) }
+        val isAtlas = hqCam == "atlas_hq"
+        val (effBps, effFps) = if (isAtlas) {
+            when (thermalTier) {
+                ThermalThrottleTier.NOMINAL -> requestedAtlasBps to requestedAtlasFps
+                ThermalThrottleTier.WARM -> minOf(requestedAtlasBps, 16_000_000) to minOf(requestedAtlasFps, 15)
+                ThermalThrottleTier.THROTTLED -> minOf(requestedAtlasBps, 10_000_000) to minOf(requestedAtlasFps, 10)
+                ThermalThrottleTier.CRITICAL -> MIN_HQ_BITRATE_BPS to MIN_HQ_FPS
+            }
+        } else {
+            when (thermalTier) {
+                ThermalThrottleTier.NOMINAL -> requestedHqBps to requestedHqFps
+                ThermalThrottleTier.WARM -> minOf(requestedHqBps, 12_000_000) to minOf(requestedHqFps, 15)
+                ThermalThrottleTier.THROTTLED -> minOf(requestedHqBps, 8_000_000) to minOf(requestedHqFps, 10)
+                ThermalThrottleTier.CRITICAL -> MIN_HQ_BITRATE_BPS to MIN_HQ_FPS
+            }
         }
 
-        val wantSecondaryNarrowHq = hqEligible &&
-            capabilities.multiStream &&
-            effectivePrimary == "wide" &&
-            wantHqFeatures
-
-        val cams = when {
-            wantSecondaryNarrowHq -> listOf(effectivePrimary, "narrow_hq")
-            else -> listOf(effectivePrimary)
-        }
-        val hqCam = cams.firstOrNull { it == "narrow_hq" || it == "wide_hq" }
         return CommaArStreamPlan(
             cams = cams,
             primary = effectivePrimary,

@@ -1400,4 +1400,224 @@ class CommaArProjectionTest {
         val hevcPFrame = byteArrayOf(0, 0, 0, 1, 0x02, 0x01, 0x55, 0x66)
         assertNull(com.openradar.core.engine.ar.AnnexBCsdExtractor.extract(CommaArVideoFrameHeader.CODEC_HEVC, hevcPFrame))
     }
+
+    @Test
+    fun fourKAtlasContract_beaconDualPanelProjectionCarvCam5AndStreamPlanner() {
+        // 1. Parse UDP :8092 beacon advertising 4K WDR Atlas (§1)
+        val beaconJson = """
+            {
+              "proto": "comma_ar_v1",
+              "dongleId": "208f95b6156cdcad",
+              "deviceType": "mici",
+              "carFingerprint": "HYUNDAI_PALISADE_2022",
+              "wsPort": 8091,
+              "cameras": ["wide", "narrow", "qcam", "narrow_hq", "wide_hq", "atlas_hq"],
+              "hqCameras": ["narrow_hq", "wide_hq", "atlas_hq"],
+              "capabilities": {
+                "multiStream": true,
+                "hq4mp": true,
+                "atlas4k": true,
+                "maxHqWidth": 2688,
+                "maxHqHeight": 2160,
+                "maxHqBitrateBps": 30000000,
+                "atlasLayout": {
+                  "width": 2688,
+                  "height": 2160,
+                  "narrow": {"x": 0, "y": 0, "w": 2688, "h": 1520, "srcCropY": 0},
+                  "wide": {"x": 0, "y": 1520, "w": 2688, "h": 640, "srcCropY": 360}
+                }
+              },
+              "started": true
+            }
+        """.trimIndent()
+        val beacon = CommaArCodec.parseBeacon(beaconJson).getOrThrow()
+        assertTrue(beacon.capabilities.atlas4k)
+        assertEquals(2688, beacon.capabilities.maxHqWidth)
+        assertEquals(2160, beacon.capabilities.maxHqHeight)
+        assertEquals(30_000_000, beacon.capabilities.maxHqBitrateBps)
+        val layout = beacon.capabilities.atlasLayout!!
+        assertEquals(0, layout.narrow.y)
+        assertEquals(1520, layout.narrow.h)
+        assertEquals(1520, layout.wide.y)
+        assertEquals(640, layout.wide.h)
+        assertEquals(360, layout.wide.srcCropY)
+
+        // 2. CARV v1 cam_id=5 (atlas_hq 2688x2160) with large 1.6 MiB IDR payload round-trip (§2)
+        val bigAtlasIdr = ByteArray(1_600_000) { ((it * 31) and 0xFF).toByte() }
+        val atlasHdr = CommaArVideoFrameHeader(
+            camId = CommaArVideoFrameHeader.CAM_ATLAS_HQ,
+            codec = CommaArVideoFrameHeader.CODEC_HEVC,
+            flags = CommaArVideoFrameHeader.FLAG_KEYFRAME,
+            width = 2688,
+            height = 2160,
+            frameId = 55001L,
+            timestampEofNs = 987_654_321_000L,
+            payloadLen = bigAtlasIdr.size,
+        )
+        val parsedAtlas = CommaArVideoFrameHeader.parse(atlasHdr.encodePacket(bigAtlasIdr))!!
+        assertEquals(5, parsedAtlas.first.camId)
+        assertEquals("atlas_hq", parsedAtlas.first.camName)
+        assertTrue(parsedAtlas.first.isHqStream)
+        assertTrue(parsedAtlas.first.isAtlasStream)
+        assertTrue(parsedAtlas.first.isKeyframe)
+        assertEquals(2688, parsedAtlas.first.width)
+        assertEquals(2160, parsedAtlas.first.height)
+        assertEquals(1_600_000, parsedAtlas.second.size)
+        assertEquals(CommaArVideoFrameHeader.CAM_ATLAS_HQ, CommaArVideoFrameHeader.camIdForName("atlas_hq"))
+
+        // 3. Telemetry `atlas` dual-panel calibration & exact panel-local / full-atlas projection (§5)
+        val rpy = listOf(0.01, -0.02, 0.015)
+        val wideEuler = listOf(0.004, 0.006, -0.008)
+        val narrowStd = ArCameraModel(camWidth = 1344, camHeight = 760, focalPx = 1141.5, rpyCalib = rpy)
+        val wideStd = ArCameraModel(camWidth = 1344, camHeight = 760, focalPx = 425.25, rpyCalib = rpy, wideFromDeviceEuler = wideEuler)
+        val atlasNarrowLocal = ArCameraModel.buildCalibTransform(2688.0, 1520.0, 2283.0, rpy, emptyList(), cx = 1344.0, cy = 760.0).toList()
+        val atlasWideLocal = ArCameraModel.buildCalibTransform(2688.0, 640.0, 850.5, rpy, wideEuler, cx = 1344.0, cy = 400.0).toList()
+        val atlasWideFull = ArCameraModel.buildCalibTransform(2688.0, 2160.0, 850.5, rpy, wideEuler, cx = 1344.0, cy = 1920.0).toList()
+
+        val atlasTelemJson = """
+            {
+              "type": "telemetry",
+              "frameId": 55001,
+              "cam": "atlas_hq",
+              "camWidth": 2688,
+              "camHeight": 2160,
+              "focalPx": 2283.0,
+              "isFisheye": false,
+              "calibTransform": ${atlasNarrowLocal.joinToString(prefix = "[", postfix = "]")},
+              "rpyCalib": ${rpy.joinToString(prefix = "[", postfix = "]")},
+              "wideFromDeviceEuler": ${wideEuler.joinToString(prefix = "[", postfix = "]")},
+              "atlas": {
+                "camId": 5,
+                "width": 2688,
+                "height": 2160,
+                "panels": {
+                  "narrow": {
+                    "x": 0, "y": 0, "w": 2688, "h": 1520, "srcCropY": 0,
+                    "focalPx": 2283.0, "cx": 1344.0, "cy": 760.0,
+                    "isFisheye": false,
+                    "calibTransform": ${atlasNarrowLocal.joinToString(prefix = "[", postfix = "]")},
+                    "atlasCalibTransform": ${atlasNarrowLocal.joinToString(prefix = "[", postfix = "]")}
+                  },
+                  "wide": {
+                    "x": 0, "y": 1520, "w": 2688, "h": 640, "srcCropY": 360,
+                    "focalPx": 850.5, "cx": 1344.0, "cy": 400.0,
+                    "isFisheye": true,
+                    "calibTransform": ${atlasWideLocal.joinToString(prefix = "[", postfix = "]")},
+                    "atlasCalibTransform": ${atlasWideFull.joinToString(prefix = "[", postfix = "]")}
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+        val telem = CommaArCodec.parseTelemetry(atlasTelemJson).getOrThrow()
+        assertNotNull(telem.atlas)
+
+        // Top narrow panel model (via fromStream & fromTelemetry) is exact 2x narrow standard (2688x1520)
+        val narrowPanelModel = ArCameraModel.fromStream(telem, "atlas_hq")
+        assertEquals(2688, narrowPanelModel.camWidth)
+        assertEquals(1520, narrowPanelModel.camHeight)
+        val ptNarrowStd = narrowStd.projectToCameraPixel(40.0, 2.5, 1.22)!!
+        val ptNarrowAtlas = narrowPanelModel.projectToCameraPixel(40.0, 2.5, 1.22)!!
+        assertEquals(ptNarrowStd.u * 2.0, ptNarrowAtlas.u, 0.05)
+        assertEquals(ptNarrowStd.v * 2.0, ptNarrowAtlas.v, 0.05)
+
+        // Bottom wide panel model matches 2x wide with srcCropY=360 baked in, and full-atlas v == local v + 1520!
+        val widePanelLocal = ArCameraModel.fromAtlasPanel(telem, "wide", fullAtlasCoords = false)
+        val widePanelFull = ArCameraModel.fromAtlasPanel(telem, "wide", fullAtlasCoords = true)
+        assertEquals(2688, widePanelLocal.camWidth)
+        assertEquals(640, widePanelLocal.camHeight)
+        assertEquals(2160, widePanelFull.camHeight)
+        val ptWideStd = wideStd.projectToCameraPixel(25.0, -3.5, 1.22)!!
+        val ptWideLocal = widePanelLocal.projectToCameraPixel(25.0, -3.5, 1.22)!!
+        val ptWideFull = widePanelFull.projectToCameraPixel(25.0, -3.5, 1.22)!!
+        assertEquals(ptWideStd.u * 2.0, ptWideLocal.u, 0.05)
+        assertEquals(ptWideStd.v * 2.0 - 360.0, ptWideLocal.v, 0.05)
+        assertEquals(ptWideLocal.u, ptWideFull.u, 0.05)
+        assertEquals(ptWideLocal.v + 1520.0, ptWideFull.v, 0.05)
+
+        // 4. Stream planner rules for 4K WDR Atlas (dual-stream, single-stream, 30 Mbps cap, thermal, failover)
+        val atlasCaps = beacon.capabilities
+        val lanDualAtlas = com.openradar.core.engine.ar.CommaArStreamPlanner.plan(
+            settings = CommaArSettings(atlas4kEnabled = true, hqDualStreamVisionEnabled = true),
+            primaryCameraName = "wide",
+            capabilities = atlasCaps,
+            hqConnected = true,
+            host = "192.168.1.117",
+            thermalTier = com.openradar.core.engine.ar.ThermalThrottleTier.NOMINAL,
+            commaOnroad = true,
+        )
+        assertEquals(listOf("wide", "atlas_hq"), lanDualAtlas.cams)
+        assertEquals("wide", lanDualAtlas.primary)
+        assertTrue(lanDualAtlas.atlasActive)
+        assertEquals(20_000_000, lanDualAtlas.hqBitrateBps)
+        assertEquals(15, lanDualAtlas.hqFps)
+
+        val singleAtlas = com.openradar.core.engine.ar.CommaArStreamPlanner.plan(
+            settings = CommaArSettings(atlas4kEnabled = true, atlasBitrateMbps = 30, atlasFps = 20),
+            primaryCameraName = "atlas_hq",
+            capabilities = atlasCaps,
+            hqConnected = true,
+            host = "192.168.1.117",
+            thermalTier = com.openradar.core.engine.ar.ThermalThrottleTier.NOMINAL,
+            commaOnroad = true,
+        )
+        assertEquals(listOf("atlas_hq"), singleAtlas.cams)
+        assertEquals("atlas_hq", singleAtlas.primary)
+        assertEquals(30_000_000, singleAtlas.hqBitrateBps)
+        assertEquals(20, singleAtlas.hqFps)
+
+        val warmAtlas = com.openradar.core.engine.ar.CommaArStreamPlanner.plan(
+            settings = CommaArSettings(atlas4kEnabled = true, atlasBitrateMbps = 25, atlasFps = 20),
+            primaryCameraName = "wide",
+            capabilities = atlasCaps,
+            hqConnected = true,
+            host = "192.168.1.117",
+            thermalTier = com.openradar.core.engine.ar.ThermalThrottleTier.WARM,
+            commaOnroad = true,
+        )
+        assertEquals(16_000_000, warmAtlas.hqBitrateBps)
+        assertEquals(15, warmAtlas.hqFps)
+
+        val deviceFallback = com.openradar.core.engine.ar.CommaArStreamPlanner.plan(
+            settings = CommaArSettings(atlas4kEnabled = true, hqDualStreamVisionEnabled = true),
+            primaryCameraName = "wide",
+            capabilities = atlasCaps,
+            hqConnected = true,
+            host = "192.168.1.117",
+            atlasUnsupported = true,
+            commaOnroad = true,
+        )
+        assertEquals("Atlas decoder failure must fall back cleanly to 4MP narrow_hq", listOf("wide", "narrow_hq"), deviceFallback.cams)
+        assertFalse(deviceFallback.atlasActive)
+
+        val atlasDisabled = com.openradar.core.engine.ar.CommaArStreamPlanner.plan(
+            settings = CommaArSettings(atlas4kEnabled = false, hqDualStreamVisionEnabled = true),
+            primaryCameraName = "wide",
+            capabilities = atlasCaps,
+            hqConnected = true,
+            host = "192.168.1.117",
+            commaOnroad = true,
+        )
+        assertEquals(listOf("wide", "narrow_hq"), atlasDisabled.cams)
+        assertEquals(15_000_000, atlasDisabled.hqBitrateBps)
+        assertEquals(20, atlasDisabled.hqFps)
+
+        val wanAtlasBlocked = com.openradar.core.engine.ar.CommaArStreamPlanner.plan(
+            settings = CommaArSettings(atlas4kEnabled = true, allowHqOverNonLan = false),
+            primaryCameraName = "atlas_hq",
+            capabilities = atlasCaps,
+            hqConnected = true,
+            host = "203.0.113.10",
+            commaOnroad = true,
+        )
+        assertFalse(wanAtlasBlocked.hqActive)
+        assertEquals(listOf("narrow"), wanAtlasBlocked.cams)
+
+        // 5. ArModeArbiter lens fallback ladder for ATLAS_HQ
+        val arbiter = ArModeArbiter()
+        val atlasLensSettings = CommaArSettings(cameraLens = ArCameraLens.ATLAS_HQ)
+        assertEquals(ArCameraLens.ATLAS_HQ, arbiter.desiredCameraLens(atlasLensSettings, 65.0, null, hqAvailable = true, atlasAvailable = true))
+        assertEquals(ArCameraLens.NARROW_HQ, arbiter.desiredCameraLens(atlasLensSettings, 65.0, null, hqAvailable = true, atlasAvailable = false))
+        assertEquals(ArCameraLens.NARROW, arbiter.desiredCameraLens(atlasLensSettings, 65.0, null, hqAvailable = false, atlasAvailable = false))
+    }
 }

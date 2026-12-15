@@ -99,6 +99,7 @@ import com.openradar.core.engine.ar.ArSceneBuilder
 import com.openradar.core.engine.ar.ArScreenPoint
 import com.openradar.core.engine.ar.ArThreatMarker
 import com.openradar.core.engine.ar.ArViewport
+import com.openradar.core.engine.ar.CommaArAtlasRect
 import com.openradar.core.engine.ar.CommaArConnectionStatus
 import com.openradar.core.engine.ar.CommaArLinkState
 import com.openradar.core.engine.ar.CommaArSettings
@@ -189,6 +190,24 @@ fun CommaArCameraSurface(
         (arState.telemetry?.camHeight ?: 0) > 0 -> arState.telemetry!!.camHeight
         else -> 760
     }
+    val atlasDisplayPanel: CommaArAtlasRect? = if (arState.activeCamera == "atlas_hq") {
+        val p = arState.telemetry?.atlas?.panels?.get("narrow")
+        val cap = arState.capabilities.atlasLayout?.narrow
+        val pw = (p?.w ?: cap?.w ?: videoW).takeIf { it > 0 } ?: videoW
+        val ph = (p?.h ?: cap?.h ?: ((videoH * 1520) / 2160)).takeIf { it > 0 } ?: ((videoH * 1520) / 2160)
+        CommaArAtlasRect(
+            x = p?.x ?: cap?.x ?: 0,
+            y = p?.y ?: cap?.y ?: 0,
+            w = pw,
+            h = ph,
+            srcCropY = 0,
+        )
+    } else {
+        null
+    }
+    val latestVideoW by rememberUpdatedState(videoW)
+    val latestVideoH by rememberUpdatedState(videoH)
+    val latestAtlasPanel by rememberUpdatedState(atlasDisplayPanel)
 
     // Subtle breathing animation for floating 3D turn chevron & orbiting patrol aircraft rings.
     // Keep as State<Float> and read ONLY inside Canvas draw lambda so CommaArCameraSurface
@@ -237,7 +256,14 @@ fun CommaArCameraSurface(
                     isOpaque = true
                     surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                         override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
-                            applyCenterCropTransform(this@apply, width, height, videoW, videoH)
+                            applyPanelCenterCropTransform(
+                                tv = this@apply,
+                                viewWidth = width,
+                                viewHeight = height,
+                                videoWidth = latestVideoW,
+                                videoHeight = latestVideoH,
+                                panelRect = latestAtlasPanel,
+                            )
                             val s = Surface(st)
                             surfaceHolder[0]?.release()
                             surfaceHolder[0] = s
@@ -246,7 +272,14 @@ fun CommaArCameraSurface(
                         }
 
                         override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
-                            applyCenterCropTransform(this@apply, width, height, videoW, videoH)
+                            applyPanelCenterCropTransform(
+                                tv = this@apply,
+                                viewWidth = width,
+                                viewHeight = height,
+                                videoWidth = latestVideoW,
+                                videoHeight = latestVideoH,
+                                panelRect = latestAtlasPanel,
+                            )
                         }
 
                         override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
@@ -260,6 +293,9 @@ fun CommaArCameraSurface(
                             if (!latestVisionEnabled) return
                             val now = SystemClock.elapsedRealtime()
                             val thermal = latestThermalState
+                            val curVideoW = latestVideoW
+                            val curVideoH = latestVideoH
+                            val curAtlasPanel = latestAtlasPanel
                             // Dedicated ~10 FPS uniform 160x90 strobe feed (matches headless CommaArClient so
                             // AR mode never interleaves 320x320 and 160x90 frames or aliases 2-4 Hz lightbars).
                             val strobeSampler = latestStrobeSampler
@@ -268,7 +304,7 @@ fun CommaArCameraSurface(
                                 now - lastStrobeSampleMs[0] >= 100L
                             ) {
                                 lastStrobeSampleMs[0] = now
-                                val sBmp = runCatching { this@apply.getBitmap(160, 90) }.getOrNull()
+                                val sBmp = captureSurfaceBitmap(this@apply, 160, 90, curVideoH, curAtlasPanel)
                                 if (sBmp != null) {
                                     strobeSampler(sBmp)
                                     if (!sBmp.isRecycled) sBmp.recycle()
@@ -282,12 +318,16 @@ fun CommaArCameraSurface(
                                 val bmp = if (useHorizonZoom) {
                                     val zw = this@apply.width.coerceIn(320, 640)
                                     val zh = this@apply.height.coerceIn(240, 384)
-                                    runCatching { this@apply.getBitmap(zw, zh) }.getOrNull()
+                                    captureSurfaceBitmap(this@apply, zw, zh, curVideoH, curAtlasPanel)
                                 } else {
-                                    runCatching { this@apply.getBitmap(320, 320) }.getOrNull()
+                                    captureSurfaceBitmap(this@apply, 320, 320, curVideoH, curAtlasPanel)
                                 }
                                 if (bmp != null) {
-                                    sampler(bmp, this@apply.width.toFloat(), this@apply.height.toFloat(), useHorizonZoom)
+                                    // When atlas_hq panel is cropped directly from the full panel rect,
+                                    // pass (0, 0) so MultiEntityTracker maps normalized coords 1:1 to panel pixels.
+                                    val vpW = if (curAtlasPanel != null) 0f else this@apply.width.toFloat()
+                                    val vpH = if (curAtlasPanel != null) 0f else this@apply.height.toFloat()
+                                    sampler(bmp, vpW, vpH, useHorizonZoom)
                                     if (!bmp.isRecycled) bmp.recycle()
                                 }
                             }
@@ -302,9 +342,11 @@ fun CommaArCameraSurface(
                                 lastSignOcrSampleMs[0] = now
                                 // Capture at native stream resolution (1344x760) instead of downscaled 800x480 screen size
                                 // so distant highway speed-limit signs retain ~2.8x more pixels for night OCR.
-                                val w = videoW.coerceIn(640, 1344)
-                                val h = videoH.coerceIn(360, 760)
-                                val hiBmp = runCatching { this@apply.getBitmap(w, h) }.getOrNull()
+                                val srcW = curAtlasPanel?.w ?: curVideoW
+                                val srcH = curAtlasPanel?.h ?: curVideoH
+                                val w = srcW.coerceIn(640, 1344)
+                                val h = srcH.coerceIn(360, 760)
+                                val hiBmp = captureSurfaceBitmap(this@apply, w, h, curVideoH, curAtlasPanel)
                                 if (hiBmp != null) {
                                     ocrSampler(hiBmp)
                                     if (!hiBmp.isRecycled) hiBmp.recycle()
@@ -317,7 +359,14 @@ fun CommaArCameraSurface(
             },
             update = { tv ->
                 if (tv.width > 0 && tv.height > 0) {
-                    applyCenterCropTransform(tv, tv.width, tv.height, videoW, videoH)
+                    applyPanelCenterCropTransform(
+                        tv = tv,
+                        viewWidth = tv.width,
+                        viewHeight = tv.height,
+                        videoWidth = videoW,
+                        videoHeight = videoH,
+                        panelRect = atlasDisplayPanel,
+                    )
                 }
             },
             modifier = Modifier.fillMaxSize(),
@@ -347,6 +396,7 @@ fun CommaArCameraSurface(
             activeTelemetry?.focalPx,
             activeTelemetry?.calibTransform,
             activeTelemetry?.streamCalibs,
+            activeTelemetry?.atlas,
             activeTelemetry?.rpyCalib,
             activeTelemetry?.wideFromDeviceEuler,
             videoW,
@@ -737,25 +787,72 @@ fun CommaArCameraSurface(
     }
 }
 
-private fun applyCenterCropTransform(
+private fun applyPanelCenterCropTransform(
     tv: TextureView,
     viewWidth: Int,
     viewHeight: Int,
     videoWidth: Int,
     videoHeight: Int,
+    panelRect: CommaArAtlasRect? = null,
 ) {
     if (viewWidth <= 0 || viewHeight <= 0 || videoWidth <= 0 || videoHeight <= 0) return
     val vw = viewWidth.toFloat()
     val vh = viewHeight.toFloat()
     val cw = videoWidth.toFloat()
     val ch = videoHeight.toFloat()
-    val cropScale = max(vw / cw, vh / ch)
-    val sx = (cw * cropScale) / vw
-    val sy = (ch * cropScale) / vh
-    val matrix = Matrix().apply {
-        setScale(sx, sy, vw * 0.5f, vh * 0.5f)
+    val matrix = if (panelRect != null && panelRect.w > 0 && panelRect.h > 0) {
+        val px = panelRect.x.toFloat().coerceAtLeast(0f)
+        val py = panelRect.y.toFloat().coerceAtLeast(0f)
+        val pw = panelRect.w.toFloat().coerceIn(1f, cw)
+        val ph = panelRect.h.toFloat().coerceIn(1f, ch)
+        val cropScale = max(vw / pw, vh / ph)
+        val offsetX = (vw - pw * cropScale) * 0.5f
+        val offsetY = (vh - ph * cropScale) * 0.5f
+        val sx = (cw * cropScale) / vw
+        val sy = (ch * cropScale) / vh
+        val tx = offsetX - px * cropScale
+        val ty = offsetY - py * cropScale
+        Matrix().apply {
+            setScale(sx, sy)
+            postTranslate(tx, ty)
+        }
+    } else {
+        val cropScale = max(vw / cw, vh / ch)
+        val sx = (cw * cropScale) / vw
+        val sy = (ch * cropScale) / vh
+        Matrix().apply {
+            setScale(sx, sy, vw * 0.5f, vh * 0.5f)
+        }
     }
     tv.setTransform(matrix)
+}
+
+/**
+ * Captures a bitmap from `TextureView` while stripping the bottom `wide` panel whenever
+ * 4K `atlas_hq` (`2688×2160`) is rendered directly, since `TextureView.getBitmap()` returns the
+ * raw untransformed `SurfaceTexture` rather than the GPU `setTransform` panel crop.
+ */
+private fun captureSurfaceBitmap(
+    tv: TextureView,
+    targetW: Int,
+    targetH: Int,
+    videoHeight: Int,
+    panelRect: CommaArAtlasRect?,
+): Bitmap? {
+    if (panelRect == null || panelRect.h <= 0 || videoHeight <= 0 || panelRect.h >= videoHeight) {
+        return runCatching { tv.getBitmap(targetW, targetH) }.getOrNull()
+    }
+    val panelHFrac = (panelRect.h.toFloat() / videoHeight.toFloat()).coerceIn(0.35f, 1.0f)
+    val fullH = (targetH / panelHFrac).roundToInt().coerceAtLeast(targetH)
+    val raw = runCatching { tv.getBitmap(targetW, fullH) }.getOrNull() ?: return null
+    val cropY = ((panelRect.y.toFloat() / videoHeight.toFloat()) * raw.height).roundToInt()
+        .coerceIn(0, (raw.height - 1).coerceAtLeast(0))
+    val cropH = targetH.coerceIn(1, (raw.height - cropY).coerceAtLeast(1))
+    val cropped = runCatching { Bitmap.createBitmap(raw, 0, cropY, raw.width, cropH) }.getOrNull()
+    if (cropped !== raw && !raw.isRecycled) {
+        raw.recycle()
+    }
+    return cropped
 }
 
 private fun DrawScope.drawRibbonPolygon(
@@ -1700,11 +1797,14 @@ private fun CommaArTopBar(
                             maxLines = 1,
                         )
                     }
-                    if (arState.hqStreamActive) {
-                        val hqLabel = if (arState.hqVideoFps > 0.5f) "4MP:${arState.hqVideoFps.roundToInt()}f" else "4MP"
+                    if (arState.hqStreamActive || arState.atlasActive) {
+                        val isAtlas = arState.atlasActive
+                        val hqFps = if (arState.hqVideoFps > 0.5f) arState.hqVideoFps else if (isAtlas) arState.videoFps else 0f
+                        val prefix = if (isAtlas) "4K" else "4MP"
+                        val hqLabel = if (hqFps > 0.5f) "$prefix:${hqFps.roundToInt()}f" else prefix
                         Text(
                             text = hqLabel,
-                            color = Obsidian.Cyan,
+                            color = if (isAtlas) Obsidian.Emerald else Obsidian.Cyan,
                             fontSize = if (compact) 9.sp else 10.sp,
                             fontWeight = FontWeight.ExtraBold,
                             fontFamily = FontFamily.Monospace,
@@ -1788,6 +1888,7 @@ private fun CommaArTopBar(
                 }
                 val lensChipText = when (configuredLens) {
                     ArCameraLens.AUTO -> "A:${arState.activeCamera.take(1).uppercase(Locale.US)}"
+                    ArCameraLens.ATLAS_HQ -> "4K·ATL"
                     ArCameraLens.NARROW_HQ -> "4MP·N"
                     ArCameraLens.WIDE_HQ -> "4MP·W"
                     else -> configuredLens.name.take(4)

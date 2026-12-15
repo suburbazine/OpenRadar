@@ -1389,16 +1389,28 @@ class RadarEngineController(private val appContext: Context) {
         dashcamRecorder.startManualRecording()
         commaArClient.setManualRecording(true)
         refreshArModeAndLens()
-        val qualityLabel = if (arSt.hqStreamActive || arSt.hqReady) "4MP" else arSt.activeCamera.uppercase(Locale.US)
+        val qualityLabel = when {
+            arSt.atlasActive || (arSt.atlasReady && cfg.atlas4kEnabled) -> "4K Atlas"
+            arSt.hqStreamActive || arSt.hqReady -> "4MP"
+            else -> arSt.activeCamera.uppercase(Locale.US)
+        }
         _sabreFeedback.value = System.currentTimeMillis() to "Recording started ($qualityLabel)"
     }
 
     fun cycleArCameraLens() {
-        val hqReady = commaArState.value.hqReady
-        val next = when (settings.value.commaAr.cameraLens) {
+        val arSt = commaArState.value
+        val cfg = settings.value.commaAr
+        val hqReady = arSt.hqReady
+        val atlasReady = arSt.atlasReady && cfg.atlas4kEnabled
+        val next = when (cfg.cameraLens) {
             ArCameraLens.AUTO -> ArCameraLens.WIDE
             ArCameraLens.WIDE -> ArCameraLens.NARROW
-            ArCameraLens.NARROW -> if (hqReady) ArCameraLens.WIDE_HQ else ArCameraLens.QCAM
+            ArCameraLens.NARROW -> when {
+                atlasReady -> ArCameraLens.ATLAS_HQ
+                hqReady -> ArCameraLens.WIDE_HQ
+                else -> ArCameraLens.QCAM
+            }
+            ArCameraLens.ATLAS_HQ -> if (hqReady) ArCameraLens.WIDE_HQ else ArCameraLens.QCAM
             ArCameraLens.WIDE_HQ -> if (hqReady) ArCameraLens.NARROW_HQ else ArCameraLens.QCAM
             ArCameraLens.NARROW_HQ -> ArCameraLens.QCAM
             ArCameraLens.QCAM -> ArCameraLens.AUTO
@@ -1444,7 +1456,8 @@ class RadarEngineController(private val appContext: Context) {
         val speedMph = _engineState.value.pose?.speedMph
             ?: (commaArState.value.telemetry?.vEgoMps?.let { it * 2.2369362920544 } ?: 0.0)
         val arSt = commaArState.value
-        val preferWideDualHq = arSt.hqReady &&
+        val atlasAvailable = arSt.atlasReady && cfg.atlas4kEnabled
+        val preferWideDualHq = (arSt.hqReady || atlasAvailable) &&
             arSt.capabilities.multiStream &&
             ((cfg.hqDualStreamVisionEnabled && cfg.tboxVisionEnabled) || cfg.hqDashcamEnabled || dashcamState.value.manualRecording)
         val desiredCam = arModeArbiter.desiredCameraName(
@@ -1454,6 +1467,7 @@ class RadarEngineController(private val appContext: Context) {
             currentCameraName = arSt.activeCamera,
             hqAvailable = arSt.hqReady,
             preferWideForDualHq = preferWideDualHq,
+            atlasAvailable = atlasAvailable,
         )
         commaArClient.setCamera(desiredCam, userRequested = userRequestedLens)
     }

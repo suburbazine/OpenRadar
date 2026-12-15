@@ -11,6 +11,7 @@ import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import com.openradar.core.engine.ar.ArCameraLens
+import com.openradar.core.engine.ar.CommaArAtlasRect
 import com.openradar.core.engine.ar.CommaArCapabilities
 import com.openradar.core.engine.ar.CommaArCodec
 import com.openradar.core.engine.ar.CommaArConnectionStatus
@@ -42,6 +43,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -215,6 +217,8 @@ class CommaArClient(
     @Volatile private var hevcEverSucceeded: Boolean = false
     @Volatile private var consecutiveHevcConfigFailures: Int = 0
     @Volatile private var hevcUnsupportedOnDevice: Boolean = false
+    @Volatile private var consecutiveAtlasConfigFailures: Int = 0
+    @Volatile private var atlasUnsupportedOnDevice: Boolean = false
     @Volatile private var lastRecoveryKeyframeReqMs: Long = 0L
 
     // Secondary 4MP HQ headless decoder state (ONLY accessed on hqDecoderExecutor!)
@@ -247,7 +251,10 @@ class CommaArClient(
             prev.wsPort != settings.wsPort ||
             prev.discoveryPort != settings.discoveryPort ||
             prev.autoDiscover != settings.autoDiscover
-        val streamParamsChanged = prev.hqDualStreamVisionEnabled != settings.hqDualStreamVisionEnabled ||
+        val streamParamsChanged = prev.atlas4kEnabled != settings.atlas4kEnabled ||
+            prev.atlasBitrateMbps != settings.atlasBitrateMbps ||
+            prev.atlasFps != settings.atlasFps ||
+            prev.hqDualStreamVisionEnabled != settings.hqDualStreamVisionEnabled ||
             prev.hqDashcamEnabled != settings.hqDashcamEnabled ||
             prev.hqBitrateMbps != settings.hqBitrateMbps ||
             prev.hqFps != settings.hqFps ||
@@ -345,12 +352,17 @@ class CommaArClient(
             "qcam" -> "qcam"
             "narrow_hq" -> "narrow_hq"
             "wide_hq" -> "wide_hq"
+            "atlas_hq", "atlas" -> "atlas_hq"
             else -> "wide"
         }
         if (userRequested) {
             consecutiveHevcConfigFailures = 0
             if (hevcEverSucceeded) {
                 hevcUnsupportedOnDevice = false
+            }
+            if (normalized == "atlas_hq") {
+                consecutiveAtlasConfigFailures = 0
+                atlasUnsupportedOnDevice = false
             }
         }
         val effective = if (hevcUnsupportedOnDevice && normalized != "qcam") "qcam" else normalized
@@ -385,7 +397,7 @@ class CommaArClient(
     fun requestKeyframe(cameraName: String) {
         val ws = activeWebSocket ?: return
         if (!wsConnected.get()) return
-        if (serverCapabilities.multiStream || serverCapabilities.hq4mp) {
+        if (serverCapabilities.multiStream || serverCapabilities.hq4mp || serverCapabilities.atlas4k) {
             runCatching { ws.send("""{"cmd":"request_keyframe","cam":"$cameraName"}""") }
         } else {
             runCatching { ws.send("""{"cmd":"set_camera","cam":"$cameraName"}""") }
@@ -403,6 +415,7 @@ class CommaArClient(
             hevcUnsupported = hevcUnsupportedOnDevice,
             commaOnroad = commaOnroadOverride ?: (latestTelemetry?.started != false),
             manualRecording = manualRecordingActive,
+            atlasUnsupported = atlasUnsupportedOnDevice,
         )
 
     private fun syncStreamsWithServer(forceResend: Boolean = false) = synchronized(streamSyncLock) {
@@ -573,13 +586,18 @@ class CommaArClient(
                     val capsObj = obj?.get("capabilities") as? JsonObject
                     val hqObj = obj?.get("hq") as? JsonObject
                     val hqCap = capsObj?.get("hq4mp")?.jsonPrimitive?.booleanOrNull == true
+                    val atlasCap = capsObj?.get("atlas4k")?.jsonPrimitive?.booleanOrNull == true
                     val hqConn = hqObj?.get("connected")?.jsonPrimitive?.booleanOrNull == true
                     val modeTxt = if (started) {
                         if (wideReady) "Onroad · HEVC IDR ready" else "Onroad · Warming cameras"
                     } else {
                         "Parked (Idle)"
                     }
-                    val hqTxt = if (hqCap && hqConn) " · 4MP HQ ready" else ""
+                    val hqTxt = when {
+                        atlasCap && hqConn -> " · 4K Atlas ready"
+                        hqCap && hqConn -> " · 4MP HQ ready"
+                        else -> ""
+                    }
                     "OK ($host:$port · ${rttMs} ms) · $modeTxt$hqTxt · $clients client(s)"
                 }
             }
@@ -776,7 +794,7 @@ class CommaArClient(
                 while (isActive && running && gen == wsGeneration.get() && !closedSignal.get()) {
                     delay(200L)
                     if (wsConnected.get() &&
-                        serverCapabilities.hq4mp &&
+                        (serverCapabilities.hq4mp || serverCapabilities.atlas4k) &&
                         !serverHqConnected &&
                         latestTelemetry?.started == true
                     ) {
@@ -845,8 +863,8 @@ class CommaArClient(
                     it.copy(
                         activeCamera = newCam,
                         activeStreams = listOf(newCam),
-                        hqStreamActive = newCam == "narrow_hq" || newCam == "wide_hq",
-                        hqStreamName = newCam.takeIf { c -> c == "narrow_hq" || c == "wide_hq" },
+                        hqStreamActive = CommaArVideoFrameHeader.isHqCameraName(newCam),
+                        hqStreamName = newCam.takeIf { c -> CommaArVideoFrameHeader.isHqCameraName(c) },
                     )
                 }
             }
@@ -864,7 +882,7 @@ class CommaArClient(
                 activeServerHqFps = fps
                 primaryCamId = CommaArVideoFrameHeader.camIdForName(primary)
                     .takeIf { it >= 0 } ?: primaryCamId
-                val hqCam = cams.firstOrNull { it == "narrow_hq" || it == "wide_hq" }
+                val hqCam = cams.firstOrNull { CommaArVideoFrameHeader.isHqCameraName(it) }
                 _state.update {
                     it.copy(
                         activeCamera = primary,
@@ -1014,7 +1032,14 @@ class CommaArClient(
                 awaitingKeyframe = true
                 return
             }
-            if (!reconfigureCodecLocked(mime, hdr.width, hdr.height, if (useHeadlessVision) null else uiSurface)) {
+            if (!reconfigureCodecLocked(
+                    mime = mime,
+                    width = hdr.width,
+                    height = hdr.height,
+                    surface = if (useHeadlessVision) null else uiSurface,
+                    isAtlas = hdr.isAtlasStream,
+                )
+            ) {
                 return
             }
             configuredHeadless = useHeadlessVision
@@ -1066,6 +1091,7 @@ class CommaArClient(
                                 val outImg = runCatching { codec.getOutputImage(outIdx) }.getOrNull()
                                 if (outImg != null) {
                                     val wallNow = System.currentTimeMillis()
+                                    val atlasPanel = if (hdr.isAtlasStream) resolveAtlasNarrowPanelBounds(outImg) else null
                                     try {
                                         if (wantStrobe) {
                                             lastStrobeEmitMs = nowMs
@@ -1075,6 +1101,7 @@ class CommaArClient(
                                                 dstW = STROBE_SAMPLE_W,
                                                 dstH = STROBE_SAMPLE_H,
                                                 roi = VisionRoi.FULL,
+                                                panelBounds = atlasPanel,
                                             )
                                             if (strobeRoi != null) {
                                                 onStrobeArgbFrame?.invoke(
@@ -1096,11 +1123,12 @@ class CommaArClient(
                                                 dstW = VISION_SAMPLE_SIZE,
                                                 dstH = VISION_SAMPLE_SIZE,
                                                 roi = targetRoi,
+                                                panelBounds = atlasPanel,
                                             )
                                             if (actualRoi != null) {
                                                 headlessFramesEmitted++
                                                 if (headlessFramesEmitted == 1L) {
-                                                    Log.i(TAG, "Headless vision decode active (${hdr.codecName} ${outImg.width}x${outImg.height}, crop=${outImg.cropRect})")
+                                                    Log.i(TAG, "Headless vision decode active (${hdr.codecName} ${outImg.width}x${outImg.height}, crop=${outImg.cropRect}, panel=$atlasPanel)")
                                                 }
                                                 onVisionArgbFrame?.invoke(
                                                     visionArgbScratch,
@@ -1115,7 +1143,15 @@ class CommaArClient(
                                             lastSignProbeEmitMs = nowMs
                                             val slot = signOcrSlotIndex++
                                             val scanLeft = !headlessSignBurstTracker.isBurstActive && (slot % 10) >= 8
-                                            val frame = extractNativeSignOcrLuma(outImg, signOcrScratch, scanLeft, slot, nowMs, wallNow)
+                                            val frame = extractNativeSignOcrLuma(
+                                                image = outImg,
+                                                outArgb = signOcrScratch,
+                                                scanLeftSide = scanLeft,
+                                                slotIndex = slot,
+                                                nowMs = nowMs,
+                                                wallNowMs = wallNow,
+                                                panelBounds = atlasPanel,
+                                            )
                                             if (frame != null) {
                                                 frame.burstJob?.let { onVisionSignBurstJob?.invoke(it) }
                                                 if (frame.emitLiveOcr) {
@@ -1159,6 +1195,11 @@ class CommaArClient(
                     videoHeight = hdr.height,
                     videoFps = currentFps,
                     frameId = hdr.frameId,
+                    hqStreamActive = if (hdr.isHqStream) true else it.hqStreamActive,
+                    hqStreamName = if (hdr.isHqStream) hdr.camName else it.hqStreamName,
+                    hqVideoWidth = if (hdr.isHqStream) hdr.width else it.hqVideoWidth,
+                    hqVideoHeight = if (hdr.isHqStream) hdr.height else it.hqVideoHeight,
+                    hqVideoFps = if (hdr.isHqStream) currentFps else it.hqVideoFps,
                     lastError = null,
                 )
             }
@@ -1238,7 +1279,7 @@ class CommaArClient(
                 hqAwaitingKeyframe = true
                 return
             }
-            if (!reconfigureHqCodecLocked(mime, hdr.width, hdr.height)) {
+            if (!reconfigureHqCodecLocked(mime, hdr.width, hdr.height, isAtlas = hdr.isAtlasStream)) {
                 return
             }
             hqAwaitingKeyframe = false
@@ -1285,7 +1326,14 @@ class CommaArClient(
                                     hqLastSignProbeEmitMs = nowMs
                                     val slot = hqSignOcrSlotIndex++
                                     val scanLeft = !hqSignBurstTracker.isBurstActive && (slot % 10) >= 8
-                                    val frame = extractHqTelephotoSignOcrLuma(outImg, scanLeft, slot, nowMs, wallNow)
+                                    val frame = extractHqTelephotoSignOcrLuma(
+                                        image = outImg,
+                                        scanLeftSide = scanLeft,
+                                        slotIndex = slot,
+                                        nowMs = nowMs,
+                                        wallNowMs = wallNow,
+                                        isAtlas = hdr.isAtlasStream,
+                                    )
                                     if (frame != null) {
                                         frame.burstJob?.let { onVisionSignBurstJob?.invoke(it) }
                                         if (frame.emitLiveOcr) {
@@ -1327,9 +1375,33 @@ class CommaArClient(
     }
 
     /**
+     * Resolves the pixel bounds of the top 4MP `narrow` panel inside a 4K `atlas_hq` (`2688×2160`)
+     * frame, guaranteeing zero bleed from the bottom `wide` panel (`y >= 1520`) into Sign OCR or vision.
+     */
+    private fun resolveAtlasNarrowPanelBounds(image: Image): CommaArAtlasRect {
+        val crop = image.cropRect
+        val baseLeft = crop.left.coerceAtLeast(0)
+        val baseTop = crop.top.coerceAtLeast(0)
+        val fullW = crop.width().takeIf { it > 0 } ?: image.width
+        val fullH = crop.height().takeIf { it > 0 } ?: image.height
+        val telemPanel = latestTelemetry?.atlas?.panels?.get("narrow")
+        val capPanel = serverCapabilities.atlasLayout?.narrow
+        val rawX = telemPanel?.x ?: capPanel?.x ?: 0
+        val rawY = telemPanel?.y ?: capPanel?.y ?: 0
+        val rawW = (telemPanel?.w ?: capPanel?.w ?: fullW).takeIf { it > 0 } ?: fullW
+        val rawH = (telemPanel?.h ?: capPanel?.h ?: ((fullH * 1520) / 2160)).takeIf { it > 0 } ?: ((fullH * 1520) / 2160)
+        val px = (baseLeft + rawX).coerceIn(baseLeft, (baseLeft + fullW - 64).coerceAtLeast(baseLeft))
+        val py = (baseTop + rawY).coerceIn(baseTop, (baseTop + fullH - 64).coerceAtLeast(baseTop))
+        val pw = rawW.coerceIn(64, (baseLeft + fullW - px).coerceAtLeast(64))
+        val ph = rawH.coerceIn(64, (baseTop + fullH - py).coerceAtLeast(64))
+        return CommaArAtlasRect(x = px, y = py, w = pw, h = ph, srcCropY = 0)
+    }
+
+    /**
      * Extracts a 1:1 native 4MP (`2688×1520` telephoto, `focalPx=2283`) Y-luma crop of the road
      * shoulder (`step=1`, ~5.4× linear / ~29× pixel-area zoom vs wide!) for PassingSignBurstTracker
-     * and daylight/night Sign OCR.
+     * and daylight/night Sign OCR. For 4K `atlas_hq` (`2688×2160`), restricts extraction strictly
+     * inside the top WDR+sharpened `narrow` panel (`y=[0..1520)`) with zero seam bleed.
      */
     private fun extractHqTelephotoSignOcrLuma(
         image: Image,
@@ -1337,14 +1409,27 @@ class CommaArClient(
         slotIndex: Int,
         nowMs: Long,
         wallNowMs: Long,
+        isAtlas: Boolean = false,
     ): NativeSignOcrFrame? {
         val planes = image.planes
         if (planes.isEmpty()) return null
-        val crop = image.cropRect
-        val cropLeft = crop.left.coerceAtLeast(0)
-        val cropTop = crop.top.coerceAtLeast(0)
-        val srcW = crop.width().takeIf { it > 0 } ?: image.width
-        val srcH = crop.height().takeIf { it > 0 } ?: image.height
+        val cropLeft: Int
+        val cropTop: Int
+        val srcW: Int
+        val srcH: Int
+        if (isAtlas) {
+            val panel = resolveAtlasNarrowPanelBounds(image)
+            cropLeft = panel.x
+            cropTop = panel.y
+            srcW = panel.w
+            srcH = panel.h
+        } else {
+            val crop = image.cropRect
+            cropLeft = crop.left.coerceAtLeast(0)
+            cropTop = crop.top.coerceAtLeast(0)
+            srcW = crop.width().takeIf { it > 0 } ?: image.width
+            srcH = crop.height().takeIf { it > 0 } ?: image.height
+        }
         if (srcW < 64 || srcH < 64) return null
 
         // On 8 mm telephoto (narrow_hq 2688x1520), roadside signs sit squarely in the outer 51% horizontally
@@ -1499,21 +1584,22 @@ class CommaArClient(
             hqLastSignToneLogMs = nowMs
             val burstLabel = if (hqSignBurstTracker.isBurstActive) "CAPTURING" else "idle"
             val cropLabel = brightCrop?.let { "${it.width}x${it.height}->2x" } ?: "full"
+            val srcTag = if (isAtlas) "atlas_4k_wdr" else "narrow_hq_4mp"
             Log.i(
                 "SignOcrTone",
                 "mode=$mode mean=${stats.meanLuma} p95=${stats.p95Luma} max=${stats.maxLuma} " +
-                    "roi=${dstW}x${dstH} step=$step burst=$burstLabel crop=$cropLabel side=${if (scanLeftSide) "L" else "R"} src=narrow_hq_4mp",
+                    "roi=${dstW}x${dstH} step=$step burst=$burstLabel crop=$cropLabel side=${if (scanLeftSide) "L" else "R"} src=$srcTag",
             )
         }
         return NativeSignOcrFrame(dstW, dstH, brightCrop, burstJob, wantLiveOcr)
     }
 
-    private fun reconfigureHqCodecLocked(mime: String, width: Int, height: Int): Boolean {
+    private fun reconfigureHqCodecLocked(mime: String, width: Int, height: Int, isAtlas: Boolean = false): Boolean {
         releaseHqCodecLocked()
         return try {
             val codec = MediaCodec.createDecoderByType(mime)
             val format = MediaFormat.createVideoFormat(mime, width, height)
-            format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(width * height, 4 * 1024 * 1024))
+            format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(width * height, MIN_ATLAS_INPUT_BUFFER_BYTES))
             format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
             runCatching { format.setInteger(MediaFormat.KEY_PRIORITY, 1) }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -1526,13 +1612,31 @@ class CommaArClient(
             hqConfiguredMime = mime
             hqConfiguredWidth = width
             hqConfiguredHeight = height
-            Log.i(TAG, "Secondary 4MP HQ decoder active ($mime ${width}x${height})")
+            if (isAtlas) {
+                consecutiveAtlasConfigFailures = 0
+            }
+            Log.i(TAG, "Secondary ${if (isAtlas) "4K Atlas" else "4MP HQ"} decoder active ($mime ${width}x${height})")
             true
         } catch (err: Exception) {
             Log.w(TAG, "Failed to configure HQ MediaCodec ($mime ${width}x${height}): ${err.message}")
             releaseHqCodecLocked()
             secondaryHqSignOcrRunning = false
+            if (isAtlas) {
+                handleAtlasConfigFailure("Secondary 4K Atlas decoder unsupported; falling back to 4MP narrow_hq")
+            }
             false
+        }
+    }
+
+    private fun handleAtlasConfigFailure(reason: String) {
+        consecutiveAtlasConfigFailures++
+        if (consecutiveAtlasConfigFailures >= 2 && !atlasUnsupportedOnDevice) {
+            atlasUnsupportedOnDevice = true
+            Log.w(TAG, reason)
+            _state.update { it.copy(lastError = reason) }
+            scope.launch {
+                syncStreamsWithServer(forceResend = true)
+            }
         }
     }
 
@@ -1564,13 +1668,17 @@ class CommaArClient(
                 val root = CommaArCodec.json.parseToJsonElement(body).jsonObject
                 val capsObj = root["capabilities"] as? JsonObject
                 val caps = if (capsObj != null) {
-                    CommaArCapabilities(
-                        multiStream = capsObj["multiStream"]?.jsonPrimitive?.booleanOrNull == true,
-                        hq4mp = capsObj["hq4mp"]?.jsonPrimitive?.booleanOrNull == true,
-                        maxHqWidth = capsObj["maxHqWidth"]?.jsonPrimitive?.intOrNull ?: 2688,
-                        maxHqHeight = capsObj["maxHqHeight"]?.jsonPrimitive?.intOrNull ?: 1520,
-                        maxHqBitrateBps = capsObj["maxHqBitrateBps"]?.jsonPrimitive?.intOrNull ?: 25_000_000,
-                    )
+                    runCatching { CommaArCodec.json.decodeFromJsonElement<CommaArCapabilities>(capsObj) }
+                        .getOrElse {
+                            CommaArCapabilities(
+                                multiStream = capsObj["multiStream"]?.jsonPrimitive?.booleanOrNull == true,
+                                hq4mp = capsObj["hq4mp"]?.jsonPrimitive?.booleanOrNull == true,
+                                atlas4k = capsObj["atlas4k"]?.jsonPrimitive?.booleanOrNull == true,
+                                maxHqWidth = capsObj["maxHqWidth"]?.jsonPrimitive?.intOrNull ?: 2688,
+                                maxHqHeight = capsObj["maxHqHeight"]?.jsonPrimitive?.intOrNull ?: 1520,
+                                maxHqBitrateBps = capsObj["maxHqBitrateBps"]?.jsonPrimitive?.intOrNull ?: 25_000_000,
+                            )
+                        }
                 } else {
                     CommaArCapabilities()
                 }
@@ -1581,7 +1689,8 @@ class CommaArClient(
                 Log.i(
                     TAG,
                     "Health capabilities ($host:$port): multiStream=${caps.multiStream} " +
-                        "hq4mp=${caps.hq4mp} hqConnected=$hqConnected max=${caps.maxHqWidth}x${caps.maxHqHeight}",
+                        "hq4mp=${caps.hq4mp} atlas4k=${caps.atlas4k} hqConnected=$hqConnected " +
+                        "max=${caps.maxHqWidth}x${caps.maxHqHeight} maxBps=${caps.maxHqBitrateBps}",
                 )
             }
         }
@@ -1608,19 +1717,31 @@ class CommaArClient(
         slotIndex: Int,
         nowMs: Long,
         wallNowMs: Long,
+        panelBounds: CommaArAtlasRect? = null,
     ): NativeSignOcrFrame? {
         val planes = image.planes
         if (planes.isEmpty()) return null
-        val crop = image.cropRect
-        val cropLeft = crop.left.coerceAtLeast(0)
-        val cropTop = crop.top.coerceAtLeast(0)
-        val srcW = crop.width().takeIf { it > 0 } ?: image.width
-        val srcH = crop.height().takeIf { it > 0 } ?: image.height
+        val cropLeft: Int
+        val cropTop: Int
+        val srcW: Int
+        val srcH: Int
+        if (panelBounds != null) {
+            cropLeft = panelBounds.x
+            cropTop = panelBounds.y
+            srcW = panelBounds.w
+            srcH = panelBounds.h
+        } else {
+            val crop = image.cropRect
+            cropLeft = crop.left.coerceAtLeast(0)
+            cropTop = crop.top.coerceAtLeast(0)
+            srcW = crop.width().takeIf { it > 0 } ?: image.width
+            srcH = crop.height().takeIf { it > 0 } ?: image.height
+        }
         if (srcW < 64 || srcH < 64) return null
 
-        val xFrac0 = if (scanLeftSide) 0.01f else 0.40f
+        val xFrac0 = if (scanLeftSide) 0.01f else if (panelBounds != null) 0.48f else 0.40f
         val xFrac1 = if (scanLeftSide) 0.52f else 0.99f
-        val yFrac0 = 0.12f
+        val yFrac0 = if (panelBounds != null) 0.16f else 0.12f
         val yFrac1 = 0.66f
 
         val rx0 = cropLeft + (srcW * xFrac0).toInt().coerceIn(0, srcW - 2)
@@ -1725,6 +1846,7 @@ class CommaArClient(
                 scanLeftSide = scanLeftSide,
                 nowMs = wallNowMs,
                 isNeutralWhiteChromaAt = uvChromaCheck,
+                innerMarginFrac = if (panelBounds != null) 0.06f else 0.14f,
             )
             burstJob = headlessSignBurstTracker.update(cand, wallNowMs)
             wantLiveOcr = !headlessSignBurstTracker.isBurstActive &&
@@ -1771,30 +1893,43 @@ class CommaArClient(
             lastSignToneLogMs = nowMs
             val burstLabel = if (headlessSignBurstTracker.isBurstActive) "CAPTURING" else "idle"
             val cropLabel = brightCrop?.let { "${it.width}x${it.height}->2x" } ?: "full"
+            val srcTag = if (panelBounds != null) "atlas_4k_wdr_primary" else "hevc_y"
             Log.i(
                 "SignOcrTone",
                 "mode=$mode mean=${stats.meanLuma} p95=${stats.p95Luma} max=${stats.maxLuma} " +
-                    "roi=${dstW}x${dstH} burst=$burstLabel crop=$cropLabel side=${if (scanLeftSide) "L" else "R"} src=hevc_y",
+                    "roi=${dstW}x${dstH} step=$step burst=$burstLabel crop=$cropLabel side=${if (scanLeftSide) "L" else "R"} src=$srcTag",
             )
         }
         return NativeSignOcrFrame(dstW, dstH, brightCrop, burstJob, wantLiveOcr)
     }
 
-    /** Fast subsampled YUV_420_888 -> 320x320 ARGB conversion with optional Horizon-Zoom ROI (~1.2 ms, zero allocations). */
+    /** Fast subsampled YUV_420_888 -> 320x320 ARGB conversion with optional Horizon-Zoom ROI & Atlas panel bounds (~1.2 ms, zero allocations). */
     private fun subsampleYuv420ToArgb(
         image: Image,
         outArgb: IntArray,
         dstW: Int,
         dstH: Int,
         roi: VisionRoi = VisionRoi.FULL,
+        panelBounds: CommaArAtlasRect? = null,
     ): VisionRoi? {
         val planes = image.planes
         if (planes.size < 3) return null
-        val crop = image.cropRect
-        val cropLeft = crop.left.coerceAtLeast(0)
-        val cropTop = crop.top.coerceAtLeast(0)
-        val srcW = crop.width().takeIf { it > 0 } ?: image.width
-        val srcH = crop.height().takeIf { it > 0 } ?: image.height
+        val cropLeft: Int
+        val cropTop: Int
+        val srcW: Int
+        val srcH: Int
+        if (panelBounds != null) {
+            cropLeft = panelBounds.x
+            cropTop = panelBounds.y
+            srcW = panelBounds.w
+            srcH = panelBounds.h
+        } else {
+            val crop = image.cropRect
+            cropLeft = crop.left.coerceAtLeast(0)
+            cropTop = crop.top.coerceAtLeast(0)
+            srcW = crop.width().takeIf { it > 0 } ?: image.width
+            srcH = crop.height().takeIf { it > 0 } ?: image.height
+        }
         if (srcW <= 0 || srcH <= 0 || outArgb.size < dstW * dstH) return null
 
         val roiOffX = if (roi.isFullFrame) 0 else (srcW * roi.x0).toInt().coerceIn(0, (srcW - 16).coerceAtLeast(0))
@@ -1857,7 +1992,13 @@ class CommaArClient(
         }
     }
 
-    private fun reconfigureCodecLocked(mime: String, width: Int, height: Int, surface: Surface?): Boolean {
+    private fun reconfigureCodecLocked(
+        mime: String,
+        width: Int,
+        height: Int,
+        surface: Surface?,
+        isAtlas: Boolean = false,
+    ): Boolean {
         releaseCodecLocked()
         if (surface != null && !surface.isValid) {
             return false
@@ -1865,7 +2006,7 @@ class CommaArClient(
         return try {
             val codec = MediaCodec.createDecoderByType(mime)
             val format = MediaFormat.createVideoFormat(mime, width, height)
-            format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(width * height, 4 * 1024 * 1024))
+            format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(width * height, MIN_ATLAS_INPUT_BUFFER_BYTES))
             if (surface == null) {
                 format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
             }
@@ -1886,12 +2027,17 @@ class CommaArClient(
                 consecutiveHevcConfigFailures = 0
                 hevcUnsupportedOnDevice = false
             }
+            if (isAtlas) {
+                consecutiveAtlasConfigFailures = 0
+            }
             true
         } catch (err: Exception) {
             Log.w(TAG, "Failed to configure MediaCodec ($mime ${width}x$height): ${err.message}")
             releaseCodecLocked()
             val surfaceHealthy = surface == null || surface.isValid
-            if (mime == MediaFormat.MIMETYPE_VIDEO_HEVC && !hevcEverSucceeded && surfaceHealthy) {
+            if (isAtlas && surfaceHealthy) {
+                handleAtlasConfigFailure("4K Atlas decoder unsupported on device; falling back to 4MP narrow_hq")
+            } else if (mime == MediaFormat.MIMETYPE_VIDEO_HEVC && !hevcEverSucceeded && surfaceHealthy) {
                 consecutiveHevcConfigFailures++
                 if (consecutiveHevcConfigFailures >= 3 && !hevcUnsupportedOnDevice) {
                     hevcUnsupportedOnDevice = true
@@ -1978,7 +2124,8 @@ class CommaArClient(
 
                     val senderHost = packet.address?.hostAddress?.takeIf { it.isNotBlank() } ?: continue
                     val wsPort = beacon.wsPort.takeIf { it in 1..65535 } ?: currentSettings.wsPort
-                    if (beacon.capabilities.hq4mp || beacon.capabilities.multiStream) {
+                    val hasRichCaps = beacon.capabilities.atlas4k || beacon.capabilities.hq4mp || beacon.capabilities.multiStream
+                    if (hasRichCaps) {
                         serverCapabilities = beacon.capabilities
                     }
                     _state.update {
@@ -1986,7 +2133,7 @@ class CommaArClient(
                             host = senderHost,
                             dongleId = beacon.dongleId.ifBlank { it.dongleId },
                             carFingerprint = beacon.carFingerprint.ifBlank { it.carFingerprint },
-                            capabilities = if (beacon.capabilities.hq4mp || beacon.capabilities.multiStream) {
+                            capabilities = if (hasRichCaps) {
                                 beacon.capabilities
                             } else {
                                 it.capabilities
@@ -2033,6 +2180,7 @@ class CommaArClient(
         private const val DISCOVERY_PROBE_TOKEN = "OPENRADAR_AR_DISCOVER"
         private const val TELEMETRY_RING_CAPACITY = 32
         private const val INPUT_DEQUEUE_TIMEOUT_US = 8_000L
+        private const val MIN_ATLAS_INPUT_BUFFER_BYTES = 6 * 1024 * 1024 // >= 6 MiB per Comma AR Link v1 4K Atlas contract
         private const val VISION_SAMPLE_SIZE = 320
         private const val VISION_MIN_INTERVAL_MS = 200L // 5 FPS thermal-safe NPU budget
         private const val STROBE_SAMPLE_W = 160

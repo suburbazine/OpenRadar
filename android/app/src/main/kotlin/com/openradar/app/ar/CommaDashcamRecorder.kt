@@ -273,14 +273,18 @@ class CommaDashcamRecorder(
         }
         pruneStorageLocked()
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(nowMs))
-        val resTag = if (hdr.width >= 2000) "4MP" else "${hdr.width}p"
+        val resTag = when {
+            hdr.isAtlasStream -> "4K_ATLAS"
+            hdr.width >= 2000 -> "4MP"
+            else -> "${hdr.width}p"
+        }
         val outFile = File(loopDir, "OR_${resTag}_${stamp}_${hdr.camName}.mp4")
 
         return try {
             val fmt = MediaFormat.createVideoFormat(mime, hdr.width, hdr.height)
             fmt.setByteBuffer("csd-0", ByteBuffer.wrap(csd.csd0))
-            if (csd.csd1 != null) {
-                fmt.setByteBuffer("csd-1", ByteBuffer.wrap(csd.csd1))
+            csd.csd1?.let { csd1Bytes ->
+                fmt.setByteBuffer("csd-1", ByteBuffer.wrap(csd1Bytes))
             }
             val newMuxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             val tid = newMuxer.addTrack(fmt)
@@ -416,7 +420,9 @@ class CommaDashcamRecorder(
     }
 
     private fun isHqCamId(camId: Int): Boolean =
-        camId == CommaArVideoFrameHeader.CAM_NARROW_HQ || camId == CommaArVideoFrameHeader.CAM_WIDE_HQ
+        camId == CommaArVideoFrameHeader.CAM_NARROW_HQ ||
+            camId == CommaArVideoFrameHeader.CAM_WIDE_HQ ||
+            camId == CommaArVideoFrameHeader.CAM_ATLAS_HQ
 
     companion object {
         private const val TAG = "CommaDashcam"

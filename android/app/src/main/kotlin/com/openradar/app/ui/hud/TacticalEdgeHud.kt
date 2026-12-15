@@ -165,6 +165,7 @@ internal fun LeftControlRibbon(
                 ArCameraLens.AUTO -> "AUTO" to activeCameraName.take(1).uppercase(Locale.US)
                 ArCameraLens.WIDE -> "CAM" to "WIDE"
                 ArCameraLens.NARROW -> "CAM" to "NARR"
+                ArCameraLens.ATLAS_HQ -> "4K" to "ATL"
                 ArCameraLens.WIDE_HQ -> "4MP" to "W"
                 ArCameraLens.NARROW_HQ -> "4MP" to "N"
                 ArCameraLens.QCAM -> "CAM" to "QCAM"

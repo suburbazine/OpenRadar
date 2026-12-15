@@ -3324,6 +3324,7 @@ private fun CommaArLinkPane(
                 add(ArCameraLens.AUTO to "Auto")
                 add(ArCameraLens.WIDE to "Wide 120°")
                 add(ArCameraLens.NARROW to "Narrow")
+                add(ArCameraLens.ATLAS_HQ to "4K Atlas WDR")
                 add(ArCameraLens.WIDE_HQ to "4MP Wide")
                 add(ArCameraLens.NARROW_HQ to "4MP Narrow")
                 add(ArCameraLens.QCAM to "Qcam H.264")
@@ -3339,12 +3340,14 @@ private fun CommaArLinkPane(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text("4MP HQ Multi-Stream & Dashcam", color = Obsidian.TextPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+                Text("4K WDR Atlas & 4MP HQ Vision / Dashcam", color = Obsidian.TextPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
                 Text(
                     text = when {
+                        arState.atlasActive -> "Streaming 4K Atlas WDR (${arState.hqVideoWidth.takeIf { it > 0 } ?: 2688}×${arState.hqVideoHeight.takeIf { it > 0 } ?: 2160} · ${arState.hqBitrateBps / 1_000_000} Mbps @ ${arState.hqTargetFps} fps)"
                         arState.hqStreamActive -> "Streaming ${arState.hqStreamName ?: "4MP"} (${arState.hqVideoWidth}×${arState.hqVideoHeight} · ${arState.hqBitrateBps / 1_000_000} Mbps @ ${arState.hqTargetFps} fps)"
+                        arState.atlasReady -> "Comma Four 4K WDR Atlas encoder ready (${arState.capabilities.maxHqWidth}×${arState.capabilities.maxHqHeight})"
                         arState.hqReady -> "Comma Four 4MP HQ encoder ready (${arState.capabilities.maxHqWidth}×${arState.capabilities.maxHqHeight})"
-                        else -> "Auto-activates on Comma 4 Linux 7 / 4MP bridges (falls back to 1344×760 on older bridges)"
+                        else -> "Auto-activates on Comma 4 Linux 7 / 4K Atlas & 4MP bridges (falls back to 1344×760 on older bridges)"
                     },
                     color = Obsidian.TextSecondary,
                     fontSize = 10.5.sp,
@@ -3352,20 +3355,29 @@ private fun CommaArLinkPane(
             }
             ObsidianStatusPill(
                 label = when {
+                    arState.atlasActive -> "4K LIVE"
                     arState.hqStreamActive -> "4MP LIVE"
+                    arState.atlasReady -> "4K READY"
                     arState.hqReady -> "4MP READY"
                     else -> "STD"
                 },
                 color = when {
-                    arState.hqStreamActive -> Obsidian.Emerald
-                    arState.hqReady -> Obsidian.Cyan
+                    arState.atlasActive || arState.hqStreamActive -> Obsidian.Emerald
+                    arState.atlasReady || arState.hqReady -> Obsidian.Cyan
                     else -> Obsidian.TextMuted
                 },
             )
         }
         ObsidianToggleRow(
-            title = "Dual-Stream 4MP Telephoto Sign OCR",
-            subtitle = "Streams 2688×1520 narrow_hq alongside wide AR on local Wi-Fi (~29× more pixels on speed signs)",
+            title = "4K WDR Atlas Mode (2688×2160)",
+            subtitle = "Uses 12-bit WDR + noise-cored sharpened dual-panel atlas_hq for anti-glare night Sign OCR and dual-camera MP4 archiving",
+            checked = ar.atlas4kEnabled,
+            accent = Obsidian.Emerald,
+            onCheckedChange = { on -> controller.updateSettings { it.copy(commaAr = it.commaAr.copy(atlas4kEnabled = on)) } },
+        )
+        ObsidianToggleRow(
+            title = "Dual-Stream Telephoto Sign OCR",
+            subtitle = "Streams 4K Atlas / 4MP narrow telephoto alongside wide AR on local Wi-Fi (~29× more pixels on speed signs)",
             checked = ar.hqDualStreamVisionEnabled,
             accent = Obsidian.Cyan,
             onCheckedChange = { on -> controller.updateSettings { it.copy(commaAr = it.commaAr.copy(hqDualStreamVisionEnabled = on)) } },
@@ -3415,22 +3427,46 @@ private fun CommaArLinkPane(
                 onValueChange = { v -> controller.updateSettings { it.copy(commaAr = it.commaAr.copy(hqDashcamMaxStorageGb = v.roundToInt().coerceIn(2, 32))) } },
             )
         }
+        val tuningAtlas = ar.atlas4kEnabled && (arState.atlasReady || arState.atlasActive)
         ObsidianSliderRow(
-            title = "4MP HQ Stream Bitrate",
-            subtitle = "Live-adjusted via set_hq_config (auto-scales down when warm/throttled)",
-            valueLabel = "${ar.hqBitrateMbps} Mbps",
-            value = ar.hqBitrateMbps.toFloat(),
-            range = 4f..25f,
-            accent = Obsidian.Cyan,
-            onValueChange = { v -> controller.updateSettings { it.copy(commaAr = it.commaAr.copy(hqBitrateMbps = v.roundToInt().coerceIn(4, 25))) } },
+            title = if (tuningAtlas) "4K Atlas Stream Bitrate" else "4MP HQ Stream Bitrate",
+            subtitle = "Live-adjusted via set_hq_config (4–30 Mbps; auto-scales down when warm/throttled)",
+            valueLabel = "${if (tuningAtlas) ar.atlasBitrateMbps else ar.hqBitrateMbps} Mbps",
+            value = (if (tuningAtlas) ar.atlasBitrateMbps else ar.hqBitrateMbps).toFloat(),
+            range = 4f..30f,
+            accent = if (tuningAtlas) Obsidian.Emerald else Obsidian.Cyan,
+            onValueChange = { v ->
+                val clamped = v.roundToInt().coerceIn(4, 30)
+                controller.updateSettings {
+                    it.copy(
+                        commaAr = if (tuningAtlas) {
+                            it.commaAr.copy(atlasBitrateMbps = clamped)
+                        } else {
+                            it.commaAr.copy(hqBitrateMbps = clamped)
+                        },
+                    )
+                }
+            },
         )
         ObsidianSliderRow(
-            title = "4MP HQ Target FPS",
-            valueLabel = "${ar.hqFps} fps",
-            value = ar.hqFps.toFloat(),
+            title = if (tuningAtlas) "4K Atlas Target FPS" else "4MP HQ Target FPS",
+            subtitle = if (tuningAtlas) "15 fps recommended (21–25% Comma Four Silver headroom)" else null,
+            valueLabel = "${if (tuningAtlas) ar.atlasFps else ar.hqFps} fps",
+            value = (if (tuningAtlas) ar.atlasFps else ar.hqFps).toFloat(),
             range = 5f..20f,
-            accent = Obsidian.Cyan,
-            onValueChange = { v -> controller.updateSettings { it.copy(commaAr = it.commaAr.copy(hqFps = v.roundToInt().coerceIn(5, 20))) } },
+            accent = if (tuningAtlas) Obsidian.Emerald else Obsidian.Cyan,
+            onValueChange = { v ->
+                val clamped = v.roundToInt().coerceIn(5, 20)
+                controller.updateSettings {
+                    it.copy(
+                        commaAr = if (tuningAtlas) {
+                            it.commaAr.copy(atlasFps = clamped)
+                        } else {
+                            it.commaAr.copy(hqFps = clamped)
+                        },
+                    )
+                }
+            },
         )
         ObsidianToggleRow(
             title = "Allow 4MP Over Non-LAN Links",

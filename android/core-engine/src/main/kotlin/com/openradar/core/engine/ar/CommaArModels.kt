@@ -29,6 +29,7 @@ enum class ArCameraLens {
     QCAM,
     NARROW_HQ,
     WIDE_HQ,
+    ATLAS_HQ,
     ;
 
     val wireName: String
@@ -38,13 +39,17 @@ enum class ArCameraLens {
             QCAM -> "qcam"
             NARROW_HQ -> "narrow_hq"
             WIDE_HQ -> "wide_hq"
+            ATLAS_HQ -> "atlas_hq"
         }
 
     val isHq: Boolean
-        get() = this == NARROW_HQ || this == WIDE_HQ
+        get() = this == NARROW_HQ || this == WIDE_HQ || this == ATLAS_HQ
+
+    val isAtlas: Boolean
+        get() = this == ATLAS_HQ
 
     fun fallbackStandard(): ArCameraLens = when (this) {
-        NARROW_HQ -> NARROW
+        NARROW_HQ, ATLAS_HQ -> NARROW
         WIDE_HQ -> WIDE
         else -> this
     }
@@ -56,6 +61,7 @@ enum class ArCameraLens {
             "qcam" -> QCAM
             "narrow_hq" -> NARROW_HQ
             "wide_hq" -> WIDE_HQ
+            "atlas_hq", "atlas" -> ATLAS_HQ
             else -> AUTO
         }
     }
@@ -117,7 +123,10 @@ data class CommaArSettings(
     val showBlindSpotIndicators: Boolean = true,
     val showParkingOverlay: Boolean = true,
     val mfcFusionEnabled: Boolean = true,
-    // Comma AR Link v1 — 4MP HQ (2688x1520) Multi-Stream Vision & Zero-Reencode Ring Dashcam
+    // Comma AR Link v1 — 4K WDR Atlas (2688x2160) & 4MP HQ (2688x1520) Multi-Stream Vision & Ring Dashcam
+    val atlas4kEnabled: Boolean = true,
+    val atlasBitrateMbps: Int = 20,
+    val atlasFps: Int = 15,
     val hqDualStreamVisionEnabled: Boolean = true,
     val hqDashcamEnabled: Boolean = false,
     val hqDashcamMaxStorageGb: Int = 4,
@@ -129,15 +138,71 @@ data class CommaArSettings(
 )
 
 /**
+ * Pixel rectangle of a single panel inside the 4K UHD `atlas_hq` (`2688x2160`) frame-packed image.
+ */
+@Serializable
+data class CommaArAtlasRect(
+    val x: Int = 0,
+    val y: Int = 0,
+    val w: Int = 0,
+    val h: Int = 0,
+    val srcCropY: Int = 0,
+)
+
+/**
+ * Dual-camera frame layout advertised in `capabilities.atlasLayout` for `atlas_hq` (`cam_id = 5`).
+ */
+@Serializable
+data class CommaArAtlasLayout(
+    val width: Int = 2688,
+    val height: Int = 2160,
+    val narrow: CommaArAtlasRect = CommaArAtlasRect(x = 0, y = 0, w = 2688, h = 1520, srcCropY = 0),
+    val wide: CommaArAtlasRect = CommaArAtlasRect(x = 0, y = 1520, w = 2688, h = 640, srcCropY = 360),
+)
+
+/**
+ * Per-panel optical geometry and 3x3 projection matrices exported inside `telemetry.atlas.panels`.
+ * - [calibTransform]: projects `(xFwd, yRight, zDown)` directly into panel-local `[0..w) x [0..h)`.
+ * - [atlasCalibTransform]: projects directly into full-atlas `[x..x+w) x [y..y+h)`.
+ */
+@Serializable
+data class CommaArAtlasPanelCalib(
+    val x: Int = 0,
+    val y: Int = 0,
+    val w: Int = 2688,
+    val h: Int = 1520,
+    val srcCropY: Int = 0,
+    val focalPx: Double = 2283.0,
+    val cx: Double = 1344.0,
+    val cy: Double = 760.0,
+    val isFisheye: Boolean = false,
+    val calibTransform: List<Double> = emptyList(),
+    val atlasCalibTransform: List<Double> = emptyList(),
+)
+
+/**
+ * Dual-panel calibration block sent on every 20 Hz telemetry frame whenever `atlas_hq` is subscribed.
+ */
+@Serializable
+data class CommaArAtlasTelemetry(
+    val camId: Int = CommaArVideoFrameHeader.CAM_ATLAS_HQ,
+    val width: Int = 2688,
+    val height: Int = 2160,
+    val panels: Map<String, CommaArAtlasPanelCalib> = emptyMap(),
+)
+
+/**
  * Server capability block advertised in both UDP :8092 discovery beacons and `GET /health`.
  */
 @Serializable
 data class CommaArCapabilities(
     val multiStream: Boolean = false,
     val hq4mp: Boolean = false,
+    val atlas4k: Boolean = false,
     val maxHqWidth: Int = 2688,
     val maxHqHeight: Int = 1520,
     val maxHqBitrateBps: Int = 25_000_000,
+    val atlasLayout: CommaArAtlasLayout? = null,
 )
 
 /**
@@ -585,6 +650,8 @@ data class CommaArTelemetry(
     val mfc: CommaArMfcState? = null,
     /** Per-stream exact camera calibrations when subscribed to >1 simultaneous camera streams. */
     val streamCalibs: Map<String, CommaArStreamCalib> = emptyMap(),
+    /** Exact dual-panel calibration matrices whenever `atlas_hq` (`cam_id = 5`) is subscribed. */
+    val atlas: CommaArAtlasTelemetry? = null,
 ) {
     /**
      * Returns finite-checked, in-bounds native radar tracks ONLY when hardware radar is available
@@ -658,11 +725,15 @@ data class CommaArVideoFrameHeader(
             CAM_QCAM -> "qcam"
             CAM_NARROW_HQ -> "narrow_hq"
             CAM_WIDE_HQ -> "wide_hq"
+            CAM_ATLAS_HQ -> "atlas_hq"
             else -> "cam_$camId"
         }
 
     val isHqStream: Boolean
-        get() = camId == CAM_NARROW_HQ || camId == CAM_WIDE_HQ
+        get() = camId == CAM_NARROW_HQ || camId == CAM_WIDE_HQ || camId == CAM_ATLAS_HQ
+
+    val isAtlasStream: Boolean
+        get() = camId == CAM_ATLAS_HQ
 
     val codecName: String
         get() = when (codec) {
@@ -707,6 +778,7 @@ data class CommaArVideoFrameHeader(
         const val CAM_QCAM = 2
         const val CAM_NARROW_HQ = 3
         const val CAM_WIDE_HQ = 4
+        const val CAM_ATLAS_HQ = 5
 
         fun camIdForName(name: String): Int = when (name.trim().lowercase(Locale.US)) {
             "wide", "wide_road", "ecam" -> CAM_WIDE
@@ -714,7 +786,13 @@ data class CommaArVideoFrameHeader(
             "qcam" -> CAM_QCAM
             "narrow_hq" -> CAM_NARROW_HQ
             "wide_hq" -> CAM_WIDE_HQ
+            "atlas_hq", "atlas" -> CAM_ATLAS_HQ
             else -> -1
+        }
+
+        fun isHqCameraName(name: String?): Boolean = when (name?.trim()?.lowercase(Locale.US)) {
+            "narrow_hq", "wide_hq", "atlas_hq" -> true
+            else -> false
         }
 
         const val CODEC_H264 = 1
@@ -854,8 +932,15 @@ data class CommaArLinkState(
     val hqBitrateBps: Int = 15_000_000,
     val hqTargetFps: Int = 20,
 ) {
-    /** True ONLY when the connected Comma bridge reports both `capabilities.hq4mp` and `hq.connected`. */
-    val hqReady: Boolean get() = capabilities.hq4mp && hqConnected
+    /** True ONLY when the connected Comma bridge reports 4MP/4K HQ capability and `hq.connected`. */
+    val hqReady: Boolean get() = (capabilities.hq4mp || capabilities.atlas4k) && hqConnected
+
+    /** True ONLY when the connected Comma bridge reports `capabilities.atlas4k` and `hq.connected`. */
+    val atlasReady: Boolean get() = capabilities.atlas4k && hqConnected
+
+    /** True whenever `atlas_hq` (`cam_id = 5`) is actively subscribed as primary or secondary stream. */
+    val atlasActive: Boolean
+        get() = activeCamera == "atlas_hq" || hqStreamName == "atlas_hq" || "atlas_hq" in activeStreams
 }
 
 data class DashcamStatusState(
