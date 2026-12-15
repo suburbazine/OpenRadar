@@ -416,5 +416,27 @@ class NightVehicleEnhancerTest {
             "Glowing red neon storefront column must NEVER be classified as TRUCK",
             neonRes.none { it.kind == TrackedEntityKind.TRUCK },
         )
+
+        // 5. Row of 4 fluorescent orange construction traffic cones -> ZERO taillight detections!
+        val coneFrame = IntArray(w * h) { packRgb(12, 14, 16) }
+        val coneOrange = packRgb(225, 92, 20)
+        drawRect(coneFrame, w, h, 118, 186, 122, 192, coneOrange)
+        drawRect(coneFrame, w, h, 136, 186, 140, 192, coneOrange)
+        drawRect(coneFrame, w, h, 154, 186, 158, 192, coneOrange)
+        drawRect(coneFrame, w, h, 172, 186, 176, 192, coneOrange)
+        val coneRes = NightTaillightDetector.detect(coneFrame, w, h, VisionRoi.FULL, sourceAspectRatio = 800f / 480f)
+        assertTrue("Orange traffic cones must NEVER trigger NightTaillightDetector (got ${coneRes.size})", coneRes.isEmpty())
+
+        // 6. Row of 4 horizon crimson dots with NO upper FMVSS-108 roof lights -> MUST NEVER synthesize TRUCK!
+        val horizonDotsFrame = IntArray(w * h) { packRgb(10, 12, 14) }
+        drawRect(horizonDotsFrame, w, h, 126, 172, 129, 175, crimson)
+        drawRect(horizonDotsFrame, w, h, 140, 172, 143, 175, crimson)
+        drawRect(horizonDotsFrame, w, h, 154, 172, 157, 175, crimson)
+        drawRect(horizonDotsFrame, w, h, 168, 172, 171, 175, crimson)
+        val horizonRes = NightTaillightDetector.detect(horizonDotsFrame, w, h, VisionRoi.FULL, sourceAspectRatio = 800f / 480f)
+        assertTrue(
+            "Horizon red dots without FMVSS-108 upper roof lights must NEVER synthesize a TRUCK box",
+            horizonRes.none { it.kind == TrackedEntityKind.TRUCK },
+        )
     }
 }

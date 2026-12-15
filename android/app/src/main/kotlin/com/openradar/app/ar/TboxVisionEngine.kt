@@ -1209,6 +1209,11 @@ class TboxVisionEngine(
                 } else {
                     MIN_VEHICLE_DET_SCORE_DAY
                 }
+                val heavyScoreFloor = if (nightLiftLut != null) {
+                    MIN_HEAVY_DET_SCORE_NIGHT
+                } else {
+                    MIN_HEAVY_DET_SCORE_DAY
+                }
                 // Truck-aware cross-class NMS & tractor+trailer consolidation:
                 // - Preserves tall rear-view 13'6" semi-trailers (aspect down to 0.44)
                 // - Prevents lower-bumper CAR sub-boxes from overwriting or duplicating a TRUCK
@@ -1217,6 +1222,7 @@ class TboxVisionEngine(
                     detections = mappedList,
                     scoreFloor = vehicleScoreFloor,
                     sourceAspectRatio = sourceAspectRatio,
+                    heavyScoreFloor = heavyScoreFloor,
                 )
                 detectedVehiclesForDedup = vehicleDetections
 
@@ -1784,6 +1790,8 @@ class TboxVisionEngine(
         private const val MIN_DET_SCORE = 0.30f
         private const val MIN_VEHICLE_DET_SCORE_DAY = 0.31f
         private const val MIN_VEHICLE_DET_SCORE_NIGHT = 0.34f
+        private const val MIN_HEAVY_DET_SCORE_DAY = 0.42f
+        private const val MIN_HEAVY_DET_SCORE_NIGHT = 0.46f
         private const val NNAPI_ZERO_FAILOVER_FRAMES = 8
         private const val NNAPI_LOW_CEILING_RECHECK_FRAMES = 15
         private const val NNAPI_PARITY_MAX_DIFF = 0.12f

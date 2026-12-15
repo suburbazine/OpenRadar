@@ -59,6 +59,7 @@ data class RawEntityObservation(
     val radarOnly: Boolean = false,
     val radarRcsDbsm: Int? = null,
     val radarARelMps2: Double = 0.0,
+    val isSyntheticTaillight: Boolean = false,
 )
 
 data class TrackedEntityState(
@@ -338,6 +339,7 @@ class MultiEntityTracker {
             ?: ArSceneBuilder.DEFAULT_CAM_HEIGHT_M
         val leads = telemetry?.leads.orEmpty().filter { it.prob >= 0.45 && it.dRel in 2.0..115.0 }
         val activeRadarTracks = telemetry?.activeRadarTracks().orEmpty()
+        val radarHealthy = telemetry?.radarAvailable == true && telemetry.radarErrors.isEmpty()
         val claimedRadarTrackIds = HashSet<Int>()
         val (leftRoadEdgePts, rightRoadEdgePts) = extractRoadEdgeBounds(telemetry)
         val egoPathPts = extractEgoPathPoints(telemetry)
@@ -363,6 +365,7 @@ class MultiEntityTracker {
                 vEgoMps = safeVEgo,
                 leads = leads,
                 radarTracks = activeRadarTracks,
+                radarHealthy = radarHealthy,
                 claimedRadarTrackIds = claimedRadarTrackIds,
                 leftRoadEdgePts = leftRoadEdgePts,
                 rightRoadEdgePts = rightRoadEdgePts,
@@ -1019,6 +1022,7 @@ class MultiEntityTracker {
         vEgoMps: Double,
         leads: List<CommaArLead>,
         radarTracks: List<CommaArRadarTrack>,
+        radarHealthy: Boolean,
         claimedRadarTrackIds: MutableSet<Int>,
         leftRoadEdgePts: List<Pair<Double, Double>>,
         rightRoadEdgePts: List<Pair<Double, Double>>,
@@ -1154,6 +1158,16 @@ class MultiEntityTracker {
                         matchedLead = lead
                     }
                 }
+            }
+        }
+
+        // Anti-phantom radar gate for heuristic NightTaillightDetector boxes:
+        // When native 77 GHz Mando radar is healthy, real highway vehicles & 40-ton semi-trucks
+        // reflect millimeter-wave radar, whereas orange traffic cones, urban red signage, and
+        // empty sky/horizon light clusters have ZERO moving radar target!
+        if (obs.isSyntheticTaillight && radarHealthy && matchedRadarTrack == null && matchedLead == null) {
+            if (obs.kind.isHeavyVehicle || vEgoMps >= 4.0) {
+                return null
             }
         }
 

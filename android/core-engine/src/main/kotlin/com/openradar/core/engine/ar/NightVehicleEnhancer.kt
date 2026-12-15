@@ -180,15 +180,17 @@ object NightTaillightDetector {
     }
 
     /**
-     * Empirical crimson taillight halo/LED predicate for Comma Four night HEVC footage:
-     * matches deep crimson LEDs & taillight halos while rejecting white/cool-blue headlights
-     * and amber/yellow streetlights or billboard highlights.
+     * Empirical pure-crimson taillight halo/LED predicate for Comma Four night HEVC footage:
+     * matches deep crimson LEDs & taillight halos while strictly rejecting fluorescent orange
+     * traffic cones/barrels (`G` high relative to `B`), amber/yellow streetlights, and headlights.
      */
     fun isTaillightRedPixel(r: Int, g: Int, b: Int): Boolean {
-        if (r < 115) return false
-        if (r - g < 58) return false
-        if (r - b < 72) return false
-        return r * 100 >= g * 180 && r * 100 >= b * 215
+        if (r < 120) return false
+        val rg = r - g
+        val rb = r - b
+        if (rg < 68 || rb < 78) return false
+        if (r * 100 < g * 265 || r * 100 < b * 240) return false
+        return (g - b) * 3 <= rg
     }
 
     fun detect(
@@ -480,13 +482,11 @@ object NightTaillightDetector {
                 tailYNorm = rowTailY,
                 safeAspect = safeAspect,
             )
-            // Require either confirmed FMVSS-108 upper roof clearance lights OR >= 4 tightly spaced
-            // uniform co-linear red bumper/conspicuity blocks strictly inside the central travel corridor
-            // (prevents left/right roadside neon storefront rows from falsing as a TRUCK!).
-            val rowMidX = (leftBlob.nx1 + rightBlob.nx2) * 0.5f
-            if (roofY == null) {
-                if (cluster.size < 4 || rowMidX !in 0.24f..0.76f || rowSpanX < 0.042f) continue
-            }
+            // ALWAYS require confirmed FMVSS-108 upper roof clearance lights before synthesizing
+            // a tall TRUCK box from a row of horizon red dots — prevents rows of traffic cones,
+            // commercial strip lights, or multi-car distant taillights from hallucinating a TRUCK
+            // over empty sky!
+            if (roofY == null) continue
 
             for (idx in cluster) used[idx] = true
             val boxX1 = (leftBlob.nx1 - rowSpanX * 0.08f).coerceIn(0f, 1f)
@@ -529,11 +529,12 @@ object NightTaillightDetector {
             results.add(
                 RawEntityObservation(
                     kind = TrackedEntityKind.TRUCK,
-                    conf = if (roofY != null) 0.45f else 0.42f,
+                    conf = 0.45f,
                     x1 = boxX1,
                     y1 = boxY1,
                     x2 = boxX2,
                     y2 = boxY2,
+                    isSyntheticTaillight = true,
                 ),
             )
         }
@@ -649,6 +650,7 @@ object NightTaillightDetector {
                     y1 = boxY1,
                     x2 = boxX2,
                     y2 = boxY2,
+                    isSyntheticTaillight = true,
                 ),
             )
             if (results.size >= maxPairs) break
@@ -739,7 +741,7 @@ object NightTaillightDetector {
         if (sh >= 8 && activeRedRows * 10 > sh * 5) return null
 
         // Verify the trailer rear face strictly between the roof markers and lower taillights is mostly dark
-        // (rejects red storefront walls, red traffic signal clusters, and vertical neon columns!).
+        // (rejects brightly lit commercial strips, storefronts, traffic signal clusters, and vertical neon columns!).
         val roofYFull = roi.mapYToFullFrame((ry0 + bestBandY + 0.5f) / height.toFloat())
         val gapY0Full = roofYFull + (tailYNorm - roofYFull) * 0.25f
         val gapY1Full = roofYFull + (tailYNorm - roofYFull) * 0.75f
@@ -747,17 +749,29 @@ object NightTaillightDetector {
         val gy1 = (((gapY1Full - roi.y0) / roi.height) * height).toInt().coerceIn(gy0, height)
         if (gy1 > gy0 + 2) {
             var midRed = 0
+            var midBright = 0
+            var midLumaSum = 0L
             val midArea = (gy1 - gy0) * sw
             for (y in gy0 until gy1) {
                 val rowOff = y * width + rx0
                 for (x in 0 until sw) {
                     val px = argb[rowOff + x]
-                    if (isTaillightRedPixel((px ushr 16) and 0xFF, (px ushr 8) and 0xFF, px and 0xFF)) {
+                    val r = (px ushr 16) and 0xFF
+                    val g = (px ushr 8) and 0xFF
+                    val b = px and 0xFF
+                    val luma = (77 * r + 150 * g + 29 * b) ushr 8
+                    midLumaSum += luma
+                    if (luma >= 140) midBright++
+                    if (isTaillightRedPixel(r, g, b)) {
                         midRed++
                     }
                 }
             }
-            if (midArea > 0 && midRed * 100 > midArea * 12) return null
+            if (midArea > 0) {
+                if (midRed * 100 > midArea * 12) return null
+                if (midBright * 100 > midArea * 14) return null
+                if ((midLumaSum / midArea) > 68L) return null
+            }
         }
 
         // Project that roofline band onto X columns to count distinct marker lamps & horizontal span
@@ -892,9 +906,11 @@ object VehicleBoxConsolidator {
         detections: List<EfficientDetRawDecoder.DecodedDetection>,
         scoreFloor: Float,
         sourceAspectRatio: Float,
+        heavyScoreFloor: Float = scoreFloor,
     ): List<EfficientDetRawDecoder.DecodedDetection> {
         val plausible = detections.filter { det ->
-            det.score >= scoreFloor && isMotorVehicle(det.classId) && isPlausibleVehicleBox(det, sourceAspectRatio)
+            val minScore = if (isHeavyVehicle(det.classId)) max(scoreFloor, heavyScoreFloor) else scoreFloor
+            det.score >= minScore && isMotorVehicle(det.classId) && isPlausibleVehicleBox(det, sourceAspectRatio)
         }
         if (plausible.size <= 1) return plausible
 

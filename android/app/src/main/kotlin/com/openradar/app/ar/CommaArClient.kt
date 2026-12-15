@@ -750,9 +750,32 @@ class CommaArClient(
                 val ws = httpClient.newWebSocket(Request.Builder().url(url).build(), listener)
                 activeWebSocket = ws
 
-                // Wait for this socket session to end
+                // Wait for this socket session to end, and auto-reprobe /health if 4MP HQ was still
+                // booting (hqConnected=false) when we first connected so 4MP narrow_hq activates
+                // automatically as soon as Comma Four goes onroad!
+                var lastHqReprobeMs = SystemClock.elapsedRealtime()
                 while (isActive && running && gen == wsGeneration.get() && !closedSignal.get()) {
                     delay(200L)
+                    if (wsConnected.get() &&
+                        serverCapabilities.hq4mp &&
+                        !serverHqConnected &&
+                        latestTelemetry?.started == true
+                    ) {
+                        val nowElapsed = SystemClock.elapsedRealtime()
+                        if ((nowElapsed - lastHqReprobeMs) >= 5_000L) {
+                            lastHqReprobeMs = nowElapsed
+                            probeHealthCapabilities(targetHost, targetPort)
+                            if (serverHqConnected) {
+                                _state.update {
+                                    it.copy(
+                                        capabilities = serverCapabilities,
+                                        hqConnected = true,
+                                    )
+                                }
+                                syncStreamsWithServer(forceResend = false)
+                            }
+                        }
+                    }
                 }
 
                 pingLoopJob?.cancel()

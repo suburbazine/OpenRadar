@@ -688,4 +688,63 @@ class MultiEntityTrackerTest {
         assertEquals("Stale wide-lens 2D box must clear on narrow lens switch", 0f, s4.entities.single().x2, 1e-4f)
         assertTrue("Radar-anchored track must fall back to 3D radar projection after lens switch", s4.entities.single().radarOnly)
     }
+
+    @Test
+    fun syntheticTaillightPhantomsAreRejectedWhenMandoRadarIsHealthyUnlessRadarCorroborated() {
+        val tracker = MultiEntityTracker()
+        val settings = CommaArSettings()
+        val realTrack = CommaArRadarTrack(
+            trackId = 501,
+            dRel = 34.0,
+            yRel = -3.6, // right lane (yRight = +3.6 m)
+            vRel = -1.0,
+            vLead = 24.0,
+            leadIndex = -1,
+            rcs = 14,
+            state = 3,
+            state2 = 3,
+        )
+        val telem = CommaArTelemetry(
+            camWidth = camWidth,
+            camHeight = camHeight,
+            focalPx = 567.0,
+            camHeightM = camHeightM,
+            vEgoMps = 25.0,
+            radarAvailable = true,
+            radarTracks = listOf(realTrack),
+        )
+
+        // Phantom synthetic taillight TRUCK over empty left/center road (NO radar track at yRight=-3.5m, x=28m!)
+        val phantomTruck = synthObs(TrackedEntityKind.TRUCK, xFwdM = 28.0, yRightM = -3.5, conf = 0.45f)
+            .copy(isSyntheticTaillight = true)
+        // Phantom synthetic taillight CAR over roadside signs (NO radar track at yRight=+6.5m, x=24m!)
+        val phantomCar = synthObs(TrackedEntityKind.CAR, xFwdM = 24.0, yRightM = 6.5, conf = 0.42f)
+            .copy(isSyntheticTaillight = true)
+        // Genuine radar-corroborated taillight CAR at right lane (yRight=+3.6m, x=34m -> matches track 501!)
+        val realTaillightCar = synthObs(TrackedEntityKind.CAR, xFwdM = 34.0, yRightM = 3.6, conf = 0.40f)
+            .copy(isSyntheticTaillight = true)
+
+        var snap = tracker.update(
+            observations = listOf(phantomTruck, phantomCar, realTaillightCar),
+            camera = camera,
+            telemetry = telem,
+            vEgoMps = 25.0,
+            settings = settings,
+            nowMs = 1_000L,
+        )
+        snap = tracker.update(
+            observations = listOf(phantomTruck, phantomCar, realTaillightCar),
+            camera = camera,
+            telemetry = telem,
+            vEgoMps = 25.0,
+            settings = settings,
+            nowMs = 1_200L,
+        )
+
+        assertEquals("Only the radar-corroborated vehicle (track 501) must survive; phantom cones/sky rejected", 1, snap.entities.size)
+        val kept = snap.entities.single()
+        assertEquals(501, kept.radarTrackId)
+        assertEquals(TrackedEntityKind.CAR, kept.kind)
+        assertTrue(kept.radarAnchored)
+    }
 }
