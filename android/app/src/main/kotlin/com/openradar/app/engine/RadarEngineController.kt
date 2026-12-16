@@ -853,6 +853,15 @@ class RadarEngineController(private val appContext: Context) {
         // 0. Comma Four windshield GNSS automatic failover & Phase 1/2 Visual-Inertial Road Navigation
         if (!_simulationEnabled.value) {
             val nowNanos = SystemClock.elapsedRealtimeNanos()
+            if (telem.vEgoMps.isFinite() && telem.vEgoMps >= 0.0) {
+                synchronized(gpsArbLock) {
+                    arbitrator.updateCanMotionReference(
+                        speedMps = telem.vEgoMps,
+                        steerDeg = if (telem.steerDeg.isFinite()) telem.steerDeg else 0.0,
+                        nowNanos = nowNanos,
+                    )
+                }
+            }
             if (cfg.commaAr.commaGnssFailoverEnabled &&
                 telem.gpsValid &&
                 GeoPoint(telem.gpsLat, telem.gpsLon).isValid()
@@ -3206,7 +3215,7 @@ class RadarEngineController(private val appContext: Context) {
         val accepted = result.acceptedSample
         if (accepted != null) {
             if (accepted.source != GpsSourceKind.VISUAL_DR) {
-                if (accepted.accuracyM <= 35.0) {
+                if (accepted.accuracyM <= 22.0) {
                     visualRoadNavEngine.onRealGnssAnchor(
                         position = accepted.position,
                         bearingDeg = accepted.bearingDeg,

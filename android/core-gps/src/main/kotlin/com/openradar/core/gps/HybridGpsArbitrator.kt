@@ -32,20 +32,22 @@ data class ArbitrationResult(
     val activeRateHz: Double,
     /** True when Android System GPS is already streaming high-rate bridged fixes (e.g., StingerLauncher). */
     val externalBridgeDetected: Boolean,
+    /** Non-null diagnostic reason when a GNSS source was rejected/demoted for poor quality or RF jamming. */
+    val qualityRejectReason: String? = null,
 )
 
 /**
  * Pure-Kotlin hybrid GPS & GPS-denied source arbitrator supporting:
  * 1. Direct RaceBox BLE (up to 25 Hz)
  * 2. High-rate bridged System GPS (e.g., StingerLauncher RaceBox bridge >= 3.5 Hz, <= 12 m accuracy)
- * 3. Standard Android System GPS (<= 35 m satellite lock)
+ * 3. Standard Android System GPS (<= 22 m crisp satellite lock, CAN-consistency verified)
  * 4. Comma Four windshield GNSS (`COMMA_GNSS`, automatic failover when Tbox GPS is jammed by USB 3.0)
  * 5. Visual-Inertial Roadway Map-Matching (`VISUAL_DR`, when all GNSS receivers are jammed/lost)
- * 6. Coarse Android Network/Cell fallback (35–150 m cold-start seed when no better source is fresh)
+ * 6. Coarse Android Network/Cell fallback (22–150 m cold-start seed when no better source is fresh)
  *
- * Includes zero-ping-pong hysteresis, single-sample teleport spike rejection (with smooth recovery
- * when real GNSS returns after Visual DR), high-rate-safe derived speed/bearing synthesis, and
- * 5-state health telemetry.
+ * Includes real-time USB 3.0 RF-jamming / poor-quality rejection (tight accuracy gate, frozen-fix
+ * detection vs CAN wheel speed, parked-wander / speed-mismatch detection, multipath heading-jump
+ * rejection, and 3-fix clean-recovery hysteresis to prevent ping-pong).
  */
 class HybridGpsArbitrator(
     private val raceBoxTimeoutMs: Long = 2_000L,
@@ -53,6 +55,7 @@ class HybridGpsArbitrator(
     private val commaGnssTimeoutMs: Long = 2_500L,
     private val visualDrTimeoutMs: Long = 2_000L,
     private val maxPlausibleSpeedMps: Double = 180.0,
+    private val goodSystemAccuracyM: Double = 22.0,
 ) {
     private var activeSource: GpsSourceKind = GpsSourceKind.NONE
     private var bleConnectedOrScanning: Boolean = false
@@ -67,6 +70,29 @@ class HybridGpsArbitrator(
     private var sysRateHz: Double = 0.0
     private var sysHighRateStreak: Int = 0
     private var externalBridgeDetected: Boolean = false
+
+    // Per-source USB 3.0 RF-jamming & integrity tracking for System GPS and Comma GNSS
+    private var canRefSpeedMps: Double = 0.0
+    private var canRefSteerDeg: Double = 0.0
+    private var canRefNanos: Long = 0L
+
+    private var sysPrevPos: GeoPoint? = null
+    private var sysPrevPosNanos: Long = 0L
+    private var sysPrevBearingDeg: Double = 0.0
+    private var sysHasPrevBearing: Boolean = false
+    private var sysStuckStartNanos: Long = 0L
+    private var sysMismatchStreak: Int = 0
+    private var sysJammed: Boolean = false
+    private var sysCleanRecoveryStreak: Int = 0
+
+    private var commaPrevPos: GeoPoint? = null
+    private var commaPrevPosNanos: Long = 0L
+    private var commaStuckStartNanos: Long = 0L
+    private var commaMismatchStreak: Int = 0
+    private var commaJammed: Boolean = false
+    private var commaCleanRecoveryStreak: Int = 0
+
+    private var lastRejectReason: String? = null
 
     private var lastCommaValidNanos: Long = 0L
     private var lastCommaFrameNanos: Long = 0L
@@ -86,6 +112,18 @@ class HybridGpsArbitrator(
         bleConnectedOrScanning = active
     }
 
+    /**
+     * Supplies live vehicle CAN wheel speed & steering angle so the arbitrator can cross-check
+     * incoming GNSS fixes for USB 3.0 RF-jamming artifacts (frozen fixes while driving, parked
+     * wander, speed mismatch, and straight-road multipath bearing jumps).
+     */
+    fun updateCanMotionReference(speedMps: Double, steerDeg: Double, nowNanos: Long) {
+        if (!speedMps.isFinite() || speedMps < 0.0) return
+        canRefSpeedMps = speedMps
+        canRefSteerDeg = if (steerDeg.isFinite()) steerDeg else 0.0
+        canRefNanos = nowNanos
+    }
+
     fun reset() {
         activeSource = GpsSourceKind.NONE
         lastBleValidNanos = 0L
@@ -97,6 +135,23 @@ class HybridGpsArbitrator(
         sysRateHz = 0.0
         sysHighRateStreak = 0
         externalBridgeDetected = false
+        canRefSpeedMps = 0.0
+        canRefSteerDeg = 0.0
+        canRefNanos = 0L
+        sysPrevPos = null
+        sysPrevPosNanos = 0L
+        sysHasPrevBearing = false
+        sysStuckStartNanos = 0L
+        sysMismatchStreak = 0
+        sysJammed = false
+        sysCleanRecoveryStreak = 0
+        commaPrevPos = null
+        commaPrevPosNanos = 0L
+        commaStuckStartNanos = 0L
+        commaMismatchStreak = 0
+        commaJammed = false
+        commaCleanRecoveryStreak = 0
+        lastRejectReason = null
         lastCommaValidNanos = 0L
         lastCommaFrameNanos = 0L
         commaRateHz = 0.0
@@ -110,12 +165,153 @@ class HybridGpsArbitrator(
         pendingSpikeNanos = 0L
     }
 
-    /** True when any genuine satellite GNSS source (RaceBox, crisp System GPS <= 35 m, or Comma GNSS) is fresh. */
+    /** True when any genuine, non-jammed satellite GNSS source is fresh. */
     fun hasFreshRealGnss(nowNanos: Long): Boolean {
         val bleFresh = lastBleValidNanos > 0L && (nowNanos - lastBleValidNanos) <= raceBoxTimeoutMs * 1_000_000L
-        val sysGoodFresh = lastSysGoodValidNanos > 0L && (nowNanos - lastSysGoodValidNanos) <= systemTimeoutMs * 1_000_000L
-        val commaFresh = lastCommaValidNanos > 0L && (nowNanos - lastCommaValidNanos) <= commaGnssTimeoutMs * 1_000_000L
+        val sysGoodFresh = !sysJammed && lastSysGoodValidNanos > 0L && (nowNanos - lastSysGoodValidNanos) <= systemTimeoutMs * 1_000_000L
+        val commaFresh = !commaJammed && lastCommaValidNanos > 0L && (nowNanos - lastCommaValidNanos) <= commaGnssTimeoutMs * 1_000_000L
         return bleFresh || sysGoodFresh || commaFresh
+    }
+
+    /**
+     * Checks a GNSS fix against live CAN wheel speed & straight-line kinematics for USB 3.0 RF
+     * jamming / multipath degradation. Returns a non-null reject reason if the fix is poor quality.
+     */
+    private fun checkGnssIntegrity(
+        isSystem: Boolean,
+        pos: GeoPoint,
+        raw: RawGpsFix,
+        accM: Double,
+        nowNanos: Long,
+    ): String? {
+        val canFresh = canRefNanos > 0L && (nowNanos - canRefNanos) <= 1_500_000_000L
+        val canSpd = canRefSpeedMps
+        val canSteer = canRefSteerDeg
+        val prevPos = if (isSystem) sysPrevPos else commaPrevPos
+        val prevNs = if (isSystem) sysPrevPosNanos else commaPrevPosNanos
+
+        var reject: String? = null
+
+        // 1. Tight accuracy gate: USB 3.0 RF noise degrades HDOP well before total signal drop
+        val maxGoodAcc = if (isSystem) goodSystemAccuracyM else 25.0
+        if (accM > maxGoodAcc) {
+            reject = "POOR_ACC(${accM.toInt()}m)"
+        }
+
+        // 2. CAN speed & displacement consistency checks (catches frozen fixes, parked wander, speed lag)
+        var segDistM = -1.0
+        var segDtSec = 0.0
+        if (prevPos != null && prevNs > 0L && raw.elapsedRealtimeNanos > prevNs) {
+            segDtSec = (raw.elapsedRealtimeNanos - prevNs) / 1e9
+            segDistM = prevPos.distanceMetersTo(pos)
+        }
+
+        if (reject == null && canFresh) {
+            // 2a. Frozen / stuck fix while driving (>= 4 m/s ~ 9 mph)
+            if (canSpd >= 4.0 && segDtSec in 0.2..5.0 && segDistM >= 0.0) {
+                val expectedDist = canSpd * segDtSec
+                if (segDistM < expectedDist * 0.25 && segDistM < 4.0) {
+                    val stuckStart = if (isSystem) sysStuckStartNanos else commaStuckStartNanos
+                    if (stuckStart == 0L) {
+                        if (isSystem) sysStuckStartNanos = nowNanos else commaStuckStartNanos = nowNanos
+                    } else if ((nowNanos - stuckStart) >= 1_800_000_000L) {
+                        reject = "FROZEN_FIX"
+                    }
+                } else {
+                    if (isSystem) sysStuckStartNanos = 0L else commaStuckStartNanos = 0L
+                }
+            } else {
+                if (isSystem) sysStuckStartNanos = 0L else commaStuckStartNanos = 0L
+            }
+
+            // 2b. Reported speed or displacement speed wildly disagrees with CAN wheel speed (including parked wander!)
+            if (reject == null) {
+                val speedTol = maxOf(6.5, canSpd * 0.35)
+                val repSpdBad = raw.hasSpeed && raw.speedMps.isFinite() &&
+                    kotlin.math.abs(raw.speedMps - canSpd) > speedTol
+                val dispSpdBad = segDtSec in 0.4..5.0 && segDistM >= 0.0 &&
+                    kotlin.math.abs((segDistM / segDtSec) - canSpd) > (speedTol + accM / segDtSec)
+                if (repSpdBad || dispSpdBad) {
+                    if (isSystem) {
+                        sysMismatchStreak++
+                        if (sysMismatchStreak >= 2) reject = "SPEED_MISMATCH"
+                    } else {
+                        commaMismatchStreak++
+                        if (commaMismatchStreak >= 2) reject = "SPEED_MISMATCH"
+                    }
+                } else {
+                    if (isSystem) sysMismatchStreak = 0 else commaMismatchStreak = 0
+                }
+            }
+
+            // 2c. Straight-road multipath bearing zig-zag (System GPS only)
+            if (reject == null && isSystem && canSpd >= 6.0 && kotlin.math.abs(canSteer) <= 12.0 &&
+                raw.hasBearing && raw.bearingDeg.isFinite() && sysHasPrevBearing && segDtSec in 0.15..2.0
+            ) {
+                val dBrg = kotlin.math.abs(
+                    com.openradar.core.engine.model.normalizeSignedDeltaDeg(
+                        sysPrevBearingDeg,
+                        normalizeBearingDeg(raw.bearingDeg),
+                    ),
+                )
+                if (dBrg > 35.0) {
+                    reject = "MULTIPATH_HEADING(${dBrg.toInt()}deg)"
+                }
+            }
+        }
+
+        // Advance per-source tracking anchor (only when >= 0.25 s elapsed so 20 Hz feeds compute clean displacement)
+        if (prevPos == null || segDtSec >= 0.25 || segDtSec <= 0.0) {
+            if (isSystem) {
+                sysPrevPos = pos
+                sysPrevPosNanos = raw.elapsedRealtimeNanos
+                if (raw.hasBearing && raw.bearingDeg.isFinite() && reject == null) {
+                    sysPrevBearingDeg = normalizeBearingDeg(raw.bearingDeg)
+                    sysHasPrevBearing = true
+                }
+            } else {
+                commaPrevPos = pos
+                commaPrevPosNanos = raw.elapsedRealtimeNanos
+            }
+        }
+
+        // Hysteresis: once jammed/degraded, require 3 consecutive clean fixes (<= 18 m) before restoring!
+        val wasJammed = if (isSystem) sysJammed else commaJammed
+        if (reject != null) {
+            if (isSystem) {
+                sysJammed = true
+                sysCleanRecoveryStreak = 0
+            } else {
+                commaJammed = true
+                commaCleanRecoveryStreak = 0
+            }
+            lastRejectReason = reject
+            return reject
+        } else if (wasJammed) {
+            if (accM <= 18.0) {
+                if (isSystem) {
+                    sysCleanRecoveryStreak++
+                    if (sysCleanRecoveryStreak >= CLEAN_RECOVERY_FIXES_REQUIRED) {
+                        sysJammed = false
+                        sysCleanRecoveryStreak = 0
+                        lastRejectReason = null
+                        return null
+                    }
+                } else {
+                    commaCleanRecoveryStreak++
+                    if (commaCleanRecoveryStreak >= CLEAN_RECOVERY_FIXES_REQUIRED) {
+                        commaJammed = false
+                        commaCleanRecoveryStreak = 0
+                        lastRejectReason = null
+                        return null
+                    }
+                }
+            } else {
+                if (isSystem) sysCleanRecoveryStreak = 0 else commaCleanRecoveryStreak = 0
+            }
+            return "RECOVERING_GNSS"
+        }
+        return null
     }
 
     fun onFix(raw: RawGpsFix, nowNanos: Long = raw.elapsedRealtimeNanos): ArbitrationResult {
@@ -165,8 +361,11 @@ class HybridGpsArbitrator(
                     commaRateHz = 10.0
                 }
                 lastCommaFrameNanos = raw.elapsedRealtimeNanos
-                if (accM <= 30.0) {
+                val rejectReason = checkGnssIntegrity(isSystem = false, pos = pos, raw = raw, accM = accM, nowNanos = nowNanos)
+                if (rejectReason == null && accM <= 25.0) {
                     lastCommaValidNanos = nowNanos
+                } else if (rejectReason != null) {
+                    return snapshotHealth(nowNanos, accepted = null, rejectReason = rejectReason)
                 }
             }
 
@@ -201,41 +400,46 @@ class HybridGpsArbitrator(
                     sysRateHz = 1.0
                 }
                 lastSysFrameNanos = raw.elapsedRealtimeNanos
-                if (accM <= 35.0) {
+                val sysReject = checkGnssIntegrity(isSystem = true, pos = pos, raw = raw, accM = accM, nowNanos = nowNanos)
+                if (sysReject == null && accM <= goodSystemAccuracyM) {
                     lastSysGoodValidNanos = nowNanos
                     lastSysCoarseValidNanos = nowNanos
                 } else if (accM <= 150.0) {
                     lastSysCoarseValidNanos = nowNanos
                 }
                 // Detect high-rate system bridge (e.g., StingerLauncher feeding RaceBox into System GPS)
-                if (sysRateHz >= 3.5 && accM <= 12.0) {
+                if (sysReject == null && sysRateHz >= 3.5 && accM <= 12.0) {
                     sysHighRateStreak = (sysHighRateStreak + 1).coerceAtMost(20)
                     if (sysHighRateStreak >= 4) {
                         externalBridgeDetected = true
                     }
-                } else if (sysRateHz < 2.2) {
+                } else if (sysRateHz < 2.2 || sysReject != null) {
                     sysHighRateStreak = 0
                     externalBridgeDetected = false
+                }
+                if (sysReject != null && (sysReject != "POOR_ACC(${accM.toInt()}m)" || accM > 150.0)) {
+                    // Hard jamming rejection (frozen fix / speed mismatch / multipath jump / >150m): ignore completely!
+                    return snapshotHealth(nowNanos, accepted = null, rejectReason = sysReject)
                 }
             }
         }
 
         // Strict priority arbitration (zero ping-pong):
-        // RaceBox BLE > High-Rate/Good System GPS (<= 35m) > Comma GNSS (<= 30m) > Visual DR > Coarse System (35-150m)
+        // RaceBox BLE > High-Rate/Good System GPS (<= 22m, non-jammed) > Comma GNSS (<= 25m, non-jammed) > Visual DR > Coarse System (22-150m)
         val bleFresh = lastBleValidNanos > 0L && (nowNanos - lastBleValidNanos) <= raceBoxTimeoutMs * 1_000_000L
-        val sysGoodFresh = lastSysGoodValidNanos > 0L && (nowNanos - lastSysGoodValidNanos) <= systemTimeoutMs * 1_000_000L
-        val commaFresh = lastCommaValidNanos > 0L && (nowNanos - lastCommaValidNanos) <= commaGnssTimeoutMs * 1_000_000L
+        val sysGoodFresh = !sysJammed && lastSysGoodValidNanos > 0L && (nowNanos - lastSysGoodValidNanos) <= systemTimeoutMs * 1_000_000L
+        val commaFresh = !commaJammed && lastCommaValidNanos > 0L && (nowNanos - lastCommaValidNanos) <= commaGnssTimeoutMs * 1_000_000L
         val visualDrFresh = lastVisualDrValidNanos > 0L && (nowNanos - lastVisualDrValidNanos) <= visualDrTimeoutMs * 1_000_000L
 
         val suppress = when (raw.source) {
             GpsSourceKind.RACEBOX_BLE -> accM > 30.0
-            GpsSourceKind.COMMA_GNSS -> bleFresh || sysGoodFresh || accM > 30.0
+            GpsSourceKind.COMMA_GNSS -> bleFresh || sysGoodFresh || commaJammed || accM > 25.0
             GpsSourceKind.VISUAL_DR -> bleFresh || sysGoodFresh || commaFresh
             else -> {
                 if (bleFresh) {
                     true
-                } else if (accM > 35.0) {
-                    // Coarse/jammed Network or degraded GPS loses to crisp System GPS, Comma GNSS, and Visual DR!
+                } else if (accM > goodSystemAccuracyM || sysJammed) {
+                    // Poor-accuracy / jammed System GPS or Network fix loses immediately to Comma GNSS & Visual DR!
                     sysGoodFresh || commaFresh || visualDrFresh || accM > 150.0
                 } else {
                     false
@@ -327,7 +531,7 @@ class HybridGpsArbitrator(
             GpsSourceKind.RACEBOX_BLE -> GpsSourceKind.RACEBOX_BLE
             GpsSourceKind.COMMA_GNSS -> GpsSourceKind.COMMA_GNSS
             GpsSourceKind.VISUAL_DR -> GpsSourceKind.VISUAL_DR
-            else -> if (externalBridgeDetected && accM <= 35.0) GpsSourceKind.SYSTEM_HIGH_RATE else GpsSourceKind.SYSTEM_GPS
+            else -> if (externalBridgeDetected && accM <= goodSystemAccuracyM && !sysJammed) GpsSourceKind.SYSTEM_HIGH_RATE else GpsSourceKind.SYSTEM_GPS
         }
         val resolvedRate = when (resolvedSource) {
             GpsSourceKind.RACEBOX_BLE -> bleRateHz.coerceAtLeast(1.0)
@@ -355,11 +559,15 @@ class HybridGpsArbitrator(
     fun evaluateHealthAt(nowNanos: Long): ArbitrationResult =
         snapshotHealth(nowNanos, accepted = null)
 
-    private fun snapshotHealth(nowNanos: Long, accepted: LocationSample?): ArbitrationResult {
+    private fun snapshotHealth(
+        nowNanos: Long,
+        accepted: LocationSample?,
+        rejectReason: String? = lastRejectReason,
+    ): ArbitrationResult {
         val bleFresh = lastBleValidNanos > 0L && (nowNanos - lastBleValidNanos) <= raceBoxTimeoutMs * 1_000_000L
-        val sysGoodFresh = lastSysGoodValidNanos > 0L && (nowNanos - lastSysGoodValidNanos) <= systemTimeoutMs * 1_000_000L
+        val sysGoodFresh = !sysJammed && lastSysGoodValidNanos > 0L && (nowNanos - lastSysGoodValidNanos) <= systemTimeoutMs * 1_000_000L
         val sysCoarseFresh = lastSysCoarseValidNanos > 0L && (nowNanos - lastSysCoarseValidNanos) <= systemTimeoutMs * 1_000_000L
-        val commaFresh = lastCommaValidNanos > 0L && (nowNanos - lastCommaValidNanos) <= commaGnssTimeoutMs * 1_000_000L
+        val commaFresh = !commaJammed && lastCommaValidNanos > 0L && (nowNanos - lastCommaValidNanos) <= commaGnssTimeoutMs * 1_000_000L
         val visualDrFresh = lastVisualDrValidNanos > 0L && (nowNanos - lastVisualDrValidNanos) <= visualDrTimeoutMs * 1_000_000L
 
         val (source, health, rate) = when {
@@ -368,7 +576,7 @@ class HybridGpsArbitrator(
             sysGoodFresh -> Triple(GpsSourceKind.SYSTEM_GPS, GpsHealthState.SYSTEM_LOCK, sysRateHz.coerceAtLeast(1.0))
             commaFresh -> Triple(GpsSourceKind.COMMA_GNSS, GpsHealthState.SYSTEM_LOCK, commaRateHz.coerceAtLeast(1.0))
             visualDrFresh -> Triple(GpsSourceKind.VISUAL_DR, GpsHealthState.VISUAL_DR, visualDrRateHz.coerceAtLeast(1.0))
-            sysCoarseFresh -> Triple(GpsSourceKind.SYSTEM_GPS, GpsHealthState.ACQUIRING, sysRateHz.coerceAtLeast(1.0))
+            sysCoarseFresh && !sysJammed -> Triple(GpsSourceKind.SYSTEM_GPS, GpsHealthState.ACQUIRING, sysRateHz.coerceAtLeast(1.0))
             bleConnectedOrScanning -> Triple(GpsSourceKind.NONE, GpsHealthState.ACQUIRING, 0.0)
             else -> Triple(GpsSourceKind.NONE, GpsHealthState.NO_FIX, 0.0)
         }
@@ -380,6 +588,11 @@ class HybridGpsArbitrator(
             activeSource = source,
             activeRateHz = rate,
             externalBridgeDetected = externalBridgeDetected,
+            qualityRejectReason = rejectReason,
         )
+    }
+
+    companion object {
+        private const val CLEAN_RECOVERY_FIXES_REQUIRED = 3
     }
 }

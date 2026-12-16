@@ -222,13 +222,74 @@ class HybridGpsAndRaceBoxTests {
         assertNull("Coarse 90m Network fix must NOT override Visual DR", rCoarseDuringDr.acceptedSample)
 
         // 4. Real GPS returns 400 m away after long blackout -> immediate clean relock (not blocked as spike!)
+        //    (Require 3 consecutive crisp <=18m fixes after jamming hysteresis!)
         val tRelock = tBlackout + 500_000_000L
-        val rRelock = arb.onFix(
-            RawGpsFix(GpsSourceKind.SYSTEM_GPS, 40.0054, -83.0, true, 25.0, true, 0.0, true, 5.0, 200.0, tRelock),
-            tRelock,
-        )
-        assertNotNull("Real GNSS returning after Visual DR must relock immediately", rRelock.acceptedSample)
-        assertEquals(GpsSourceKind.SYSTEM_GPS, rRelock.activeSource)
-        assertEquals(GpsHealthState.SYSTEM_LOCK, rRelock.health)
+        var relocked: ArbitrationResult? = null
+        for (k in 0 until 3) {
+            val tk = tRelock + k * 250_000_000L
+            relocked = arb.onFix(
+                RawGpsFix(GpsSourceKind.SYSTEM_GPS, 40.0054 + k * 0.00005, -83.0, true, 25.0, true, 0.0, true, 5.0, 200.0, tk),
+                tk,
+            )
+        }
+        assertNotNull("Real GNSS returning with 3 crisp fixes after Visual DR must relock cleanly", relocked?.acceptedSample)
+        assertEquals(GpsSourceKind.SYSTEM_GPS, relocked!!.activeSource)
+        assertEquals(GpsHealthState.SYSTEM_LOCK, relocked.health)
+    }
+
+    @Test
+    fun hybridArbitrator_rejectsPoorQualityFrozenSpeedMismatchAndMultipathFixesDespiteNormalAccuracy() {
+        val arb = HybridGpsArbitrator()
+        var t = 20_000_000_000L
+
+        // Driving straight North at 22 m/s (~50 mph) per CAN wheel speed
+        arb.updateCanMotionReference(speedMps = 22.0, steerDeg = 0.0, nowNanos = t)
+        val init = arb.onFix(RawGpsFix(GpsSourceKind.SYSTEM_GPS, 40.0, -83.0, true, 22.0, true, 0.0, true, 6.0, 200.0, t), t)
+        assertNotNull(init.acceptedSample)
+
+        // A. USB 3.0 freezes System GPS at the exact same coordinate for >2s while claiming accuracy=14m!
+        var frozenReject: ArbitrationResult? = null
+        for (i in 1..4) {
+            t += 700_000_000L
+            arb.updateCanMotionReference(speedMps = 22.0, steerDeg = 0.0, nowNanos = t)
+            frozenReject = arb.onFix(
+                RawGpsFix(GpsSourceKind.SYSTEM_GPS, 40.0, -83.0, true, 22.0, true, 0.0, true, 14.0, 200.0, t),
+                t,
+            )
+        }
+        assertNull("Frozen System GPS while driving 50 mph must be rejected", frozenReject!!.acceptedSample)
+        assertEquals("FROZEN_FIX", frozenReject.qualityRejectReason)
+        assertFalse("Jammed System GPS must not report fresh real GNSS", arb.hasFreshRealGnss(t))
+
+        // Visual DR immediately takes over cleanly!
+        val drFix = arb.onFix(RawGpsFix(GpsSourceKind.VISUAL_DR, 40.0005, -83.0, true, 22.0, true, 0.0, true, 10.0, 200.0, t + 50_000_000L), t + 50_000_000L)
+        assertNotNull(drFix.acceptedSample)
+        assertEquals(GpsHealthState.VISUAL_DR, drFix.health)
+
+        // B. Single lucky System fix during intermittent jamming stays suppressed (needs 3 consecutive crisp fixes!)
+        t += 500_000_000L
+        arb.updateCanMotionReference(speedMps = 22.0, steerDeg = 0.0, nowNanos = t)
+        val singleLucky = arb.onFix(RawGpsFix(GpsSourceKind.SYSTEM_GPS, 40.0006, -83.0, true, 22.0, true, 0.0, true, 8.0, 200.0, t), t)
+        assertNull("Single intermittent fix must not ping-pong out of Visual DR", singleLucky.acceptedSample)
+
+        // C. Straight-road multipath bearing zig-zag (+55 deg swing at 0 deg steering) rejected immediately!
+        val arb2 = HybridGpsArbitrator()
+        var t2 = 30_000_000_000L
+        arb2.updateCanMotionReference(speedMps = 20.0, steerDeg = 1.0, nowNanos = t2)
+        assertNotNull(arb2.onFix(RawGpsFix(GpsSourceKind.SYSTEM_GPS, 40.0, -83.0, true, 20.0, true, 0.0, true, 7.0, 200.0, t2), t2).acceptedSample)
+        t2 += 500_000_000L
+        arb2.updateCanMotionReference(speedMps = 20.0, steerDeg = 1.0, nowNanos = t2)
+        val zigzag = arb2.onFix(RawGpsFix(GpsSourceKind.SYSTEM_GPS, 40.00009, -83.0, true, 20.0, true, 55.0, true, 12.0, 200.0, t2), t2)
+        assertNull("Multipath 55 deg bearing jump while driving straight must be rejected", zigzag.acceptedSample)
+        assertTrue(zigzag.qualityRejectReason?.startsWith("MULTIPATH_HEADING") == true)
+
+        // D. Degraded 28m accuracy (poor HDOP) demoted immediately in favor of Comma GNSS!
+        val arb3 = HybridGpsArbitrator()
+        val t3 = 40_000_000_000L
+        val commaLock = arb3.onFix(RawGpsFix(GpsSourceKind.COMMA_GNSS, 40.0, -83.0, true, 20.0, true, 0.0, true, 6.0, 200.0, t3), t3)
+        assertEquals(GpsSourceKind.COMMA_GNSS, commaLock.activeSource)
+        val poorSys = arb3.onFix(RawGpsFix(GpsSourceKind.SYSTEM_GPS, 40.0001, -83.0001, true, 20.0, true, 0.0, true, 28.0, 200.0, t3 + 200_000_000L), t3 + 200_000_000L)
+        assertNull("Degraded 28m System GPS must not override crisp Comma GNSS", poorSys.acceptedSample)
+        assertEquals(GpsSourceKind.COMMA_GNSS, poorSys.activeSource)
     }
 }
