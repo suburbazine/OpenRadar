@@ -113,6 +113,42 @@ object DashcamStorageSelector {
     }
 }
 
+/**
+ * Pure policy governing cold-boot removable-SD mount retries and mid-recording
+ * Internal -> SD promotion / SD-eject safety for [CommaDashcamRecorder].
+ */
+object DashcamStorageMountPolicy {
+    /** Bounded cold-boot retry backoff delays (ms) when Android mounts microSD after app start. */
+    val coldBootRetryDelaysMs: LongArray = longArrayOf(3_000L, 8_000L, 18_000L, 35_000L)
+
+    /**
+     * Returns the next retry delay in ms when removable SD is desired (`AUTO_SD` or `SD_ONLY`)
+     * but not yet mounted at boot; returns `null` once mounted, in `INTERNAL` mode, or retries exhausted.
+     */
+    fun nextColdBootRetryDelayMs(
+        mode: DashcamStorageMode,
+        removableSdAvailable: Boolean,
+        attemptIndex: Int,
+    ): Long? {
+        if (mode == DashcamStorageMode.INTERNAL || removableSdAvailable) return null
+        if (attemptIndex < 0 || attemptIndex >= coldBootRetryDelaysMs.size) return null
+        return coldBootRetryDelaysMs[attemptIndex]
+    }
+
+    /** True when a segment started on Internal fallback in `AUTO_SD` should rotate onto a newly mounted SD card. */
+    fun shouldPromoteActiveSegmentToSd(
+        mode: DashcamStorageMode,
+        activeSegmentOnSd: Boolean,
+        newlyResolvedOnSd: Boolean,
+    ): Boolean = mode == DashcamStorageMode.AUTO_SD && !activeSegmentOnSd && newlyResolvedOnSd
+
+    /** True when an active segment writing to removable SD must stop immediately because the card went away. */
+    fun shouldAbortActiveSegmentOnUnmount(
+        activeSegmentOnSd: Boolean,
+        newlyResolvedOnSd: Boolean,
+    ): Boolean = activeSegmentOnSd && !newlyResolvedOnSd
+}
+
 @Serializable
 data class CommaArSettings(
     val enabled: Boolean = true,

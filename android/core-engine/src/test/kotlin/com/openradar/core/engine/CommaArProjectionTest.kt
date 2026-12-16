@@ -1681,4 +1681,48 @@ class CommaArProjectionTest {
         )
         assertEquals(internal.path, forcedInternal?.path)
     }
+
+    @Test
+    fun dashcamStorageMountPolicyHandlesColdBootRetriesPromotionAndUnmount() {
+        val policy = com.openradar.core.engine.ar.DashcamStorageMountPolicy
+
+        // Bounded cold-boot retry backoff triggers for AUTO_SD and SD_ONLY until mounted or exhausted
+        assertEquals(3_000L, policy.nextColdBootRetryDelayMs(com.openradar.core.engine.ar.DashcamStorageMode.AUTO_SD, false, 0))
+        assertEquals(8_000L, policy.nextColdBootRetryDelayMs(com.openradar.core.engine.ar.DashcamStorageMode.AUTO_SD, false, 1))
+        assertEquals(18_000L, policy.nextColdBootRetryDelayMs(com.openradar.core.engine.ar.DashcamStorageMode.SD_ONLY, false, 2))
+        assertEquals(35_000L, policy.nextColdBootRetryDelayMs(com.openradar.core.engine.ar.DashcamStorageMode.SD_ONLY, false, 3))
+        assertNull(policy.nextColdBootRetryDelayMs(com.openradar.core.engine.ar.DashcamStorageMode.AUTO_SD, false, 4))
+
+        // Stops immediately once SD is available or mode is INTERNAL
+        assertNull(policy.nextColdBootRetryDelayMs(com.openradar.core.engine.ar.DashcamStorageMode.AUTO_SD, true, 0))
+        assertNull(policy.nextColdBootRetryDelayMs(com.openradar.core.engine.ar.DashcamStorageMode.INTERNAL, false, 0))
+
+        // Active Internal fallback segment promotes to SD on next IDR when AUTO_SD resolves a late-mounted SD
+        assertTrue(
+            policy.shouldPromoteActiveSegmentToSd(
+                com.openradar.core.engine.ar.DashcamStorageMode.AUTO_SD,
+                activeSegmentOnSd = false,
+                newlyResolvedOnSd = true,
+            ),
+        )
+        assertFalse(
+            policy.shouldPromoteActiveSegmentToSd(
+                com.openradar.core.engine.ar.DashcamStorageMode.AUTO_SD,
+                activeSegmentOnSd = true,
+                newlyResolvedOnSd = true,
+            ),
+        )
+        assertFalse(
+            policy.shouldPromoteActiveSegmentToSd(
+                com.openradar.core.engine.ar.DashcamStorageMode.INTERNAL,
+                activeSegmentOnSd = false,
+                newlyResolvedOnSd = true,
+            ),
+        )
+
+        // Active SD segment aborts cleanly if SD is ejected/unmounted mid-recording
+        assertTrue(policy.shouldAbortActiveSegmentOnUnmount(activeSegmentOnSd = true, newlyResolvedOnSd = false))
+        assertFalse(policy.shouldAbortActiveSegmentOnUnmount(activeSegmentOnSd = true, newlyResolvedOnSd = true))
+        assertFalse(policy.shouldAbortActiveSegmentOnUnmount(activeSegmentOnSd = false, newlyResolvedOnSd = false))
+    }
 }

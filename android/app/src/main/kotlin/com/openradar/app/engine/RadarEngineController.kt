@@ -1558,8 +1558,8 @@ class RadarEngineController(private val appContext: Context) {
             _sabreFeedback.value = System.currentTimeMillis() to "Comma Four must be live to record"
             return
         }
-        if (cfg.hqDashcamStorageMode == com.openradar.core.engine.ar.DashcamStorageMode.SD_ONLY && !ds.removableSdAvailable) {
-            dashcamRecorder.refreshStorageStatus()
+        val freshDs = dashcamRecorder.refreshStorageStatusBlocking()
+        if (cfg.hqDashcamStorageMode == com.openradar.core.engine.ar.DashcamStorageMode.SD_ONLY && !freshDs.removableSdAvailable) {
             _sabreFeedback.value = System.currentTimeMillis() to "Insert microSD card (SD Only mode)"
             return
         }
@@ -1574,7 +1574,7 @@ class RadarEngineController(private val appContext: Context) {
         }
         val target = when {
             cfg.hqDashcamStorageMode == com.openradar.core.engine.ar.DashcamStorageMode.INTERNAL -> "Internal"
-            ds.usingRemovableSd || ds.removableSdAvailable -> "SD Card"
+            freshDs.usingRemovableSd || freshDs.removableSdAvailable -> "SD Card"
             else -> "Internal"
         }
         _sabreFeedback.value = System.currentTimeMillis() to "Recording started ($qualityLabel · $target)"

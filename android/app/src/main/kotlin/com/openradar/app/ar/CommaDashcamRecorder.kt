@@ -1,9 +1,13 @@
 package com.openradar.app.ar
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import android.os.Build
 import android.os.Environment
 import android.util.Log
 import com.openradar.core.engine.ar.AnnexBCsdExtractor
@@ -11,6 +15,7 @@ import com.openradar.core.engine.ar.CommaArVideoFrameHeader
 import com.openradar.core.engine.ar.DashcamStatusState
 import com.openradar.core.engine.ar.DashcamStorageCandidate
 import com.openradar.core.engine.ar.DashcamStorageMode
+import com.openradar.core.engine.ar.DashcamStorageMountPolicy
 import com.openradar.core.engine.ar.DashcamStorageSelector
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -21,6 +26,8 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 
 /**
  * Zero-reencode ring-buffered 4MP HEVC / H.264 MP4 dashcam muxer for Comma AR Link v1.
@@ -36,7 +43,7 @@ import java.util.concurrent.Executors
 class CommaDashcamRecorder(
     private val appContext: Context,
 ) {
-    private val muxerExecutor = Executors.newSingleThreadExecutor { r ->
+    private val muxerExecutor = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "OpenRadarDashcamMux").apply {
             isDaemon = true
             priority = Thread.NORM_PRIORITY - 1
@@ -79,6 +86,101 @@ class CommaDashcamRecorder(
     private var resolvedUsingRemovableSd: Boolean = false
     private var lastRemovableSdAvailable: Boolean = false
     private var lastAvailableBytes: Long = 0L
+    private var activeSegmentOnRemovableSd: Boolean = false
+    private var pendingStoragePromotion: Boolean = false
+    private var sdMountRetryAttempt: Int = 0
+    private var sdMountRetryFuture: ScheduledFuture<*>? = null
+
+    private val mediaStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val action = intent?.action ?: return
+            muxerExecutor.execute {
+                handleStorageEnvironmentChangeLocked(reason = action)
+            }
+        }
+    }
+
+    init {
+        registerMediaMountReceiver()
+    }
+
+    private fun registerMediaMountReceiver() {
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_MEDIA_MOUNTED)
+            addAction(Intent.ACTION_MEDIA_UNMOUNTED)
+            addAction(Intent.ACTION_MEDIA_EJECT)
+            addAction(Intent.ACTION_MEDIA_REMOVED)
+            addAction(Intent.ACTION_MEDIA_BAD_REMOVAL)
+            addDataScheme("file")
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                appContext.registerReceiver(mediaStateReceiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                @Suppress("DEPRECATION")
+                appContext.registerReceiver(mediaStateReceiver, filter)
+            }
+        }.onFailure { err ->
+            Log.w(TAG, "Failed to register media mount receiver: ${err.message}")
+        }
+    }
+
+    private fun cancelSdMountRetryLocked() {
+        sdMountRetryFuture?.cancel(false)
+        sdMountRetryFuture = null
+    }
+
+    private fun scheduleNextSdMountRetryLocked(mode: DashcamStorageMode, sdAvailable: Boolean) {
+        cancelSdMountRetryLocked()
+        val delayMs = DashcamStorageMountPolicy.nextColdBootRetryDelayMs(
+            mode = mode,
+            removableSdAvailable = sdAvailable,
+            attemptIndex = sdMountRetryAttempt,
+        ) ?: return
+        val attempt = sdMountRetryAttempt
+        sdMountRetryFuture = muxerExecutor.schedule(
+            {
+                sdMountRetryFuture = null
+                sdMountRetryAttempt = attempt + 1
+                handleStorageEnvironmentChangeLocked(reason = "cold_boot_retry#${attempt + 1}")
+            },
+            delayMs,
+            TimeUnit.MILLISECONDS,
+        )
+    }
+
+    private fun handleStorageEnvironmentChangeLocked(reason: String) {
+        val mode = storageMode
+        val resolved = probeStorageVolumesLocked(mode)
+        if (muxer != null) {
+            if (DashcamStorageMountPolicy.shouldAbortActiveSegmentOnUnmount(
+                    activeSegmentOnSd = activeSegmentOnRemovableSd,
+                    newlyResolvedOnSd = resolved.usingRemovableSd,
+                )
+            ) {
+                Log.w(TAG, "Removable SD unmounted ($reason) during recording -> finalizing active clip")
+                finalizeActiveSegmentLocked()
+            } else if (DashcamStorageMountPolicy.shouldPromoteActiveSegmentToSd(
+                    mode = mode,
+                    activeSegmentOnSd = activeSegmentOnRemovableSd,
+                    newlyResolvedOnSd = resolved.usingRemovableSd,
+                )
+            ) {
+                pendingStoragePromotion = true
+                Log.i(TAG, "Removable SD mounted ($reason) -> promoting dashcam to SD on next keyframe")
+            }
+        }
+        if (resolved.removableSdAvailable) {
+            cancelSdMountRetryLocked()
+            sdMountRetryAttempt = 0
+            if (isRecordingEnabled && resolved.loopDir != null && resolved.lockedDir != null) {
+                pruneStorageLocked(resolved.loopDir, resolved.lockedDir)
+            }
+        } else {
+            scheduleNextSdMountRetryLocked(mode, resolved.removableSdAvailable)
+        }
+        publishStatusLocked(force = true, errorOverride = resolved.error)
+    }
 
     private data class ResolvedStorage(
         val rootDir: File?,
@@ -190,6 +292,13 @@ class CommaDashcamRecorder(
                 finalizeActiveSegmentLocked()
             }
             val resolved = probeStorageVolumesLocked(storageMode)
+            if (resolved.removableSdAvailable || storageMode == DashcamStorageMode.INTERNAL) {
+                cancelSdMountRetryLocked()
+                sdMountRetryAttempt = 0
+            } else {
+                sdMountRetryAttempt = 0
+                scheduleNextSdMountRetryLocked(storageMode, resolved.removableSdAvailable)
+            }
             if (!isRecordingEnabled) {
                 if (muxer != null || prevEffective) {
                     finalizeActiveSegmentLocked()
@@ -207,9 +316,20 @@ class CommaDashcamRecorder(
     /** Refreshes live SD card / internal storage availability for Settings Studio even when idle. */
     fun refreshStorageStatus() {
         muxerExecutor.execute {
-            val resolved = probeStorageVolumesLocked(storageMode)
-            publishStatusLocked(force = true, errorOverride = resolved.error)
+            handleStorageEnvironmentChangeLocked(reason = "manual_refresh")
         }
+    }
+
+    /**
+     * Synchronously probes storage volumes on `muxerExecutor` (bounded by [timeoutMs]) so
+     * one-tap Record button checks and status toasts always reflect a newly mounted microSD.
+     */
+    fun refreshStorageStatusBlocking(timeoutMs: Long = 300L): DashcamStatusState {
+        val fut = muxerExecutor.submit {
+            handleStorageEnvironmentChangeLocked(reason = "pre_record_refresh")
+        }
+        runCatching { fut.get(timeoutMs, TimeUnit.MILLISECONDS) }
+        return _state.value
     }
 
     /**
@@ -329,7 +449,7 @@ class CommaDashcamRecorder(
         val effectiveSegMs = if (manualActive) maxOf(segmentDurationMs, MANUAL_MAX_SEGMENT_MS) else segmentDurationMs
         val rotationDue = muxer != null &&
             hdr.isKeyframe &&
-            (nowMs - segmentStartWallMs) >= effectiveSegMs
+            ((nowMs - segmentStartWallMs) >= effectiveSegMs || pendingStoragePromotion)
 
         if (upgradingToHq || formatChanged || rotationDue) {
             if (!hdr.isKeyframe) {
@@ -338,6 +458,7 @@ class CommaDashcamRecorder(
                 }
                 return
             }
+            pendingStoragePromotion = false
             finalizeActiveSegmentLocked()
         }
 
@@ -422,6 +543,8 @@ class CommaDashcamRecorder(
             segmentStartTsNs = hdr.timestampEofNs
             lastPtsUs = -1L
             activeClipLockedReason = if (manualActive) "MANUAL" else null
+            activeSegmentOnRemovableSd = resolved.usingRemovableSd
+            pendingStoragePromotion = false
 
             Log.i(
                 TAG,
@@ -453,6 +576,8 @@ class CommaDashcamRecorder(
         segmentStartTsNs = 0L
         lastPtsUs = -1L
         activeClipLockedReason = null
+        activeSegmentOnRemovableSd = false
+        pendingStoragePromotion = false
 
         if (m != null) {
             runCatching { m.stop() }
