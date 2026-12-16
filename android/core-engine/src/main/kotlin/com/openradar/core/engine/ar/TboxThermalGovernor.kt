@@ -11,11 +11,11 @@ enum class ThermalThrottleTier(
     val signOcrAllowed: Boolean,
     val pathPlotAllowed: Boolean,
 ) {
-    /** Full accuracy mode (~5.0 FPS NPU, full multi-entity Kalman tracking & Sign OCR). */
+    /** Full accuracy mode (~5.0 FPS NPU, full multi-entity Kalman tracking & 4.5 FPS Sign OCR). */
     NOMINAL(
         shortLabel = "COOL",
         targetVisionIntervalMs = 200L,
-        targetOcrIntervalMs = 350L,
+        targetOcrIntervalMs = 220L,
         maxTrackedEntities = 12,
         signOcrAllowed = true,
         pathPlotAllowed = true,

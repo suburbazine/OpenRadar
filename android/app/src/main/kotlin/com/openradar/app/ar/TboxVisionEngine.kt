@@ -398,6 +398,7 @@ class TboxVisionEngine(
         vEgoMps: Double,
         settings: CommaArSettings,
         brightCrop: SignOcrToneMapper.BrightSignCrop? = null,
+        sourceTag: String = "hevc_full",
         nowMs: Long = System.currentTimeMillis(),
     ) {
         if (closed || !settings.enabled || !settings.tboxVisionEnabled || !settings.visionSpeedSignOcrEnabled) return
@@ -418,7 +419,7 @@ class TboxVisionEngine(
                 ocrBusy.set(false)
                 return@execute
             }
-            val srcTag = if (brightCrop != null) "hevc_2x" else "hevc_full"
+            val srcTag = if (brightCrop != null) "${sourceTag}_2x" else sourceTag
             runSignRecognizer(recognizer, bmp, nowMs, srcTag)
         }
     }
@@ -498,25 +499,39 @@ class TboxVisionEngine(
 
     private fun processSignBurstJob(job: SignBurstJob, recognizer: TextRecognizer) {
         val t0 = SystemClock.elapsedRealtime()
-        val fullBrackets = listOf(
+        val fullNightBrackets = listOf(
             SignEnhancementBracket.LOCAL_ADAPTIVE_SHARP,
             SignEnhancementBracket.GLARE_MID_SHARP,
             SignEnhancementBracket.GLARE_HIGH_SHARP,
             SignEnhancementBracket.SHADOW_LIFT_SHARP,
+        )
+        val daylightBrackets = listOf(
+            SignEnhancementBracket.LOCAL_ADAPTIVE_SHARP,
+            SignEnhancementBracket.LOCAL_ADAPTIVE_CLEAN,
         )
         val fastBrackets = listOf(
             SignEnhancementBracket.LOCAL_ADAPTIVE_SHARP,
             SignEnhancementBracket.GLARE_MID_SHARP,
         )
         val hasAnyR21 = job.frames.any { it.isWhiteR21Plate }
-        val totalPlanned = job.frames.sumOf { if (it.isWhiteR21Plate) fullBrackets.size else fastBrackets.size }
+        val totalPlanned = job.frames.sumOf {
+            when {
+                it.isDaylight -> daylightBrackets.size
+                it.isWhiteR21Plate -> fullNightBrackets.size
+                else -> fastBrackets.size
+            }
+        }
         val voter = SignBurstConsensusVoter()
         var earlyConfirmed: ParsedSpeedSign? = null
         var passIndex = 0
 
         outer@ for (fIdx in job.frames.indices) {
             val frame = job.frames[fIdx]
-            val frameBrackets = if (frame.isWhiteR21Plate) fullBrackets else fastBrackets
+            val frameBrackets = when {
+                frame.isDaylight -> daylightBrackets
+                frame.isWhiteR21Plate -> fullNightBrackets
+                else -> fastBrackets
+            }
             var frameSawDigit = false
             for (bracket in frameBrackets) {
                 if (closed || !thermalStateProvider().signOcrAllowed) break@outer
@@ -530,9 +545,9 @@ class TboxVisionEngine(
                 try {
                     cropBmp = Bitmap.createBitmap(tight.argb, tight.width, tight.height, Bitmap.Config.ARGB_8888)
                     val maxDim = max(tight.width, tight.height).coerceAtLeast(1).toFloat()
-                    val scale = (360f / maxDim).coerceIn(1.0f, 3.2f)
-                    val targetW = (tight.width * scale).toInt().coerceIn(48, 480)
-                    val targetH = (tight.height * scale).toInt().coerceIn(48, 480)
+                    val scale = (400f / maxDim).coerceIn(1.0f, 3.2f)
+                    val targetW = (tight.width * scale).toInt().coerceIn(48, 512)
+                    val targetH = (tight.height * scale).toInt().coerceIn(48, 512)
                     upBmp = if (targetW == tight.width && targetH == tight.height) {
                         cropBmp
                     } else {
@@ -751,7 +766,7 @@ class TboxVisionEngine(
                     }
                     runSignRecognizer(recognizer, enhanced, nowMs, if (brightCrop != null) "ar_2x" else "ar_full")
                 } else {
-                    // Daylight: flush any trailing night burst and run full live native-res daylight OCR
+                    // Daylight: apply adaptive WDR/overcast contrast stretch + flush any trailing night burst
                     arSignBurstTracker.update(null, nowMs)?.let { submitSignBurstJob(it, settings) }
                     if ((nowMs - lastOcrStartMs) < thermal.targetOcrIntervalMs.coerceAtLeast(OCR_INTERVAL_MS)) {
                         return@execute
@@ -759,7 +774,17 @@ class TboxVisionEngine(
                     if (!ocrBusy.compareAndSet(false, true)) return@execute
                     lastOcrStartMs = nowMs
                     totalOcrRuns++
-                    SignOcrToneMapper.applyLutInPlace(roiPixels, rw, rh, mode)
+                    val adaptiveLut = IntArray(256)
+                    SignOcrToneMapper.fillAdaptiveLut(mode, stats, adaptiveLut)
+                    val totalPx = (rw * rh).coerceAtMost(roiPixels.size)
+                    for (i in 0 until totalPx) {
+                        val px = roiPixels[i]
+                        val r = (px ushr 16) and 0xFF
+                        val g = (px ushr 8) and 0xFF
+                        val b = px and 0xFF
+                        val luma = ((77 * r + 150 * g + 29 * b) ushr 8).coerceIn(0, 255)
+                        roiPixels[i] = adaptiveLut[luma]
+                    }
                     if (lastSignToneLogMs == 0L || (nowMs - lastSignToneLogMs) >= 15_000L) {
                         lastSignToneLogMs = nowMs
                         Log.i(
@@ -1795,7 +1820,7 @@ class TboxVisionEngine(
         private const val NNAPI_ZERO_FAILOVER_FRAMES = 8
         private const val NNAPI_LOW_CEILING_RECHECK_FRAMES = 15
         private const val NNAPI_PARITY_MAX_DIFF = 0.12f
-        private const val OCR_INTERVAL_MS = 300L
+        private const val OCR_INTERVAL_MS = 200L
         private const val SIGN_PROBE_INTERVAL_MS = 175L // ~5.7 FPS lightweight passing-sign burst trigger
         private const val NIGHT_BLIND_OCR_INTERVAL_MS = 2_500L // Light night fallback when no sign burst is active
         private const val MAX_PENDING_BURST_JOBS = 4

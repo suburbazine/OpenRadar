@@ -1162,6 +1162,7 @@ class RadarEngineController(private val appContext: Context) {
         width: Int,
         height: Int,
         brightCrop: com.openradar.core.engine.ar.SignOcrToneMapper.BrightSignCrop?,
+        sourceTag: String,
         nowMs: Long,
     ) {
         val cfg = settings.value.commaAr
@@ -1173,6 +1174,7 @@ class RadarEngineController(private val appContext: Context) {
             vEgoMps = currentEgoSpeedMps(),
             settings = cfg,
             brightCrop = brightCrop,
+            sourceTag = sourceTag,
             nowMs = nowMs,
         )
     }
@@ -1565,20 +1567,17 @@ class RadarEngineController(private val appContext: Context) {
     fun cycleArCameraLens() {
         val arSt = commaArState.value
         val cfg = settings.value.commaAr
-        val hqReady = arSt.hqReady
         val atlasReady = arSt.atlasReady && cfg.atlas4kEnabled
+        // Keep the cockpit CAM button streamlined to 3 driving modes: AUTO <-> WIDE <-> 4K ATLAS
+        // (or AUTO <-> WIDE <-> NARROW on legacy bridges); diagnostic lenses stay accessible in Settings.
         val next = when (cfg.cameraLens) {
             ArCameraLens.AUTO -> ArCameraLens.WIDE
-            ArCameraLens.WIDE -> ArCameraLens.NARROW
-            ArCameraLens.NARROW -> when {
-                atlasReady -> ArCameraLens.ATLAS_HQ
-                hqReady -> ArCameraLens.WIDE_HQ
-                else -> ArCameraLens.QCAM
-            }
-            ArCameraLens.ATLAS_HQ -> if (hqReady) ArCameraLens.WIDE_HQ else ArCameraLens.QCAM
-            ArCameraLens.WIDE_HQ -> if (hqReady) ArCameraLens.NARROW_HQ else ArCameraLens.QCAM
-            ArCameraLens.NARROW_HQ -> ArCameraLens.QCAM
-            ArCameraLens.QCAM -> ArCameraLens.AUTO
+            ArCameraLens.WIDE -> if (atlasReady) ArCameraLens.ATLAS_HQ else ArCameraLens.NARROW
+            ArCameraLens.ATLAS_HQ,
+            ArCameraLens.NARROW,
+            ArCameraLens.WIDE_HQ,
+            ArCameraLens.NARROW_HQ,
+            ArCameraLens.QCAM, -> ArCameraLens.AUTO
         }
         setArCameraLens(next)
     }

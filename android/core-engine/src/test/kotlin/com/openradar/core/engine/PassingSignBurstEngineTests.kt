@@ -501,4 +501,82 @@ class PassingSignBurstEngineTests {
         )
         assertNull("Tiny 14x12 distant light speck on 4MP ROI must be rejected", speckCand)
     }
+
+    @Test
+    fun daylightWdrAtlasDetectsWhiteR21PlateAndRejectsCloudsAndYellowSigns() {
+        val w = 1371
+        val h = 760
+        // Simulate overcast 12-bit WDR daylight scene (mean=92, p95=165, max=185)
+        val stats = SignOcrToneMapper.LumaStats(meanLuma = 92, p95Luma = 165, maxLuma = 185)
+
+        // 1. White portrait R2-1 sign plate (72x92 px) against darker trees/road + solid top-edge white cloud
+        val luma = ByteArray(w * h) { 88.toByte() }
+        // Solid featureless white cloud touching top edge (y=0..80, x=200..700) -> MUST be rejected
+        for (y in 0 until 80) {
+            for (x in 200 until 700) {
+                luma[y * w + x] = 182.toByte()
+            }
+        }
+        // Mounted daylight white R2-1 sign at (x=760..832, y=260..352) with crisp dark upper & lower text strokes
+        val sx0 = 760; val sy0 = 260; val sw = 72; val sh = 92
+        for (y in sy0 until (sy0 + sh)) {
+            for (x in sx0 until (sx0 + sw)) {
+                val rx = x - sx0; val ry = y - sy0
+                val isUpperInk = (ry in 12..34) && (rx in 10..62) && ((rx % 7) in 2..3)
+                val isLowerInk = (ry in 48..80) && (rx in 14..58) && ((rx % 10) in 2..5)
+                luma[y * w + x] = (if (isUpperInk || isLowerInk) 42 else 178).toByte()
+            }
+        }
+        val dayCand = PassingSignBurstDetector.extractDaylightR21CandidateFromLuma(
+            roiLuma = luma,
+            width = w,
+            height = h,
+            stats = stats,
+            scanLeftSide = false,
+            nowMs = 10_000L,
+            isNeutralWhiteChromaAt = { x, y -> x in sx0 until (sx0 + sw) && y in sy0 until (sy0 + sh) || y < 80 },
+            innerMarginFrac = 0.06f,
+        )
+        assertNotNull("Daylight WDR Atlas must detect mounted white R2-1 sign plate", dayCand)
+        assertTrue("Daylight R2-1 candidate must be certified white R2-1", dayCand!!.isWhiteR21Plate)
+        assertTrue("Daylight R2-1 candidate must be marked isDaylight=true", dayCand.isDaylight)
+        assertTrue("Detected width should cover R2-1 plate (got ${dayCand.signRelW})", dayCand.signRelW in 64..78)
+
+        // Verify LOCAL_ADAPTIVE_CLEAN renders crisp zero-ringing daylight crop
+        val cleanCrop = SignBurstEnhancer.renderTightBracket(dayCand, SignEnhancementBracket.LOCAL_ADAPTIVE_CLEAN)
+        assertTrue("LOCAL_ADAPTIVE_CLEAN crop must be non-empty", cleanCrop.argb.isNotEmpty() && cleanCrop.width > 60)
+
+        // 2. Same geometry as a YELLOW advisory sign (non-neutral chroma) -> MUST be rejected!
+        val yellowReject = PassingSignBurstDetector.extractDaylightR21CandidateFromLuma(
+            roiLuma = luma,
+            width = w,
+            height = h,
+            stats = stats,
+            scanLeftSide = false,
+            nowMs = 11_000L,
+            isNeutralWhiteChromaAt = { _, _ -> false },
+            innerMarginFrac = 0.06f,
+        )
+        assertNull("Yellow / chromatic daylight sign must be rejected", yellowReject)
+    }
+
+    @Test
+    fun speedLimitParserHandlesHighwayGothicOcrSubstitutionsAndGluedBlocks() {
+        // Common ML Kit Highway Gothic digit/letter substitutions under motion & WDR
+        assertEquals(45, com.openradar.core.engine.ar.SpeedLimitSignOcrParser.parse(listOf("SPEED LIMIT 4S"))?.speedMph)
+        assertEquals(50, com.openradar.core.engine.ar.SpeedLimitSignOcrParser.parse(listOf("SPEED LIMIT 5D"))?.speedMph)
+        assertEquals(60, com.openradar.core.engine.ar.SpeedLimitSignOcrParser.parse(listOf("SPEED LIMIT 6Q"))?.speedMph)
+        assertEquals(45, com.openradar.core.engine.ar.SpeedLimitSignOcrParser.parse(listOf("SPEEDLIMIT45"))?.speedMph)
+        assertEquals(45, com.openradar.core.engine.ar.SpeedLimitSignOcrParser.parse(listOf("SPEED", "LIMIT", "4 5"))?.speedMph)
+        assertEquals(45, com.openradar.core.engine.ar.SpeedLimitSignOcrParser.parse(listOf("SPEED LIMIT A5"))?.speedMph)
+        assertEquals(25, com.openradar.core.engine.ar.SpeedLimitSignOcrParser.parse(listOf("SPEED", "LIMIT", "Z5"))?.speedMph)
+        assertEquals(55, com.openradar.core.engine.ar.SpeedLimitSignOcrParser.parse(listOf("UIMIT 55"))?.speedMph)
+        assertEquals(65, com.openradar.core.engine.ar.SpeedLimitSignOcrParser.parse(listOf("LIMI7 65"))?.speedMph)
+
+        // Non-car qualifiers and ambiguous tokens must STILL be rejected!
+        assertNull(com.openradar.core.engine.ar.SpeedLimitSignOcrParser.parse(listOf("TRUCKS 4S")))
+        assertNull(com.openradar.core.engine.ar.SpeedLimitSignOcrParser.parse(listOf("MINIMUM 5D")))
+        assertNull(com.openradar.core.engine.ar.SpeedLimitSignOcrParser.parse(listOf("EXIT 45")))
+        assertNull(com.openradar.core.engine.ar.SpeedLimitSignOcrParser.parse(listOf("LIMIT A5")))
+    }
 }

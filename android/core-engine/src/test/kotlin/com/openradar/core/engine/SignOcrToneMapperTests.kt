@@ -122,4 +122,24 @@ class SignOcrToneMapperTests {
         assertTrue(grayOf(px[0]) <= 5) // dark background stays black
         assertTrue(grayOf(px[15 * w + 15]) >= 95) // dim sign patch lifted strongly
     }
+
+    @Test
+    fun fillAdaptiveLutStretchesCompressedWdrAtlasDaylightWhilePreservingBrightSun() {
+        // Real 12-bit WDR overcast Atlas frame stats observed on Comma Four: mean=92, p95=165, max=182
+        val wdrStats = LumaStats(meanLuma = 92, p95Luma = 165, maxLuma = 182)
+        val lut = IntArray(256)
+        SignOcrToneMapper.fillAdaptiveLut(ToneMode.DAYLIGHT, wdrStats, lut)
+        val stretchedWhite = grayOf(lut[175])
+        val staticWhite = grayOf(SignOcrToneMapper.DAYLIGHT_LUT[175])
+        assertTrue(
+            "Adaptive WDR LUT should boost white sign y=175 well above static LUT ($stretchedWhite vs $staticWhite)",
+            stretchedWhite >= 225 && stretchedWhite > staticWhite + 35,
+        )
+        assertTrue("Dark ink y=28 should stay dark (< 35), got ${grayOf(lut[28])}", grayOf(lut[28]) < 35)
+
+        // Bright sunny daylight keeps full highlight headroom without blowing out
+        val sunnyStats = LumaStats(meanLuma = 140, p95Luma = 225, maxLuma = 250)
+        SignOcrToneMapper.fillAdaptiveLut(ToneMode.DAYLIGHT, sunnyStats, lut)
+        assertEquals(grayOf(SignOcrToneMapper.DAYLIGHT_LUT[180]), grayOf(lut[180]))
+    }
 }

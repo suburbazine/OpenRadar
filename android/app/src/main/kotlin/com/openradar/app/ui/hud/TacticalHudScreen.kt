@@ -233,7 +233,9 @@ fun TacticalHudScreen(
     val dashcamState by controller.dashcamState.collectAsState()
     val visualNavState by controller.visualNavState.collectAsState()
     val secondaryHqOcrActive = commaArState.hqStreamActive &&
-        commaArState.activeStreams.size > 1 &&
+        (commaArState.activeStreams.size > 1 ||
+            commaArState.activeCamera == "atlas_hq" ||
+            commaArState.activeCamera == "narrow_hq") &&
         settings.commaAr.hqDualStreamVisionEnabled
     val thermalState by controller.thermalState.collectAsState()
     val effectiveArMode by controller.effectiveArDisplayMode.collectAsState()

@@ -84,7 +84,7 @@ class CommaArClient(
     private val onConnectionLost: (() -> Unit)? = null,
     private val onVisionArgbFrame: ((IntArray, Int, Int, VisionRoi, Long) -> Unit)? = null,
     private val onStrobeArgbFrame: ((IntArray, Int, Int, Long) -> Unit)? = null,
-    private val onVisionSignOcrArgb: ((IntArray, Int, Int, SignOcrToneMapper.BrightSignCrop?, Long) -> Unit)? = null,
+    private val onVisionSignOcrArgb: ((IntArray, Int, Int, SignOcrToneMapper.BrightSignCrop?, String, Long) -> Unit)? = null,
     private val onVisionSignBurstJob: ((SignBurstJob) -> Unit)? = null,
     private val onAssistAck: ((Long, String, Double) -> Unit)? = null,
     private val onRawVideoPacket: ((CommaArVideoFrameHeader, ByteArray, Boolean) -> Unit)? = null,
@@ -152,9 +152,9 @@ class CommaArClient(
     @Volatile private var secondaryHqSignOcrRunning: Boolean = false
     private val streamSyncLock = Any()
 
-    /** True when the dedicated headless 4MP `narrow_hq` decoder is actively handling Sign OCR. */
+    /** True when the dedicated headless 4K Atlas / 4MP HQ decoder is actively handling 1:1 Sign OCR. */
     val isSecondaryHqSignOcrActive: Boolean
-        get() = secondaryHqSignOcrRunning && currentStreamPlan.hqActive && currentStreamPlan.cams.size > 1
+        get() = secondaryHqSignOcrRunning && currentStreamPlan.hqActive
 
     private var connectionLoopJob: Job? = null
     private var pingLoopJob: Job? = null
@@ -166,8 +166,8 @@ class CommaArClient(
     private val telemetryRing = ArrayDeque<CommaArTelemetry>(TELEMETRY_RING_CAPACITY)
     @Volatile private var latestTelemetry: CommaArTelemetry? = null
 
-    // Hardware MediaCodec decoder state (ONLY accessed on decoderExecutor!)
-    private var outputSurface: Surface? = null
+    // Hardware MediaCodec decoder state (outputSurface read cross-thread for primary-HQ Surface tee)
+    @Volatile private var outputSurface: Surface? = null
     private var configuredHeadless: Boolean = false
     private var visionArgbScratch: IntArray = IntArray(VISION_SAMPLE_SIZE * VISION_SAMPLE_SIZE)
     private var strobeArgbScratch: IntArray = IntArray(STROBE_SAMPLE_W * STROBE_SAMPLE_H)
@@ -183,7 +183,7 @@ class CommaArClient(
         thermalTier: ThermalThrottleTier = ThermalThrottleTier.NOMINAL,
     ) {
         dynamicVisionIntervalMs = visionIntervalMs.coerceIn(150L, 2_000L)
-        dynamicSignOcrIntervalMs = ocrIntervalMs.coerceIn(300L, 6_000L)
+        dynamicSignOcrIntervalMs = ocrIntervalMs.coerceIn(200L, 6_000L)
         dynamicSignOcrAllowed = signOcrAllowed
         val tierChanged = currentThermalTier != thermalTier
         currentThermalTier = thermalTier
@@ -199,6 +199,7 @@ class CommaArClient(
     private var lastNightBlindOcrMs: Long = 0L
     private var signOcrSlotIndex: Int = 0
     private val signLumaHistScratch: IntArray = IntArray(256)
+    private val signLutScratch: IntArray = IntArray(256)
     private val signRawLumaScratch: ByteArray = ByteArray(SIGN_OCR_MAX_W * SIGN_OCR_MAX_H)
     private val headlessSignBurstTracker = PassingSignBurstTracker()
     private var lastSignToneLogMs: Long = 0L
@@ -240,6 +241,7 @@ class CommaArClient(
     private val hqSignOcrScratch: IntArray = IntArray(SIGN_OCR_MAX_W * SIGN_OCR_MAX_H)
     private val hqSignRawLumaScratch: ByteArray = ByteArray(SIGN_OCR_MAX_W * SIGN_OCR_MAX_H)
     private val hqSignLumaHistScratch: IntArray = IntArray(256)
+    private val hqSignLutScratch: IntArray = IntArray(256)
     private val hqSignBurstTracker = PassingSignBurstTracker()
 
     fun configure(settings: CommaArSettings, shouldRun: Boolean) {
@@ -426,7 +428,11 @@ class CommaArClient(
         primaryCamId = CommaArVideoFrameHeader.camIdForName(plan.primary)
             .takeIf { it >= 0 } ?: CommaArVideoFrameHeader.CAM_WIDE
 
-        if (!plan.hqActive || plan.cams.size <= 1) {
+        val primaryHqNeedsTee = plan.hqActive &&
+            plan.cams.size <= 1 &&
+            (plan.primary == "atlas_hq" || plan.primary == "narrow_hq") &&
+            outputSurface?.isValid == true
+        if (!plan.hqActive || (plan.cams.size <= 1 && !primaryHqNeedsTee)) {
             hqDecoderExecutor.execute {
                 releaseHqCodecLocked()
                 hqCurrentFps = 0f
@@ -503,6 +509,16 @@ class CommaArClient(
                 configuredSurface = null
                 configuredHeadless = false
                 awaitingKeyframe = true
+                // When returning to headless Map mode on single-stream primary HQ (e.g. atlas_hq),
+                // release the tee decoder so primary headless MediaCodec handles vision + 1:1 Sign OCR
+                // in a single decode pass without double-decoding.
+                if (currentStreamPlan.cams.size <= 1) {
+                    hqDecoderExecutor.execute {
+                        releaseHqCodecLocked()
+                        hqCurrentFps = 0f
+                        secondaryHqSignOcrRunning = false
+                    }
+                }
             } else {
                 // Switching to visible TextureView Surface
                 releaseCodecLocked()
@@ -961,11 +977,21 @@ class CommaArClient(
         // Zero-reencode raw CARV tap for 4MP HEVC ring dashcam muxer
         onRawVideoPacket?.invoke(hdr, payload, !currentStreamPlan.hqActive)
 
-        // Demux strictly by cam_id into independent decoder executors (primary display vs secondary 4MP HQ)
+        // Demux strictly by cam_id into independent decoder executors (primary display vs secondary 4MP HQ).
+        // When primary is already 4K Atlas or 4MP narrow_hq AND displayed on a UI Surface (where primary
+        // MediaCodec cannot call getOutputImage()), tee the already-received packet into hqDecoderExecutor
+        // so Sign OCR stays full 1:1 native 4MP (1371x760) with zero extra Wi-Fi bandwidth and zero
+        // TextureView GPU downscale!
         val isPrimaryStream = hdr.camId == primaryCamId || currentStreamPlan.cams.size <= 1
         if (isPrimaryStream) {
             decoderExecutor.execute {
                 decodeVideoPacketLocked(hdr, payload)
+            }
+            val primaryOnSurface = outputSurface?.isValid == true
+            if (primaryOnSurface && hdr.isHqStream && hdr.camId != CommaArVideoFrameHeader.CAM_WIDE_HQ) {
+                hqDecoderExecutor.execute {
+                    decodeSecondaryHqPacketLocked(hdr, payload)
+                }
             }
         } else if (hdr.isHqStream) {
             hqDecoderExecutor.execute {
@@ -1161,6 +1187,7 @@ class CommaArClient(
                                                         frame.width,
                                                         frame.height,
                                                         frame.brightCrop,
+                                                        frame.sourceTag,
                                                         wallNow,
                                                     )
                                                 }
@@ -1343,6 +1370,7 @@ class CommaArClient(
                                                 frame.width,
                                                 frame.height,
                                                 frame.brightCrop,
+                                                frame.sourceTag,
                                                 wallNow,
                                             )
                                         }
@@ -1483,52 +1511,56 @@ class CommaArClient(
         }
         val stats = SignOcrToneMapper.finalizeHistogram(hqSignLumaHistScratch, sum, count, maxY)
         val mode = SignOcrToneMapper.selectMode(stats, slotIndex)
-        val lut = SignOcrToneMapper.lutFor(mode)
+        SignOcrToneMapper.fillAdaptiveLut(mode, stats, hqSignLutScratch)
+        val lut = hqSignLutScratch
 
-        var burstJob: SignBurstJob? = null
+        // Copy raw Y-luma once (< 0.3 ms) and build YUV neutral-white chroma checker for BOTH night
+        // AND daylight/overcast R2-1 passing-sign burst detection!
+        var lumaIdx = 0
+        for (dy in 0 until dstH) {
+            val sy = ry0 + dy * step
+            val rowBase = yOffset + sy * yRowStride
+            for (dx in 0 until dstW) {
+                val sx = rx0 + dx * step
+                val pos = rowBase + sx * yPixStride
+                hqSignRawLumaScratch[lumaIdx++] = if (pos < yLimit) yBuf.get(pos) else 0
+            }
+        }
+        val uvChromaCheck: ((Int, Int) -> Boolean)? = if (planes.size >= 3) {
+            val uPlane = planes[1]
+            val vPlane = planes[2]
+            val uBuf = uPlane.buffer
+            val vBuf = vPlane.buffer
+            val uOff = uBuf.position()
+            val vOff = vBuf.position()
+            val uRowStride = uPlane.rowStride
+            val vRowStride = vPlane.rowStride
+            val uPixStride = uPlane.pixelStride
+            val vPixStride = vPlane.pixelStride
+            val uLim = uBuf.limit()
+            val vLim = vBuf.limit()
+            val checker: (Int, Int) -> Boolean = { roiX, roiY ->
+                val sy = ry0 + roiY * step
+                val sx = rx0 + roiX * step
+                val uPos = uOff + (sy ushr 1) * uRowStride + (sx ushr 1) * uPixStride
+                val vPos = vOff + (sy ushr 1) * vRowStride + (sx ushr 1) * vPixStride
+                if (uPos in 0 until uLim && vPos in 0 until vLim) {
+                    val u = (uBuf.get(uPos).toInt() and 0xFF) - 128
+                    val v = (vBuf.get(vPos).toInt() and 0xFF) - 128
+                    abs(u) <= 28 && abs(v) <= 28 && u >= -24
+                } else {
+                    false
+                }
+            }
+            checker
+        } else {
+            null
+        }
+
+        val burstJob: SignBurstJob?
         val wantLiveOcr: Boolean
 
         if (stats.isNightScene) {
-            var lumaIdx = 0
-            for (dy in 0 until dstH) {
-                val sy = ry0 + dy * step
-                val rowBase = yOffset + sy * yRowStride
-                for (dx in 0 until dstW) {
-                    val sx = rx0 + dx * step
-                    val pos = rowBase + sx * yPixStride
-                    hqSignRawLumaScratch[lumaIdx++] = if (pos < yLimit) yBuf.get(pos) else 0
-                }
-            }
-            val uvChromaCheck: ((Int, Int) -> Boolean)? = if (planes.size >= 3) {
-                val uPlane = planes[1]
-                val vPlane = planes[2]
-                val uBuf = uPlane.buffer
-                val vBuf = vPlane.buffer
-                val uOff = uBuf.position()
-                val vOff = vBuf.position()
-                val uRowStride = uPlane.rowStride
-                val vRowStride = vPlane.rowStride
-                val uPixStride = uPlane.pixelStride
-                val vPixStride = vPlane.pixelStride
-                val uLim = uBuf.limit()
-                val vLim = vBuf.limit()
-                val checker: (Int, Int) -> Boolean = { roiX, roiY ->
-                    val sy = ry0 + roiY * step
-                    val sx = rx0 + roiX * step
-                    val uPos = uOff + (sy ushr 1) * uRowStride + (sx ushr 1) * uPixStride
-                    val vPos = vOff + (sy ushr 1) * vRowStride + (sx ushr 1) * vPixStride
-                    if (uPos in 0 until uLim && vPos in 0 until vLim) {
-                        val u = (uBuf.get(uPos).toInt() and 0xFF) - 128
-                        val v = (vBuf.get(vPos).toInt() and 0xFF) - 128
-                        abs(u) <= 28 && abs(v) <= 28 && u >= -24
-                    } else {
-                        false
-                    }
-                }
-                checker
-            } else {
-                null
-            }
             val cand = PassingSignBurstDetector.extractCandidateFromLuma(
                 roiLuma = hqSignRawLumaScratch,
                 width = dstW,
@@ -1549,19 +1581,23 @@ class CommaArClient(
                 }
             }
         } else {
-            burstJob = hqSignBurstTracker.update(null, wallNowMs)
+            // Daylight / overcast 12-bit WDR: run BOTH strictly-certified White R2-1 burst tracking
+            // (for tight 3x upscaled local-contrast OCR of distant/fast signs) AND full-ROI live OCR!
+            val dayCand = PassingSignBurstDetector.extractDaylightR21CandidateFromLuma(
+                roiLuma = hqSignRawLumaScratch,
+                width = dstW,
+                height = dstH,
+                stats = stats,
+                scanLeftSide = scanLeftSide,
+                nowMs = wallNowMs,
+                isNeutralWhiteChromaAt = uvChromaCheck,
+                innerMarginFrac = 0.06f,
+            )
+            burstJob = hqSignBurstTracker.update(dayCand, wallNowMs)
             wantLiveOcr = (nowMs - hqLastSignOcrEmitMs) >= dynamicSignOcrIntervalMs
             if (wantLiveOcr) {
-                var outIdx = 0
-                for (dy in 0 until dstH) {
-                    val sy = ry0 + dy * step
-                    val rowBase = yOffset + sy * yRowStride
-                    for (dx in 0 until dstW) {
-                        val sx = rx0 + dx * step
-                        val pos = rowBase + sx * yPixStride
-                        val luma = if (pos < yLimit) (yBuf.get(pos).toInt() and 0xFF) else 0
-                        hqSignOcrScratch[outIdx++] = lut[luma]
-                    }
+                for (i in 0 until (dstW * dstH)) {
+                    hqSignOcrScratch[i] = lut[hqSignRawLumaScratch[i].toInt() and 0xFF]
                 }
             }
         }
@@ -1580,18 +1616,18 @@ class CommaArClient(
         } else {
             null
         }
+        val srcTag = if (isAtlas) "atlas_4k_wdr" else "narrow_hq_4mp"
         if (hqLastSignToneLogMs == 0L || (nowMs - hqLastSignToneLogMs) >= 15_000L) {
             hqLastSignToneLogMs = nowMs
             val burstLabel = if (hqSignBurstTracker.isBurstActive) "CAPTURING" else "idle"
             val cropLabel = brightCrop?.let { "${it.width}x${it.height}->2x" } ?: "full"
-            val srcTag = if (isAtlas) "atlas_4k_wdr" else "narrow_hq_4mp"
             Log.i(
                 "SignOcrTone",
                 "mode=$mode mean=${stats.meanLuma} p95=${stats.p95Luma} max=${stats.maxLuma} " +
                     "roi=${dstW}x${dstH} step=$step burst=$burstLabel crop=$cropLabel side=${if (scanLeftSide) "L" else "R"} src=$srcTag",
             )
         }
-        return NativeSignOcrFrame(dstW, dstH, brightCrop, burstJob, wantLiveOcr)
+        return NativeSignOcrFrame(dstW, dstH, brightCrop, burstJob, wantLiveOcr, srcTag)
     }
 
     private fun reconfigureHqCodecLocked(mime: String, width: Int, height: Int, isAtlas: Boolean = false): Boolean {
@@ -1702,6 +1738,7 @@ class CommaArClient(
         val brightCrop: SignOcrToneMapper.BrightSignCrop?,
         val burstJob: SignBurstJob?,
         val emitLiveOcr: Boolean,
+        val sourceTag: String,
     )
 
     /**
@@ -1789,55 +1826,58 @@ class CommaArClient(
         }
         val stats = SignOcrToneMapper.finalizeHistogram(signLumaHistScratch, sum, count, maxY)
         val mode = SignOcrToneMapper.selectMode(stats, slotIndex)
-        val lut = SignOcrToneMapper.lutFor(mode)
+        SignOcrToneMapper.fillAdaptiveLut(mode, stats, signLutScratch)
+        val lut = signLutScratch
 
-        var burstJob: SignBurstJob? = null
+        // Copy raw Y-luma once (< 0.3 ms) and build YUV neutral-white chroma checker for BOTH night
+        // AND daylight/overcast R2-1 passing-sign burst detection!
+        var lumaIdx = 0
+        for (dy in 0 until dstH) {
+            val sy = ry0 + dy * step
+            val rowBase = yOffset + sy * yRowStride
+            for (dx in 0 until dstW) {
+                val sx = rx0 + dx * step
+                val pos = rowBase + sx * yPixStride
+                signRawLumaScratch[lumaIdx++] = if (pos < yLimit) yBuf.get(pos) else 0
+            }
+        }
+        val uvChromaCheck: ((Int, Int) -> Boolean)? = if (planes.size >= 3) {
+            val uPlane = planes[1]
+            val vPlane = planes[2]
+            val uBuf = uPlane.buffer
+            val vBuf = vPlane.buffer
+            val uOff = uBuf.position()
+            val vOff = vBuf.position()
+            val uRowStride = uPlane.rowStride
+            val vRowStride = vPlane.rowStride
+            val uPixStride = uPlane.pixelStride
+            val vPixStride = vPlane.pixelStride
+            val uLim = uBuf.limit()
+            val vLim = vBuf.limit()
+            val checker: (Int, Int) -> Boolean = { roiX, roiY ->
+                val sy = ry0 + roiY * step
+                val sx = rx0 + roiX * step
+                val uPos = uOff + (sy ushr 1) * uRowStride + (sx ushr 1) * uPixStride
+                val vPos = vOff + (sy ushr 1) * vRowStride + (sx ushr 1) * vPixStride
+                if (uPos in 0 until uLim && vPos in 0 until vLim) {
+                    val u = (uBuf.get(uPos).toInt() and 0xFF) - 128
+                    val v = (vBuf.get(vPos).toInt() and 0xFF) - 128
+                    // Neutral white sheeting under warm/cool headlights stays near (0, 0) chroma;
+                    // yellow advisory (u << -32), green exit (u < -22, v < -22), and blue/red shields fail!
+                    abs(u) <= 28 && abs(v) <= 28 && u >= -24
+                } else {
+                    false
+                }
+            }
+            checker
+        } else {
+            null
+        }
+
+        val burstJob: SignBurstJob?
         val wantLiveOcr: Boolean
 
         if (stats.isNightScene) {
-            // Copy raw Y-luma directly into scratch bytes (< 0.3 ms) for crisp un-clipped burst snapshots
-            var lumaIdx = 0
-            for (dy in 0 until dstH) {
-                val sy = ry0 + dy * step
-                val rowBase = yOffset + sy * yRowStride
-                for (dx in 0 until dstW) {
-                    val sx = rx0 + dx * step
-                    val pos = rowBase + sx * yPixStride
-                    signRawLumaScratch[lumaIdx++] = if (pos < yLimit) yBuf.get(pos) else 0
-                }
-            }
-            val uvChromaCheck: ((Int, Int) -> Boolean)? = if (planes.size >= 3) {
-                val uPlane = planes[1]
-                val vPlane = planes[2]
-                val uBuf = uPlane.buffer
-                val vBuf = vPlane.buffer
-                val uOff = uBuf.position()
-                val vOff = vBuf.position()
-                val uRowStride = uPlane.rowStride
-                val vRowStride = vPlane.rowStride
-                val uPixStride = uPlane.pixelStride
-                val vPixStride = vPlane.pixelStride
-                val uLim = uBuf.limit()
-                val vLim = vBuf.limit()
-                val checker: (Int, Int) -> Boolean = { roiX, roiY ->
-                    val sy = ry0 + roiY * step
-                    val sx = rx0 + roiX * step
-                    val uPos = uOff + (sy ushr 1) * uRowStride + (sx ushr 1) * uPixStride
-                    val vPos = vOff + (sy ushr 1) * vRowStride + (sx ushr 1) * vPixStride
-                    if (uPos in 0 until uLim && vPos in 0 until vLim) {
-                        val u = (uBuf.get(uPos).toInt() and 0xFF) - 128
-                        val v = (vBuf.get(vPos).toInt() and 0xFF) - 128
-                        // Neutral white sheeting under warm/cool headlights stays near (0, 0) chroma;
-                        // yellow advisory (u << -32), green exit (u < -22, v < -22), and blue/red shields fail!
-                        abs(u) <= 28 && abs(v) <= 28 && u >= -24
-                    } else {
-                        false
-                    }
-                }
-                checker
-            } else {
-                null
-            }
             val cand = PassingSignBurstDetector.extractCandidateFromLuma(
                 roiLuma = signRawLumaScratch,
                 width = dstW,
@@ -1858,19 +1898,21 @@ class CommaArClient(
                 }
             }
         } else {
-            burstJob = headlessSignBurstTracker.update(null, wallNowMs)
+            val dayCand = PassingSignBurstDetector.extractDaylightR21CandidateFromLuma(
+                roiLuma = signRawLumaScratch,
+                width = dstW,
+                height = dstH,
+                stats = stats,
+                scanLeftSide = scanLeftSide,
+                nowMs = wallNowMs,
+                isNeutralWhiteChromaAt = uvChromaCheck,
+                innerMarginFrac = if (panelBounds != null) 0.06f else 0.14f,
+            )
+            burstJob = headlessSignBurstTracker.update(dayCand, wallNowMs)
             wantLiveOcr = (nowMs - lastSignOcrEmitMs) >= dynamicSignOcrIntervalMs
             if (wantLiveOcr) {
-                var outIdx = 0
-                for (dy in 0 until dstH) {
-                    val sy = ry0 + dy * step
-                    val rowBase = yOffset + sy * yRowStride
-                    for (dx in 0 until dstW) {
-                        val sx = rx0 + dx * step
-                        val pos = rowBase + sx * yPixStride
-                        val luma = if (pos < yLimit) (yBuf.get(pos).toInt() and 0xFF) else 0
-                        outArgb[outIdx++] = lut[luma]
-                    }
+                for (i in 0 until (dstW * dstH)) {
+                    outArgb[i] = lut[signRawLumaScratch[i].toInt() and 0xFF]
                 }
             }
         }
@@ -1889,18 +1931,18 @@ class CommaArClient(
         } else {
             null
         }
+        val srcTag = if (panelBounds != null) "atlas_4k_wdr_primary" else "hevc_y"
         if (lastSignToneLogMs == 0L || (nowMs - lastSignToneLogMs) >= 15_000L) {
             lastSignToneLogMs = nowMs
             val burstLabel = if (headlessSignBurstTracker.isBurstActive) "CAPTURING" else "idle"
             val cropLabel = brightCrop?.let { "${it.width}x${it.height}->2x" } ?: "full"
-            val srcTag = if (panelBounds != null) "atlas_4k_wdr_primary" else "hevc_y"
             Log.i(
                 "SignOcrTone",
                 "mode=$mode mean=${stats.meanLuma} p95=${stats.p95Luma} max=${stats.maxLuma} " +
                     "roi=${dstW}x${dstH} step=$step burst=$burstLabel crop=$cropLabel side=${if (scanLeftSide) "L" else "R"} src=$srcTag",
             )
         }
-        return NativeSignOcrFrame(dstW, dstH, brightCrop, burstJob, wantLiveOcr)
+        return NativeSignOcrFrame(dstW, dstH, brightCrop, burstJob, wantLiveOcr, srcTag)
     }
 
     /** Fast subsampled YUV_420_888 -> 320x320 ARGB conversion with optional Horizon-Zoom ROI & Atlas panel bounds (~1.2 ms, zero allocations). */

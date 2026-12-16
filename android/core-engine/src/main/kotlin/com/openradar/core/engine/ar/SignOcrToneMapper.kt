@@ -203,6 +203,30 @@ object SignOcrToneMapper {
     }
 
     /**
+     * Populates a reusable 256-entry ARGB grayscale LUT optimized for the live scene:
+     * - For night modes, copies the precomputed shadow-lift or glare-recovery LUT.
+     * - For daylight / overcast 12-bit WDR Atlas scenes (where highlight roll-off often caps
+     *   `maxLuma` around `175..205`), dynamically stretches `lo..hi -> 0..255` so dull grey sign
+     *   faces snap to crisp white (`235..255`) while keeping dark numerals deep black.
+     */
+    fun fillAdaptiveLut(mode: ToneMode, stats: LumaStats, outLut: IntArray) {
+        if (outLut.size < 256) return
+        if (mode != ToneMode.DAYLIGHT) {
+            val base = lutFor(mode)
+            System.arraycopy(base, 0, outLut, 0, 256)
+            return
+        }
+        val lo = if (stats.meanLuma < 85) 10 else 14
+        val wdrCeiling = maxOf(stats.p95Luma + 26, stats.maxLuma - 4)
+        val hi = wdrCeiling.coerceIn(172, 240)
+        val span = (hi - lo).coerceAtLeast(64)
+        for (y in 0..255) {
+            val v = (((y - lo) * 255) / span).coerceIn(0, 255)
+            outLut[y] = packGray(v)
+        }
+    }
+
+    /**
      * Computes coarse luma statistics (`mean`, `p95`, `max`) directly from an ARGB pixel buffer
      * (used by the live AR TextureView bitmap OCR path).
      */

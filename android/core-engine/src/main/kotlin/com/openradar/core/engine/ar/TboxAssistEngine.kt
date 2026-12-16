@@ -894,17 +894,25 @@ class EmergencyStrobeDetector {
 object SpeedLimitSignOcrParser {
 
     private val NON_CAR_PREFIX_REGEX = Regex("\\b(MINIMUM|MIN|TRUCK|TRUCKS|EXIT|MILE|ROUTE|HWY|INTERSTATE|BUS|WEIGHT|TONS|NIGHT|ADVISORY|RAMP)\\b")
-    private val SPEED_WORD_REGEX = Regex("\\b(SPEED|5PEED|SPEEO|SP3ED|SPEE|SPED|PEED|MAX|MAXIMUM)\\b")
-    private val LIMIT_WORD_REGEX = Regex("\\b(LIMIT|L1MIT|LIM1T|L1M1T|LIMI|IMIT|LMT|LIM)\\b")
-    private val SPEED_LIMIT_INLINE_REGEX = Regex("\\b(?:SPEED|5PEED|SPEEO|SP3ED|SPEE|SPED|PEED|MAX|MAXIMUM)\\s+(?:LIMIT|L1MIT|LIM1T|L1M1T|LIMI|IMIT|LMT|SPEED)\\s+([1-8S][05O])\\b")
-    private val PARTIAL_LIMIT_INLINE_REGEX = Regex("\\b(?:LIMIT|L1MIT|LIM1T|L1M1T|LIMI|IMIT|LMT|SPEED|5PEED|SP3ED|SPEE)\\s+([1-8S][05O])\\b")
+    private val SPEED_WORD_REGEX = Regex("\\b(SPEED|5PEED|SPEEO|SPEE0|SP3ED|SPEE|SPED|PEED|MAX|MAXIMUM)\\b")
+    private val LIMIT_WORD_REGEX = Regex("\\b(LIMIT|L1MIT|LIM1T|L1M1T|LIMI7|UIMIT|UMIT|LIMI|IMIT|LMT|LIM)\\b")
+    private val SPEED_LIMIT_INLINE_REGEX = Regex("\\b(?:SPEED|5PEED|SPEEO|SPEE0|SP3ED|SPEE|SPED|PEED|MAX|MAXIMUM)\\s*(?:LIMIT|L1MIT|LIM1T|L1M1T|LIMI7|UIMIT|UMIT|LIMI|IMIT|LMT|SPEED)\\s*([1-8SZIA]\\s?[05OSDQ])\\b")
+    private val PARTIAL_LIMIT_INLINE_REGEX = Regex("\\b(?:LIMIT|L1MIT|LIM1T|L1M1T|LIMI7|UIMIT|UMIT|LIMI|IMIT|LMT|SPEED|5PEED|SPEE0|SP3ED|SPEE)\\s*([1-8SZI]\\s?[05OSDQ])\\b")
     private val WORK_ZONE_REGEX = Regex("\\b(WORK\\s*ZONE|ROAD\\s*WORK|CONSTRUCTION|FINES\\s*DOUBLED|WHEN\\s*WORKERS)\\b")
-    private val STANDALONE_SPEED_TOKEN_REGEX = Regex("^\\s*([1-8S][05O])\\s*(?:MPH)?\\s*$")
+    private val STANDALONE_SPEED_TOKEN_REGEX = Regex("^\\s*([1-8SZIA])\\s?([05OSDQ])\\s*(?:MPH)?\\s*$")
 
-    private fun parseSpeedToken(rawToken: String): Int? {
-        val cleaned = rawToken.trim()
+    private fun parseSpeedToken(rawToken: String, allowAAs4: Boolean = false): Int? {
+        val compact = rawToken.trim().replace(" ", "")
+        if (compact.length != 2) return null
+        if (!allowAAs4 && compact[0] == 'A') return null
+        val cleaned = compact
             .replace('O', '0')
+            .replace('D', '0')
+            .replace('Q', '0')
             .replace('S', '5')
+            .replace('Z', '2')
+            .replace('I', '1')
+            .let { if (allowAAs4) it.replace('A', '4') else it }
         val mph = cleaned.toIntOrNull() ?: return null
         return if (mph in 15..85 && mph % 5 == 0) mph else null
     }
@@ -928,7 +936,7 @@ object SpeedLimitSignOcrParser {
             // Reject ONLY if a non-car qualifier (e.g. "TRUCKS SPEED LIMIT 55" or "MINIMUM SPEED 40") appears BEFORE the match!
             val beforeMatch = block.substring(0, m.range.first)
             if (NON_CAR_PREFIX_REGEX.containsMatchIn(beforeMatch)) continue
-            val mph = parseSpeedToken(m.groupValues[1]) ?: continue
+            val mph = parseSpeedToken(m.groupValues[1], allowAAs4 = true) ?: continue
             return ParsedSpeedSign(
                 speedMph = mph,
                 isWorkZone = hasWorkZone || WORK_ZONE_REGEX.containsMatchIn(block),
@@ -956,7 +964,7 @@ object SpeedLimitSignOcrParser {
 
             if (hasSpeed && next1 != null && LIMIT_WORD_REGEX.containsMatchIn(next1) && !NON_CAR_PREFIX_REGEX.containsMatchIn(next1) && next2 != null) {
                 val m2 = STANDALONE_SPEED_TOKEN_REGEX.find(next2)
-                val mph = m2?.let { parseSpeedToken(it.groupValues[1]) }
+                val mph = m2?.let { parseSpeedToken(it.groupValues[1] + it.groupValues[2], allowAAs4 = true) }
                 if (mph != null) {
                     return ParsedSpeedSign(
                         speedMph = mph,
@@ -968,11 +976,11 @@ object SpeedLimitSignOcrParser {
 
             if (next1 != null && !NON_CAR_PREFIX_REGEX.containsMatchIn(next1)) {
                 val m1 = STANDALONE_SPEED_TOKEN_REGEX.find(next1)
-                val mph = m1?.let { parseSpeedToken(it.groupValues[1]) }
+                // Full "SPEED LIMIT" on line i (or "SPEED" on i-1 + "LIMIT" on i) gets immediate high confidence
+                val fullHeader = (hasSpeed && hasLimit) ||
+                    (hasLimit && prevLine != null && SPEED_WORD_REGEX.containsMatchIn(prevLine))
+                val mph = m1?.let { parseSpeedToken(it.groupValues[1] + it.groupValues[2], allowAAs4 = fullHeader) }
                 if (mph != null) {
-                    // Full "SPEED LIMIT" on line i (or "SPEED" on i-1 + "LIMIT" on i) gets immediate high confidence
-                    val fullHeader = (hasSpeed && hasLimit) ||
-                        (hasLimit && prevLine != null && SPEED_WORD_REGEX.containsMatchIn(prevLine))
                     return ParsedSpeedSign(
                         speedMph = mph,
                         isWorkZone = hasWorkZone,
@@ -990,7 +998,7 @@ object SpeedLimitSignOcrParser {
             if (NON_CAR_PREFIX_REGEX.containsMatchIn(beforeMatch)) continue
             val prevBlock = normalizedBlocks.getOrNull(idx - 1)
             if (prevBlock != null && NON_CAR_PREFIX_REGEX.containsMatchIn(prevBlock)) continue
-            val mph = parseSpeedToken(m.groupValues[1]) ?: continue
+            val mph = parseSpeedToken(m.groupValues[1], allowAAs4 = false) ?: continue
             return ParsedSpeedSign(
                 speedMph = mph,
                 isWorkZone = hasWorkZone || WORK_ZONE_REGEX.containsMatchIn(block),
