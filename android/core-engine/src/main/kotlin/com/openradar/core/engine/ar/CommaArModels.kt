@@ -135,6 +135,9 @@ data class CommaArSettings(
     val hqBitrateMbps: Int = 15,
     val hqFps: Int = 20,
     val allowHqOverNonLan: Boolean = false,
+    // USB 3.0 / GNSS-denied Resilience: Comma Four GNSS failover + Visual-Inertial Road Map-Matching
+    val commaGnssFailoverEnabled: Boolean = true,
+    val visualRoadNavigationEnabled: Boolean = true,
 )
 
 /**

@@ -104,6 +104,7 @@ import com.openradar.core.engine.ar.CommaArConnectionStatus
 import com.openradar.core.engine.ar.CommaArLinkState
 import com.openradar.core.engine.ar.CommaArSettings
 import com.openradar.core.engine.ar.DashcamStatusState
+import com.openradar.core.engine.ar.VisualNavStatus
 import com.openradar.core.engine.model.EngineState
 import com.openradar.core.engine.model.MPS_TO_KPH
 import com.openradar.core.engine.model.MPS_TO_MPH
@@ -142,6 +143,7 @@ fun CommaArCameraSurface(
     multiEntityState: MultiEntityTrackingSnapshot = MultiEntityTrackingSnapshot(),
     thermalState: TboxThermalState = TboxThermalState(),
     dashcamState: DashcamStatusState = DashcamStatusState(),
+    visualNavState: VisualNavStatus = VisualNavStatus(),
     secondaryHqSignOcrActive: Boolean = false,
     showLensAndRecInTopBar: Boolean = false,
     onLockDashcamClip: (() -> Unit)? = null,
@@ -760,6 +762,7 @@ fun CommaArCameraSurface(
                 trackedCount = multiEntityState.confirmedCount,
                 thermalState = thermalState,
                 dashcamState = dashcamState,
+                visualNavState = visualNavState,
                 showLensAndRecInTopBar = showLensAndRecInTopBar,
                 onLockDashcamClip = onLockDashcamClip,
                 onToggleManualRecord = onToggleManualRecord,
@@ -1636,6 +1639,7 @@ private fun CommaArTopBar(
     trackedCount: Int,
     thermalState: TboxThermalState,
     dashcamState: DashcamStatusState = DashcamStatusState(),
+    visualNavState: VisualNavStatus = VisualNavStatus(),
     showLensAndRecInTopBar: Boolean = false,
     onLockDashcamClip: (() -> Unit)? = null,
     onToggleManualRecord: (() -> Unit)? = null,
@@ -1805,6 +1809,18 @@ private fun CommaArTopBar(
                         Text(
                             text = hqLabel,
                             color = if (isAtlas) Obsidian.Emerald else Obsidian.Cyan,
+                            fontSize = if (compact) 9.sp else 10.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                        )
+                    }
+                    if (visualNavState.active) {
+                        val accInt = visualNavState.estimatedAccuracyM.roundToInt().coerceAtMost(999)
+                        val anchorTag = visualNavState.lastAnchorKind.shortLabel
+                        Text(
+                            text = "V-DR±${accInt}m·$anchorTag",
+                            color = Obsidian.Violet,
                             fontSize = if (compact) 9.sp else 10.sp,
                             fontWeight = FontWeight.ExtraBold,
                             fontFamily = FontFamily.Monospace,

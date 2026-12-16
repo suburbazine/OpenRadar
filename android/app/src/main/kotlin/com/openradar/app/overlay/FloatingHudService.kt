@@ -254,6 +254,7 @@ private class FloatingTacticalPillView(
         dotPaint.color = when (engineState.health) {
             GpsHealthState.RACEBOX_LOCK -> Color.parseColor("#00D4FF")
             GpsHealthState.SYSTEM_LOCK -> Color.parseColor("#22C55E")
+            GpsHealthState.VISUAL_DR -> Color.parseColor("#A78BFA")
             GpsHealthState.ACQUIRING -> Color.parseColor("#F59E0B")
             GpsHealthState.NO_FIX -> Color.parseColor("#EF4444")
         }
@@ -262,7 +263,13 @@ private class FloatingTacticalPillView(
         val hz = engineState.gpsRateHz.roundToInt()
         val gpsText = when (engineState.health) {
             GpsHealthState.RACEBOX_LOCK -> if (hz >= 2) "RB ${hz}Hz" else "RB"
-            GpsHealthState.SYSTEM_LOCK -> if (hz >= 2) "GPS ${hz}Hz" else "GPS"
+            GpsHealthState.SYSTEM_LOCK -> when {
+                engineState.activeSource == com.openradar.core.engine.model.GpsSourceKind.COMMA_GNSS ->
+                    if (hz >= 2) "C4 ${hz}Hz" else "C4 GPS"
+                hz >= 2 -> "GPS ${hz}Hz"
+                else -> "GPS"
+            }
+            GpsHealthState.VISUAL_DR -> "VIS DR"
             GpsHealthState.ACQUIRING -> "ACQ"
             GpsHealthState.NO_FIX -> "NO GPS"
         }

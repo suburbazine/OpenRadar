@@ -231,6 +231,7 @@ fun TacticalHudScreen(
     val visionState by controller.visionState.collectAsState()
     val multiEntityState by controller.multiEntityState.collectAsState()
     val dashcamState by controller.dashcamState.collectAsState()
+    val visualNavState by controller.visualNavState.collectAsState()
     val secondaryHqOcrActive = commaArState.hqStreamActive &&
         commaArState.activeStreams.size > 1 &&
         settings.commaAr.hqDualStreamVisionEnabled
@@ -416,6 +417,7 @@ fun TacticalHudScreen(
                 multiEntityState = multiEntityState,
                 thermalState = thermalState,
                 dashcamState = dashcamState,
+                visualNavState = visualNavState,
                 secondaryHqSignOcrActive = secondaryHqOcrActive,
                 showLensAndRecInTopBar = layoutSpec.mode != HudLayoutMode.SIDE_RAIL_LEFT,
                 onLockDashcamClip = { controller.lockDashcamEventClip("MANUAL") },
@@ -483,6 +485,7 @@ fun TacticalHudScreen(
                     multiEntityState = multiEntityState,
                     thermalState = thermalState,
                     dashcamState = dashcamState,
+                    visualNavState = visualNavState,
                     secondaryHqSignOcrActive = secondaryHqOcrActive,
                     showLensAndRecInTopBar = layoutSpec.mode != HudLayoutMode.SIDE_RAIL_LEFT,
                     onLockDashcamClip = { controller.lockDashcamEventClip("MANUAL") },
@@ -2321,6 +2324,7 @@ internal fun GpsHealthDot(health: GpsHealthState, sizeDp: Dp = 10.dp) {
     val color = when (health) {
         GpsHealthState.RACEBOX_LOCK -> AccentCyan
         GpsHealthState.SYSTEM_LOCK -> AccentGreen
+        GpsHealthState.VISUAL_DR -> Color(0xFFA78BFA)
         GpsHealthState.ACQUIRING -> AccentAmber
         GpsHealthState.NO_FIX -> AccentRed
     }
@@ -2411,7 +2415,13 @@ internal fun formatGpsBadge(state: EngineState): String {
     val hz = state.gpsRateHz.roundToInt()
     return when (state.health) {
         GpsHealthState.RACEBOX_LOCK -> if (hz >= 2) "RB ${hz}Hz" else "RB LOCK"
-        GpsHealthState.SYSTEM_LOCK -> if (hz >= 2) "GPS ${hz}Hz" else "GPS LOCK"
+        GpsHealthState.SYSTEM_LOCK -> when {
+            state.activeSource == com.openradar.core.engine.model.GpsSourceKind.COMMA_GNSS ->
+                if (hz >= 2) "C4 ${hz}Hz" else "C4 GPS"
+            hz >= 2 -> "GPS ${hz}Hz"
+            else -> "GPS LOCK"
+        }
+        GpsHealthState.VISUAL_DR -> "VIS DR"
         GpsHealthState.ACQUIRING -> "ACQUIRING"
         GpsHealthState.NO_FIX -> "NO GPS"
     }

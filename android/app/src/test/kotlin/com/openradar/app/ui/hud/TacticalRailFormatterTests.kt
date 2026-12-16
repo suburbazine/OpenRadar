@@ -24,6 +24,7 @@ class TacticalRailFormatterTests {
         assertEquals("RB", TacticalRailFormatter.formatCompactGps(GpsHealthState.RACEBOX_LOCK, 1.0))
         assertEquals("5Hz", TacticalRailFormatter.formatCompactGps(GpsHealthState.SYSTEM_LOCK, 5.0))
         assertEquals("GPS", TacticalRailFormatter.formatCompactGps(GpsHealthState.SYSTEM_LOCK, 1.0))
+        assertEquals("V-DR", TacticalRailFormatter.formatCompactGps(GpsHealthState.VISUAL_DR, 20.0))
         assertEquals("...", TacticalRailFormatter.formatCompactGps(GpsHealthState.ACQUIRING, 0.0))
         assertEquals("--", TacticalRailFormatter.formatCompactGps(GpsHealthState.NO_FIX, 0.0))
     }

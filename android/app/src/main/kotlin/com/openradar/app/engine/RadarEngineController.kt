@@ -72,6 +72,9 @@ import com.openradar.core.engine.ar.TboxBridgeLinkStatus
 import com.openradar.core.engine.ar.TboxTacticalSynthesizer
 import com.openradar.core.engine.ar.TboxThermalState
 import com.openradar.core.engine.ar.TboxVisionSnapshot
+import com.openradar.core.engine.ar.VisualNavStatus
+import com.openradar.core.engine.ar.VisualOpticalFlowEstimator
+import com.openradar.core.engine.ar.VisualRoadNavigationEngine
 import com.openradar.core.engine.ar.VisionRoi
 import com.openradar.core.engine.kinematics.KinematicInterpolator
 import com.openradar.core.engine.model.EngineState
@@ -176,6 +179,18 @@ class RadarEngineController(private val appContext: Context) {
     val offlineMapManager = OfflineMapRegionManager(appContext, offlinePackStore)
 
     private val arbitrator = HybridGpsArbitrator()
+    private val gpsArbLock = Any()
+    private val visualRoadNavEngine = VisualRoadNavigationEngine()
+    private val opticalFlowEstimator = VisualOpticalFlowEstimator()
+    private val _visualNavState = MutableStateFlow(VisualNavStatus())
+    val visualNavState: StateFlow<VisualNavStatus> = _visualNavState.asStateFlow()
+    private val lastPosePrefs by lazy {
+        appContext.getSharedPreferences("openradar_last_pose", Context.MODE_PRIVATE)
+    }
+    @Volatile private var lastPersistedPoseMs: Long = 0L
+    @Volatile private var lastVisualMapContextRefreshMs: Long = 0L
+    @Volatile private var lastVisualNavUiPushMs: Long = 0L
+    @Volatile private var lastLoggedVisualNavActive: Boolean = false
     private val roadsAndCamerasProvider = RoadsAndCamerasProvider(
         offlinePackStore = offlinePackStore,
         overpassClient = overpassClient,
@@ -457,6 +472,7 @@ class RadarEngineController(private val appContext: Context) {
 
     init {
         applySettingsToSubsystems(settingsRepository.settings.value, initial = true)
+        restorePersistedPoseSeed()
 
         // Restore cached active route across quick ignition-off pit stops (< 4h old)
         // Enforce Google Maps Platform ToS §15.2: never restore a Google route onto MapLibre!
@@ -813,6 +829,12 @@ class RadarEngineController(private val appContext: Context) {
                     mapCarriedOverWithoutMatch = lastOsmSpeedLimitCarriedOver,
                     nowMs = nowMs,
                 )
+                val prevPslForAnchor = _engineState.value.postedSpeedLimitMps
+                if (cfg.commaAr.visualRoadNavigationEnabled) {
+                    if (visualRoadNavEngine.onSpeedSignConfirmed(tsrMps, prevPslForAnchor, nowMs)) {
+                        publishVisualNavStatus(visualRoadNavEngine.statusSnapshot(nowMs), nowMs, force = true)
+                    }
+                }
                 _engineState.update { st ->
                     val prevPsl = st.postedSpeedLimitMps
                     if (st.speedLimitFromOcr && st.speedLimitSource == source && prevPsl != null && kotlin.math.abs(prevPsl - tsrMps) < 0.05) {
@@ -825,6 +847,70 @@ class RadarEngineController(private val appContext: Context) {
                         )
                     }
                 }
+            }
+        }
+
+        // 0. Comma Four windshield GNSS automatic failover & Phase 1/2 Visual-Inertial Road Navigation
+        if (!_simulationEnabled.value) {
+            val nowNanos = SystemClock.elapsedRealtimeNanos()
+            if (cfg.commaAr.commaGnssFailoverEnabled &&
+                telem.gpsValid &&
+                GeoPoint(telem.gpsLat, telem.gpsLon).isValid()
+            ) {
+                val hasSpd = telem.vEgoMps.isFinite() && telem.vEgoMps >= 0.0
+                val hasBrg = telem.gpsBearingDeg.isFinite()
+                handleRawFix(
+                    RawGpsFix(
+                        source = GpsSourceKind.COMMA_GNSS,
+                        lat = telem.gpsLat,
+                        lon = telem.gpsLon,
+                        hasSpeed = hasSpd,
+                        speedMps = if (hasSpd) telem.vEgoMps else 0.0,
+                        hasBearing = hasBrg,
+                        bearingDeg = if (hasBrg) telem.gpsBearingDeg else 0.0,
+                        hasAccuracy = true,
+                        accuracyM = 6.0,
+                        altitudeM = if (telem.gpsAltM.isFinite()) telem.gpsAltM else 0.0,
+                        elapsedRealtimeNanos = nowNanos,
+                        fixValid = true,
+                    ),
+                )
+            }
+
+            if (cfg.commaAr.visualRoadNavigationEnabled) {
+                val gnssHealthy = synchronized(gpsArbLock) { arbitrator.hasFreshRealGnss(nowNanos) }
+                if (!gnssHealthy && (nowMs - lastVisualMapContextRefreshMs) >= 2_500L) {
+                    refreshVisualNavMapContext(nowMs)
+                }
+                val visualEst = visualRoadNavEngine.onCommaTelemetry(
+                    telemetry = telem,
+                    gnssHealthy = gnssHealthy,
+                    nowMs = nowMs,
+                    nowNanos = nowNanos,
+                )
+                if (visualEst != null) {
+                    handleRawFix(
+                        RawGpsFix(
+                            source = GpsSourceKind.VISUAL_DR,
+                            lat = visualEst.position.lat,
+                            lon = visualEst.position.lon,
+                            hasSpeed = true,
+                            speedMps = visualEst.speedMps,
+                            hasBearing = true,
+                            bearingDeg = visualEst.bearingDeg,
+                            hasAccuracy = true,
+                            accuracyM = visualEst.accuracyM,
+                            altitudeM = visualEst.altitudeM,
+                            elapsedRealtimeNanos = nowNanos,
+                            fixValid = true,
+                        ),
+                    )
+                    publishVisualNavStatus(visualEst.status, nowMs, force = !lastLoggedVisualNavActive)
+                } else if (lastLoggedVisualNavActive) {
+                    publishVisualNavStatus(visualRoadNavEngine.statusSnapshot(nowMs), nowMs, force = true)
+                }
+            } else if (lastLoggedVisualNavActive) {
+                publishVisualNavStatus(VisualNavStatus(), nowMs, force = true)
             }
         }
 
@@ -850,6 +936,9 @@ class RadarEngineController(private val appContext: Context) {
 
     private fun handleHeadlessStrobeArgbFrame(argb: IntArray, width: Int, height: Int, nowMs: Long) {
         val cfg = settings.value.commaAr
+        if (cfg.enabled && cfg.visualRoadNavigationEnabled && !_simulationEnabled.value) {
+            processOpticalFlowArgb(argb, width, height, nowMs)
+        }
         if (!cfg.enabled || !cfg.tboxVisionEnabled || !cfg.visionEmergencyLightsEnabled) return
         tboxVisionEngine.submitStrobeArgb(
             argb = argb,
@@ -976,13 +1065,68 @@ class RadarEngineController(private val appContext: Context) {
 
     fun submitArStrobeBitmap(bitmap: Bitmap) {
         val cfg = settings.value.commaAr
+        val nowMs = System.currentTimeMillis()
+        if (cfg.enabled && cfg.visualRoadNavigationEnabled && !_simulationEnabled.value) {
+            val nowNanos = SystemClock.elapsedRealtimeNanos()
+            val needFlow = !synchronized(gpsArbLock) { arbitrator.hasFreshRealGnss(nowNanos) }
+            if (needFlow && bitmap.width in 48..256 && bitmap.height in 32..160) {
+                val px = IntArray(bitmap.width * bitmap.height)
+                runCatching {
+                    bitmap.getPixels(px, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+                    processOpticalFlowArgb(px, bitmap.width, bitmap.height, nowMs)
+                }
+            }
+        }
         if (!cfg.enabled || !cfg.tboxVisionEnabled || !cfg.visionEmergencyLightsEnabled) return
         if (commaArState.value.telemetry?.started != true) return
         tboxVisionEngine.submitStrobeBitmap(
             bitmap = bitmap,
             settings = cfg,
-            nowMs = System.currentTimeMillis(),
+            nowMs = nowMs,
         )
+    }
+
+    private fun processOpticalFlowArgb(argb: IntArray, width: Int, height: Int, nowMs: Long) {
+        val nowNanos = SystemClock.elapsedRealtimeNanos()
+        val gnssHealthy = synchronized(gpsArbLock) { arbitrator.hasFreshRealGnss(nowNanos) }
+        val knownSpeed = commaArState.value.telemetry?.vEgoMps?.takeIf { it.isFinite() && it >= 0.0 }
+            ?: if (gnssHealthy) _engineState.value.pose?.speedMps else null
+        val flow = opticalFlowEstimator.onArgbFrame(
+            argb = argb,
+            width = width,
+            height = height,
+            nowMs = nowMs,
+            knownTrueSpeedMps = knownSpeed,
+        ) ?: return
+        if (!gnssHealthy) {
+            if ((nowMs - lastVisualMapContextRefreshMs) >= 2_500L) {
+                refreshVisualNavMapContext(nowMs)
+            }
+            val est = visualRoadNavEngine.onOpticalFlowSample(
+                estimatedForwardMps = flow.estimatedSpeedMps,
+                estimatedYawRateRadPerSec = flow.estimatedYawRateRadPerSec,
+                gnssHealthy = false,
+                nowMs = nowMs,
+                nowNanos = nowNanos,
+            ) ?: return
+            handleRawFix(
+                RawGpsFix(
+                    source = GpsSourceKind.VISUAL_DR,
+                    lat = est.position.lat,
+                    lon = est.position.lon,
+                    hasSpeed = true,
+                    speedMps = est.speedMps,
+                    hasBearing = true,
+                    bearingDeg = est.bearingDeg,
+                    hasAccuracy = true,
+                    accuracyM = est.accuracyM,
+                    altitudeM = est.altitudeM,
+                    elapsedRealtimeNanos = nowNanos,
+                    fixValid = true,
+                ),
+            )
+            publishVisualNavStatus(est.status, nowMs, force = !lastLoggedVisualNavActive)
+        }
     }
 
     fun submitArSignOcrBitmap(bitmap: Bitmap) {
@@ -1059,8 +1203,15 @@ class RadarEngineController(private val appContext: Context) {
                 audioRouter.playGreenLightChime(nowMs = nowMs)
             }
         }
+        // Phase 2B & 2C: Traffic-light and stop-sign visual pass-through anchoring during GPS blackout
+        if (cfg.visualRoadNavigationEnabled && !_simulationEnabled.value) {
+            if (visualRoadNavEngine.onVisionSnapshot(snap, nowMs)) {
+                publishVisualNavStatus(visualRoadNavEngine.statusSnapshot(nowMs), nowMs, force = true)
+            }
+        }
         // Override the main HUD Speed Limit plaque immediately whenever live camera OCR confirms a sign
         if (cfg.visionSpeedSignOcrEnabled && snap.signSpeedLimitMph in 15..85) {
+            val prevPslForAnchor = _engineState.value.postedSpeedLimitMps
             val confirmedAt = snap.signConfirmedAtMs.takeIf { it > 0L } ?: nowMs
             val isNewRead = activeOcrSpeedMph != snap.signSpeedLimitMph || confirmedAt > activeOcrSpeedAtMs
             activeOcrSpeedMph = snap.signSpeedLimitMph
@@ -1069,6 +1220,11 @@ class RadarEngineController(private val appContext: Context) {
                 activeOcrStreetName = _engineState.value.currentStreetName
             }
             val ocrMps = snap.signSpeedLimitMph * TboxTacticalSynthesizer.MPH_TO_MPS
+            if (isNewRead && cfg.visualRoadNavigationEnabled && !_simulationEnabled.value) {
+                if (visualRoadNavEngine.onSpeedSignConfirmed(ocrMps, prevPslForAnchor, nowMs)) {
+                    publishVisualNavStatus(visualRoadNavEngine.statusSnapshot(nowMs), nowMs, force = true)
+                }
+            }
             val source = com.openradar.core.engine.model.SpeedLimitSourceEvaluator.resolve(
                 postedSpeedLimitMps = ocrMps,
                 fromOcr = true,
@@ -2956,9 +3112,87 @@ class RadarEngineController(private val appContext: Context) {
         audioRouter.onThreatsUpdated(fused, nowMs)
     }
 
+    private fun restorePersistedPoseSeed() {
+        runCatching {
+            val savedAt = lastPosePrefs.getLong("ts_ms", 0L)
+            if (savedAt <= 0L || (System.currentTimeMillis() - savedAt) > 7L * 86_400_000L) return
+            val lat = java.lang.Double.longBitsToDouble(lastPosePrefs.getLong("lat_bits", 0L))
+            val lon = java.lang.Double.longBitsToDouble(lastPosePrefs.getLong("lon_bits", 0L))
+            val brg = java.lang.Double.longBitsToDouble(lastPosePrefs.getLong("brg_bits", 0L))
+            val alt = java.lang.Double.longBitsToDouble(lastPosePrefs.getLong("alt_bits", 0L))
+            val pt = GeoPoint(lat, lon)
+            if (pt.isValid()) {
+                visualRoadNavEngine.seedFromLastKnown(
+                    position = pt,
+                    bearingDeg = if (brg.isFinite()) brg else 0.0,
+                    altitudeM = if (alt.isFinite()) alt else 0.0,
+                    accuracyM = 35.0,
+                    nowNanos = SystemClock.elapsedRealtimeNanos(),
+                )
+            }
+        }
+    }
+
+    private fun persistPoseSeed(pos: GeoPoint, bearingDeg: Double, altitudeM: Double, nowMs: Long) {
+        if ((nowMs - lastPersistedPoseMs) < 15_000L || !pos.isValid()) return
+        lastPersistedPoseMs = nowMs
+        runCatching {
+            lastPosePrefs.edit()
+                .putLong("lat_bits", java.lang.Double.doubleToRawLongBits(pos.lat))
+                .putLong("lon_bits", java.lang.Double.doubleToRawLongBits(pos.lon))
+                .putLong("brg_bits", java.lang.Double.doubleToRawLongBits(bearingDeg))
+                .putLong("alt_bits", java.lang.Double.doubleToRawLongBits(altitudeM))
+                .putLong("ts_ms", nowMs)
+                .apply()
+        }
+    }
+
+    private fun refreshVisualNavMapContext(nowMs: Long = System.currentTimeMillis()) {
+        lastVisualMapContextRefreshMs = nowMs
+        val navRoute = _navigationState.value.route
+        val pos = _engineState.value.pose?.position
+        val ctx = roadsAndCamerasProvider.queryVisualMapContext(
+            pos = pos,
+            routeGeometry = navRoute?.geometry.orEmpty(),
+            routeSteps = navRoute?.steps.orEmpty(),
+        )
+        visualRoadNavEngine.updateMapContext(ctx)
+    }
+
+    private fun publishVisualNavStatus(status: VisualNavStatus, nowMs: Long, force: Boolean) {
+        if (status.active != lastLoggedVisualNavActive) {
+            lastLoggedVisualNavActive = status.active
+            Log.i(
+                "VisualRoadNav",
+                if (status.active) {
+                    "Visual-Inertial Road Navigation ACTIVE (acc=±${"%.0f".format(status.estimatedAccuracyM)}m " +
+                        "road=${status.matchedRoadName ?: "?"} anchor=${status.lastAnchorKind.shortLabel})"
+                } else {
+                    "Visual-Inertial Road Navigation STANDBY (real GNSS locked)"
+                },
+            )
+        }
+        if (force || (nowMs - lastVisualNavUiPushMs) >= 250L) {
+            lastVisualNavUiPushMs = nowMs
+            _visualNavState.value = status
+        }
+    }
+
     private fun handleRawFix(raw: RawGpsFix) {
         val nowNanos = SystemClock.elapsedRealtimeNanos()
-        val result = arbitrator.onFix(raw, nowNanos)
+        val nowMs = System.currentTimeMillis()
+        val (result, sampled) = synchronized(gpsArbLock) {
+            val res = arbitrator.onFix(raw, nowNanos)
+            val acc = res.acceptedSample
+            val smp = if (acc != null) {
+                interpolator.onSample(acc, res.health)
+                interpolator.sampleAt(nowNanos)
+            } else {
+                interpolator.updateHealth(res.health)
+                null
+            }
+            res to smp
+        }
 
         if (result.externalBridgeDetected != _externalBridgeDetected.value) {
             _externalBridgeDetected.value = result.externalBridgeDetected
@@ -2971,8 +3205,31 @@ class RadarEngineController(private val appContext: Context) {
 
         val accepted = result.acceptedSample
         if (accepted != null) {
-            interpolator.onSample(accepted, result.health)
-            val sampled = interpolator.sampleAt(nowNanos)
+            if (accepted.source != GpsSourceKind.VISUAL_DR) {
+                if (accepted.accuracyM <= 35.0) {
+                    visualRoadNavEngine.onRealGnssAnchor(
+                        position = accepted.position,
+                        bearingDeg = accepted.bearingDeg,
+                        speedMps = accepted.speedMps,
+                        accuracyM = accepted.accuracyM,
+                        altitudeM = accepted.altitudeM,
+                        nowMs = nowMs,
+                        nowNanos = nowNanos,
+                    )
+                    persistPoseSeed(accepted.position, accepted.bearingDeg, accepted.altitudeM, nowMs)
+                    if (lastLoggedVisualNavActive) {
+                        publishVisualNavStatus(visualRoadNavEngine.statusSnapshot(nowMs), nowMs, force = true)
+                    }
+                } else {
+                    visualRoadNavEngine.seedFromLastKnown(
+                        position = accepted.position,
+                        bearingDeg = accepted.bearingDeg,
+                        altitudeM = accepted.altitudeM,
+                        accuracyM = accepted.accuracyM,
+                        nowNanos = nowNanos,
+                    )
+                }
+            }
             _engineState.update { st ->
                 st.copy(
                     pose = sampled ?: st.pose,
@@ -2986,7 +3243,6 @@ class RadarEngineController(private val appContext: Context) {
                 evaluateNavigationAndRally(sampled, force = false)
             }
         } else {
-            interpolator.updateHealth(result.health)
             _engineState.update { st ->
                 st.copy(
                     health = result.health,
@@ -3160,8 +3416,11 @@ class RadarEngineController(private val appContext: Context) {
         watchdogJob = scope.launch {
             while (isActive) {
                 delay(1_000L)
-                val res = arbitrator.evaluateHealthAt(SystemClock.elapsedRealtimeNanos())
-                interpolator.updateHealth(res.health)
+                val res = synchronized(gpsArbLock) {
+                    val r = arbitrator.evaluateHealthAt(SystemClock.elapsedRealtimeNanos())
+                    interpolator.updateHealth(r.health)
+                    r
+                }
                 _engineState.update { st ->
                     if (st.health == res.health && st.activeSource == res.activeSource) st
                     else st.copy(
@@ -3204,6 +3463,7 @@ class RadarEngineController(private val appContext: Context) {
                             roadsFetchJob = launch(Dispatchers.IO) {
                                 val road = roadsAndCamerasProvider.queryRoadContext(pose.position)
                                 livePmTilesCameras = roadsAndCamerasProvider.queryNearbyCameras(pose.position)
+                                refreshVisualNavMapContext(System.currentTimeMillis())
                                 if (road != null) {
                                     val nowMs = System.currentTimeMillis()
                                     val newStreet = road.streetName

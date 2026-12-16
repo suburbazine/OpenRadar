@@ -272,11 +272,19 @@ fun ObsidianSettingsStudio(
                     val gpsColor = when (engineState.health) {
                         GpsHealthState.RACEBOX_LOCK -> Obsidian.Cyan
                         GpsHealthState.SYSTEM_LOCK -> Obsidian.Emerald
+                        GpsHealthState.VISUAL_DR -> Obsidian.Violet
                         GpsHealthState.ACQUIRING -> Obsidian.Amber
                         GpsHealthState.NO_FIX -> Obsidian.Crimson
                     }
+                    val gpsPillText = when {
+                        engineState.health == GpsHealthState.VISUAL_DR -> "VIS DR"
+                        engineState.activeSource == com.openradar.core.engine.model.GpsSourceKind.COMMA_GNSS ->
+                            if (engineState.gpsRateHz >= 2.0) "C4 ${engineState.gpsRateHz.roundToInt()}Hz" else "C4 GPS"
+                        engineState.gpsRateHz >= 2.0 -> "${engineState.gpsRateHz.roundToInt()} Hz"
+                        else -> engineState.health.name.take(6)
+                    }
                     ObsidianStatusPill(
-                        label = if (engineState.gpsRateHz >= 2.0) "${engineState.gpsRateHz.roundToInt()} Hz" else engineState.health.name.take(6),
+                        label = gpsPillText,
                         color = gpsColor,
                     )
                     detectorStatus.voltageVolts?.let { v ->
@@ -3474,6 +3482,62 @@ private fun CommaArLinkPane(
             checked = ar.allowHqOverNonLan,
             accent = Obsidian.Amber,
             onCheckedChange = { on -> controller.updateSettings { it.copy(commaAr = it.commaAr.copy(allowHqOverNonLan = on)) } },
+        )
+        HorizontalDivider(color = Obsidian.Border)
+        val visualNavState by controller.visualNavState.collectAsState()
+        val engState by controller.engineState.collectAsState()
+        val usingCommaGnss = engState.activeSource == com.openradar.core.engine.model.GpsSourceKind.COMMA_GNSS
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("GPS-Denied Visual Navigation", color = Obsidian.TextPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    text = when {
+                        visualNavState.active ->
+                            "Active · ±${visualNavState.estimatedAccuracyM.roundToInt()}m · ${visualNavState.distanceWithoutGnssM.roundToInt()}m w/o GPS · " +
+                                "${visualNavState.totalVisualAnchors} visual snaps (${visualNavState.lastAnchorKind.shortLabel})"
+                        usingCommaGnss ->
+                            "Comma Four windshield GNSS active (bypassing jammed Tbox GPS)"
+                        visualNavState.seeded ->
+                            "Armed · Odo cal ${String.format(Locale.US, "%.3f", visualNavState.odoScaleFactor)}× · Auto-engages if USB 3.0 jams GPS"
+                        else ->
+                            "Auto-engages on GPS blackout using Comma GNSS, CAN odometry, curve matching & camera landmarks"
+                    },
+                    color = Obsidian.TextSecondary,
+                    fontSize = 10.5.sp,
+                )
+            }
+            ObsidianStatusPill(
+                label = when {
+                    visualNavState.active -> "VIS DR"
+                    usingCommaGnss -> "C4 GNSS"
+                    visualNavState.seeded -> "ARMED"
+                    else -> "IDLE"
+                },
+                color = when {
+                    visualNavState.active -> Obsidian.Violet
+                    usingCommaGnss -> Obsidian.Emerald
+                    visualNavState.seeded -> Obsidian.Cyan
+                    else -> Obsidian.TextMuted
+                },
+            )
+        }
+        ObsidianToggleRow(
+            title = "Comma Four GNSS Failover",
+            subtitle = "Automatically switches to Comma Four windshield GPS whenever Tbox GPS is lost or degraded (>35 m)",
+            checked = ar.commaGnssFailoverEnabled,
+            accent = Obsidian.Emerald,
+            onCheckedChange = { on -> controller.updateSettings { it.copy(commaAr = it.commaAr.copy(commaGnssFailoverEnabled = on)) } },
+        )
+        ObsidianToggleRow(
+            title = "Visual-Inertial Road Navigation",
+            subtitle = "Navigates through total GPS blackouts using roadway curve matching, traffic lights, stop signs, speed signs & exit gores",
+            checked = ar.visualRoadNavigationEnabled,
+            accent = Obsidian.Violet,
+            onCheckedChange = { on -> controller.updateSettings { it.copy(commaAr = it.commaAr.copy(visualRoadNavigationEnabled = on)) } },
         )
         HorizontalDivider(color = Obsidian.Border)
         ObsidianSliderRow(

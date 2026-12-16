@@ -25,6 +25,7 @@ object TacticalRailFormatter {
         return when (health) {
             GpsHealthState.RACEBOX_LOCK -> if (hz >= 2) "${hz}Hz" else "RB"
             GpsHealthState.SYSTEM_LOCK -> if (hz >= 2) "${hz}Hz" else "GPS"
+            GpsHealthState.VISUAL_DR -> "V-DR"
             GpsHealthState.ACQUIRING -> "..."
             GpsHealthState.NO_FIX -> "--"
         }

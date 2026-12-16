@@ -316,6 +316,7 @@ class CarTacticalSurfaceRenderer(
             color = when (state.health) {
                 GpsHealthState.RACEBOX_LOCK -> Color.parseColor("#00D4FF")
                 GpsHealthState.SYSTEM_LOCK -> Color.parseColor("#22C55E")
+                GpsHealthState.VISUAL_DR -> Color.parseColor("#A78BFA")
                 GpsHealthState.ACQUIRING -> Color.parseColor("#F59E0B")
                 GpsHealthState.NO_FIX -> Color.parseColor("#EF4444")
             }

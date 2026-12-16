@@ -165,4 +165,70 @@ class HybridGpsAndRaceBoxTests {
         assertNull(spike.acceptedSample)
         assertFalse(spike.externalBridgeDetected)
     }
+
+    @Test
+    fun hybridArbitrator_failsOverToCommaGnssAndVisualDrOnUsb3InterferenceAndRelocksCleanly() {
+        val arb = HybridGpsArbitrator()
+        val t0 = 10_000_000_000L
+
+        // 1. Crisp System GPS active initially
+        val rSys = arb.onFix(
+            RawGpsFix(GpsSourceKind.SYSTEM_GPS, 40.0, -83.0, true, 25.0, true, 0.0, true, 6.0, 200.0, t0),
+            t0,
+        )
+        assertNotNull(rSys.acceptedSample)
+        assertEquals(GpsSourceKind.SYSTEM_GPS, rSys.activeSource)
+        assertTrue(arb.hasFreshRealGnss(t0))
+
+        // Comma GNSS suppressed while crisp System GPS is fresh (zero ping-pong)
+        val rCommaSuppressed = arb.onFix(
+            RawGpsFix(GpsSourceKind.COMMA_GNSS, 40.0001, -83.0, true, 25.0, true, 0.0, true, 6.0, 200.0, t0 + 500_000_000L),
+            t0 + 500_000_000L,
+        )
+        assertNull(rCommaSuppressed.acceptedSample)
+        assertEquals(GpsSourceKind.SYSTEM_GPS, rCommaSuppressed.activeSource)
+
+        // 2. USB 3.0 jams Tbox GPS (>4s elapsed, only coarse 85m Network fix arrives) -> Comma GNSS wins!
+        val tJam = t0 + 4_500_000_000L
+        val rComma = arb.onFix(
+            RawGpsFix(GpsSourceKind.COMMA_GNSS, 40.0010, -83.0, true, 25.0, true, 0.0, true, 6.0, 200.0, tJam),
+            tJam,
+        )
+        assertNotNull("Comma GNSS must take over when System GPS drops", rComma.acceptedSample)
+        assertEquals(GpsSourceKind.COMMA_GNSS, rComma.activeSource)
+        assertEquals(GpsHealthState.SYSTEM_LOCK, rComma.health)
+
+        val rCoarseNet = arb.onFix(
+            RawGpsFix(GpsSourceKind.SYSTEM_GPS, 40.0012, -83.0004, false, 0.0, false, 0.0, true, 85.0, 200.0, tJam + 200_000_000L),
+            tJam + 200_000_000L,
+        )
+        assertNull("Coarse 85m Network fix must NOT override Comma GNSS", rCoarseNet.acceptedSample)
+
+        // 3. Full GNSS blackout (Comma GNSS also drops > 2.5s) -> VISUAL_DR takes over & beats coarse Network!
+        val tBlackout = tJam + 3_000_000_000L
+        assertFalse(arb.hasFreshRealGnss(tBlackout))
+        val rVisDr = arb.onFix(
+            RawGpsFix(GpsSourceKind.VISUAL_DR, 40.0018, -83.0, true, 25.0, true, 0.0, true, 12.0, 200.0, tBlackout),
+            tBlackout,
+        )
+        assertNotNull(rVisDr.acceptedSample)
+        assertEquals(GpsSourceKind.VISUAL_DR, rVisDr.activeSource)
+        assertEquals(GpsHealthState.VISUAL_DR, rVisDr.health)
+
+        val rCoarseDuringDr = arb.onFix(
+            RawGpsFix(GpsSourceKind.SYSTEM_GPS, 40.0020, -83.0010, false, 0.0, false, 0.0, true, 90.0, 200.0, tBlackout + 300_000_000L),
+            tBlackout + 300_000_000L,
+        )
+        assertNull("Coarse 90m Network fix must NOT override Visual DR", rCoarseDuringDr.acceptedSample)
+
+        // 4. Real GPS returns 400 m away after long blackout -> immediate clean relock (not blocked as spike!)
+        val tRelock = tBlackout + 500_000_000L
+        val rRelock = arb.onFix(
+            RawGpsFix(GpsSourceKind.SYSTEM_GPS, 40.0054, -83.0, true, 25.0, true, 0.0, true, 5.0, 200.0, tRelock),
+            tRelock,
+        )
+        assertNotNull("Real GNSS returning after Visual DR must relock immediately", rRelock.acceptedSample)
+        assertEquals(GpsSourceKind.SYSTEM_GPS, rRelock.activeSource)
+        assertEquals(GpsHealthState.SYSTEM_LOCK, rRelock.health)
+    }
 }

@@ -108,6 +108,7 @@ fun normalizeSignedDeltaDeg(fromDeg: Double, toDeg: Double): Double {
 enum class GpsHealthState {
     RACEBOX_LOCK,
     SYSTEM_LOCK,
+    VISUAL_DR,
     ACQUIRING,
     NO_FIX,
 }
@@ -116,6 +117,8 @@ enum class GpsSourceKind {
     RACEBOX_BLE,
     SYSTEM_HIGH_RATE,
     SYSTEM_GPS,
+    COMMA_GNSS,
+    VISUAL_DR,
     NONE,
 }
 
