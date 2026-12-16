@@ -75,6 +75,45 @@ enum class LeadAssistSensitivity {
 }
 
 @Serializable
+enum class DashcamStorageMode(val label: String) {
+    /** Prefer mounted removable microSD card automatically; fall back to internal storage if absent. */
+    AUTO_SD("Auto SD"),
+
+    /** Strictly write to removable microSD only (zero internal eMMC/UFS wear; pauses if card absent). */
+    SD_ONLY("SD Only"),
+
+    /** Always write to internal storage. */
+    INTERNAL("Internal"),
+}
+
+data class DashcamStorageCandidate(
+    val path: String,
+    val isRemovable: Boolean,
+    val isMounted: Boolean,
+    val isWritable: Boolean,
+    val availableBytes: Long,
+)
+
+/**
+ * Deterministic removable-SD vs internal-storage target selector for [CommaDashcamRecorder].
+ */
+object DashcamStorageSelector {
+    fun select(
+        candidates: List<DashcamStorageCandidate>,
+        mode: DashcamStorageMode,
+    ): DashcamStorageCandidate? {
+        val usable = candidates.filter { it.isMounted && it.isWritable && it.path.isNotBlank() }
+        val removable = usable.filter { it.isRemovable }.maxByOrNull { it.availableBytes }
+        val internal = usable.filter { !it.isRemovable }.maxByOrNull { it.availableBytes }
+        return when (mode) {
+            DashcamStorageMode.AUTO_SD -> removable ?: internal
+            DashcamStorageMode.SD_ONLY -> removable
+            DashcamStorageMode.INTERNAL -> internal
+        }
+    }
+}
+
+@Serializable
 data class CommaArSettings(
     val enabled: Boolean = true,
     val autoDiscover: Boolean = true,
@@ -129,6 +168,7 @@ data class CommaArSettings(
     val atlasFps: Int = 15,
     val hqDualStreamVisionEnabled: Boolean = true,
     val hqDashcamEnabled: Boolean = false,
+    val hqDashcamStorageMode: DashcamStorageMode = DashcamStorageMode.AUTO_SD,
     val hqDashcamMaxStorageGb: Int = 4,
     val hqDashcamSegmentSeconds: Int = 60,
     val hqDashcamAutoLockEvents: Boolean = true,
@@ -955,6 +995,11 @@ data class DashcamStatusState(
     val savedClipsCount: Int = 0,
     val lockedClipsCount: Int = 0,
     val usedStorageMb: Long = 0L,
+    val storageTargetLabel: String = "Internal",
+    val usingRemovableSd: Boolean = false,
+    val removableSdAvailable: Boolean = false,
+    val availableStorageMb: Long = 0L,
+    val storagePath: String = "",
     val lastEventLabel: String? = null,
     val lastError: String? = null,
 )

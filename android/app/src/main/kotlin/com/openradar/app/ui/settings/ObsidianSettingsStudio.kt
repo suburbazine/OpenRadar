@@ -65,6 +65,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -115,6 +116,7 @@ import com.openradar.core.data.weather.WeatherTileResolver
 import com.openradar.core.engine.ar.ArCameraLens
 import com.openradar.core.engine.ar.ArDisplayMode
 import com.openradar.core.engine.ar.CommaArConnectionStatus
+import com.openradar.core.engine.ar.DashcamStorageMode
 import com.openradar.core.engine.ar.CommaArLinkState
 import com.openradar.core.engine.ar.CommaLeadAssistState
 import com.openradar.core.engine.ar.LeadAssistAlertKind
@@ -3390,16 +3392,65 @@ private fun CommaArLinkPane(
             accent = Obsidian.Cyan,
             onCheckedChange = { on -> controller.updateSettings { it.copy(commaAr = it.commaAr.copy(hqDualStreamVisionEnabled = on)) } },
         )
+        LaunchedEffect(Unit) {
+            controller.refreshDashcamStorageStatus()
+        }
         ObsidianToggleRow(
-            title = "Zero-Reencode 4MP Ring Dashcam",
+            title = "Zero-Reencode 4K/4MP Ring Dashcam",
             subtitle = if (dashcamState.recording) {
-                "Recording ${dashcamState.sourceCamera} (${dashcamState.activeClipSeconds}s · ${dashcamState.savedClipsCount} loop / ${dashcamState.lockedClipsCount} locked · ${dashcamState.usedStorageMb} MB)"
+                "Recording ${dashcamState.sourceCamera} -> ${dashcamState.storageTargetLabel} (${dashcamState.activeClipSeconds}s · ${dashcamState.savedClipsCount} loop / ${dashcamState.lockedClipsCount} locked · ${dashcamState.usedStorageMb} MB)"
             } else {
-                "Writes raw 4MP HEVC CARV packets directly to rolling MP4 clips (0% re-encode CPU)"
+                "Writes raw 4K/4MP HEVC CARV packets directly to rolling MP4 clips (0% re-encode CPU)"
             },
             checked = ar.hqDashcamEnabled,
             accent = Obsidian.Crimson,
             onCheckedChange = { on -> controller.updateSettings { it.copy(commaAr = it.commaAr.copy(hqDashcamEnabled = on)) } },
+        )
+        ObsidianChipSelector(
+            label = "Dashcam Storage Target",
+            options = listOf(
+                DashcamStorageMode.AUTO_SD to "SD Card (Auto)",
+                DashcamStorageMode.SD_ONLY to "SD Only",
+                DashcamStorageMode.INTERNAL to "Internal",
+            ),
+            selected = ar.hqDashcamStorageMode,
+            accent = if (dashcamState.usingRemovableSd) Obsidian.Emerald else Obsidian.Amber,
+            onSelect = { mode ->
+                controller.updateSettings { it.copy(commaAr = it.commaAr.copy(hqDashcamStorageMode = mode)) }
+            },
+        )
+        val freeGbText = if (dashcamState.availableStorageMb >= 1024L) {
+            String.format(Locale.US, "%.1f GB free", dashcamState.availableStorageMb / 1024.0)
+        } else if (dashcamState.availableStorageMb > 0L) {
+            "${dashcamState.availableStorageMb} MB free"
+        } else {
+            "unavailable"
+        }
+        Text(
+            text = when {
+                dashcamState.lastError != null -> "Storage warning: ${dashcamState.lastError}"
+                dashcamState.usingRemovableSd -> "Active volume: microSD Card ($freeGbText · ${dashcamState.usedStorageMb} MB used) — spares internal eMMC/UFS"
+                dashcamState.removableSdAvailable -> "Active volume: Internal ($freeGbText · microSD also detected)"
+                else -> "Active volume: Internal ($freeGbText · no removable microSD detected; will auto-switch when inserted)"
+            },
+            color = when {
+                dashcamState.lastError != null -> Obsidian.Crimson
+                dashcamState.usingRemovableSd -> Obsidian.Emerald
+                else -> Obsidian.TextSecondary
+            },
+            fontSize = 10.5.sp,
+        )
+        ObsidianSliderRow(
+            title = "Dashcam Storage Cap",
+            subtitle = "Applies to both continuous loop and manual recordings (keeps ≥512 MB free headroom)",
+            valueLabel = "${ar.hqDashcamMaxStorageGb} GB",
+            value = ar.hqDashcamMaxStorageGb.toFloat().coerceIn(2f, 256f),
+            range = 2f..256f,
+            accent = Obsidian.Crimson,
+            onValueChange = { v ->
+                val snapped = ((v / 2f).roundToInt() * 2).coerceIn(2, 256)
+                controller.updateSettings { it.copy(commaAr = it.commaAr.copy(hqDashcamMaxStorageGb = snapped)) }
+            },
         )
         if (ar.hqDashcamEnabled) {
             Row(
@@ -3425,14 +3476,6 @@ private fun CommaArLinkPane(
                 checked = ar.hqDashcamAutoLockEvents,
                 accent = Obsidian.Amber,
                 onCheckedChange = { on -> controller.updateSettings { it.copy(commaAr = it.commaAr.copy(hqDashcamAutoLockEvents = on)) } },
-            )
-            ObsidianSliderRow(
-                title = "Dashcam Ring Storage Cap",
-                valueLabel = "${ar.hqDashcamMaxStorageGb} GB",
-                value = ar.hqDashcamMaxStorageGb.toFloat(),
-                range = 2f..32f,
-                accent = Obsidian.Crimson,
-                onValueChange = { v -> controller.updateSettings { it.copy(commaAr = it.commaAr.copy(hqDashcamMaxStorageGb = v.roundToInt().coerceIn(2, 32))) } },
             )
         }
         val tuningAtlas = ar.atlas4kEnabled && (arState.atlasReady || arState.atlasActive)

@@ -659,6 +659,7 @@ class RadarEngineController(private val appContext: Context) {
             enabled = settings.value.commaAr.enabled && settings.value.commaAr.hqDashcamEnabled,
             maxStorageGb = settings.value.commaAr.hqDashcamMaxStorageGb,
             segmentSeconds = settings.value.commaAr.hqDashcamSegmentSeconds,
+            storageMode = settings.value.commaAr.hqDashcamStorageMode,
         )
         refreshArModeAndLens()
         startHealthWatchdog()
@@ -1522,6 +1523,10 @@ class RadarEngineController(private val appContext: Context) {
         dashcamRecorder.lockCurrentEvent(reason)
     }
 
+    fun refreshDashcamStorageStatus() {
+        dashcamRecorder.refreshStorageStatus()
+    }
+
     /**
      * One-tap HUD manual video record toggle:
      * - When idle: starts an on-demand MP4 recording (saved to `OpenRadarDashcam/locked/` on stop)
@@ -1539,7 +1544,8 @@ class RadarEngineController(private val appContext: Context) {
                 updateSettings { it.copy(commaAr = it.commaAr.copy(hqDashcamEnabled = false)) }
             }
             dashcamRecorder.stopManualRecording { elapsedSec ->
-                val msg = if (elapsedSec > 0) "Clip saved (${elapsedSec}s)" else "Recording stopped"
+                val target = dashcamState.value.storageTargetLabel
+                val msg = if (elapsedSec > 0) "Clip saved to $target (${elapsedSec}s)" else "Recording stopped"
                 _sabreFeedback.value = System.currentTimeMillis() to msg
             }
             refreshArModeAndLens()
@@ -1552,6 +1558,11 @@ class RadarEngineController(private val appContext: Context) {
             _sabreFeedback.value = System.currentTimeMillis() to "Comma Four must be live to record"
             return
         }
+        if (cfg.hqDashcamStorageMode == com.openradar.core.engine.ar.DashcamStorageMode.SD_ONLY && !ds.removableSdAvailable) {
+            dashcamRecorder.refreshStorageStatus()
+            _sabreFeedback.value = System.currentTimeMillis() to "Insert microSD card (SD Only mode)"
+            return
+        }
 
         dashcamRecorder.startManualRecording()
         commaArClient.setManualRecording(true)
@@ -1561,7 +1572,12 @@ class RadarEngineController(private val appContext: Context) {
             arSt.hqStreamActive || arSt.hqReady -> "4MP"
             else -> arSt.activeCamera.uppercase(Locale.US)
         }
-        _sabreFeedback.value = System.currentTimeMillis() to "Recording started ($qualityLabel)"
+        val target = when {
+            cfg.hqDashcamStorageMode == com.openradar.core.engine.ar.DashcamStorageMode.INTERNAL -> "Internal"
+            ds.usingRemovableSd || ds.removableSdAvailable -> "SD Card"
+            else -> "Internal"
+        }
+        _sabreFeedback.value = System.currentTimeMillis() to "Recording started ($qualityLabel · $target)"
     }
 
     fun cycleArCameraLens() {
@@ -2712,6 +2728,7 @@ class RadarEngineController(private val appContext: Context) {
             enabled = started && cfg.commaAr.enabled && cfg.commaAr.hqDashcamEnabled,
             maxStorageGb = cfg.commaAr.hqDashcamMaxStorageGb,
             segmentSeconds = cfg.commaAr.hqDashcamSegmentSeconds,
+            storageMode = cfg.commaAr.hqDashcamStorageMode,
         )
         refreshArModeAndLens()
 

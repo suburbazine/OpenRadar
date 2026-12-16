@@ -9,6 +9,9 @@ import android.util.Log
 import com.openradar.core.engine.ar.AnnexBCsdExtractor
 import com.openradar.core.engine.ar.CommaArVideoFrameHeader
 import com.openradar.core.engine.ar.DashcamStatusState
+import com.openradar.core.engine.ar.DashcamStorageCandidate
+import com.openradar.core.engine.ar.DashcamStorageMode
+import com.openradar.core.engine.ar.DashcamStorageSelector
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -45,6 +48,7 @@ class CommaDashcamRecorder(
 
     @Volatile private var loopEnabled: Boolean = false
     @Volatile private var manualActive: Boolean = false
+    @Volatile private var storageMode: DashcamStorageMode = DashcamStorageMode.AUTO_SD
     @Volatile private var maxStorageBytes: Long = 4L * 1024L * 1024L * 1024L
     @Volatile private var segmentDurationMs: Long = 60_000L
 
@@ -70,35 +74,141 @@ class CommaDashcamRecorder(
     private var prevCompletedAtMs: Long = 0L
     private var lastStatusPublishMs: Long = 0L
 
-    private val loopDir: File by lazy {
-        val base = appContext.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: appContext.filesDir
-        File(base, "OpenRadarDashcam/loop").apply { mkdirs() }
-    }
+    // Active resolved storage root (dynamically prefers removable microSD when mounted)
+    private var resolvedRootDir: File? = null
+    private var resolvedUsingRemovableSd: Boolean = false
+    private var lastRemovableSdAvailable: Boolean = false
+    private var lastAvailableBytes: Long = 0L
 
-    private val lockedDir: File by lazy {
-        val base = appContext.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: appContext.filesDir
-        File(base, "OpenRadarDashcam/locked").apply { mkdirs() }
+    private data class ResolvedStorage(
+        val rootDir: File?,
+        val loopDir: File?,
+        val lockedDir: File?,
+        val usingRemovableSd: Boolean,
+        val removableSdAvailable: Boolean,
+        val availableBytes: Long,
+        val error: String? = null,
+    )
+
+    private fun probeStorageVolumesLocked(mode: DashcamStorageMode): ResolvedStorage {
+        val rawDirs = runCatching {
+            appContext.getExternalFilesDirs(Environment.DIRECTORY_MOVIES)
+        }.getOrNull().orEmpty().filterNotNull()
+
+        val candidates = ArrayList<DashcamStorageCandidate>(rawDirs.size + 1)
+        val dirByPath = HashMap<String, File>(rawDirs.size + 1)
+        for ((index, dir) in rawDirs.withIndex()) {
+            val state = runCatching { Environment.getExternalStorageState(dir) }.getOrDefault("")
+            val mounted = state == Environment.MEDIA_MOUNTED
+            val removable = runCatching { Environment.isExternalStorageRemovable(dir) }
+                .getOrDefault(index > 0)
+            val writable = if (mounted) {
+                val baseReady = dir.exists() || dir.mkdirs()
+                val dashRoot = File(dir, "OpenRadarDashcam")
+                baseReady && (dashRoot.exists() || dashRoot.mkdirs()) && dashRoot.canWrite()
+            } else {
+                false
+            }
+            val freeBytes = if (writable) runCatching { dir.usableSpace }.getOrDefault(0L) else 0L
+            candidates.add(
+                DashcamStorageCandidate(
+                    path = dir.absolutePath,
+                    isRemovable = removable,
+                    isMounted = mounted,
+                    isWritable = writable,
+                    availableBytes = freeBytes,
+                ),
+            )
+            dirByPath[dir.absolutePath] = dir
+        }
+
+        // Always include app internal filesDir as last-resort non-removable candidate
+        val fallbackInternal = appContext.filesDir
+        if (candidates.none { !it.isRemovable && it.isMounted && it.isWritable }) {
+            val dashRoot = File(fallbackInternal, "OpenRadarDashcam")
+            val ok = (dashRoot.exists() || dashRoot.mkdirs()) && dashRoot.canWrite()
+            candidates.add(
+                DashcamStorageCandidate(
+                    path = fallbackInternal.absolutePath,
+                    isRemovable = false,
+                    isMounted = true,
+                    isWritable = ok,
+                    availableBytes = if (ok) runCatching { fallbackInternal.usableSpace }.getOrDefault(0L) else 0L,
+                ),
+            )
+            dirByPath[fallbackInternal.absolutePath] = fallbackInternal
+        }
+
+        val sdAvailable = candidates.any { it.isRemovable && it.isMounted && it.isWritable }
+        val chosen = DashcamStorageSelector.select(candidates, mode)
+        if (chosen == null) {
+            resolvedRootDir = null
+            resolvedUsingRemovableSd = false
+            lastRemovableSdAvailable = sdAvailable
+            lastAvailableBytes = 0L
+            val err = if (mode == DashcamStorageMode.SD_ONLY) {
+                "No writable microSD card mounted (SD Only mode)"
+            } else {
+                "No writable dashcam storage available"
+            }
+            return ResolvedStorage(null, null, null, false, sdAvailable, 0L, err)
+        }
+
+        val chosenBase = dirByPath[chosen.path] ?: File(chosen.path)
+        val root = File(chosenBase, "OpenRadarDashcam").apply { mkdirs() }
+        val loop = File(root, "loop").apply { mkdirs() }
+        val locked = File(root, "locked").apply { mkdirs() }
+        val prevPath = resolvedRootDir?.absolutePath
+        if (prevPath != root.absolutePath) {
+            Log.i(
+                TAG,
+                "Dashcam storage target -> ${if (chosen.isRemovable) "SD Card" else "Internal"} " +
+                    "(${root.absolutePath}, ${chosen.availableBytes / (1024L * 1024L)} MB free)",
+            )
+        }
+        resolvedRootDir = root
+        resolvedUsingRemovableSd = chosen.isRemovable
+        lastRemovableSdAvailable = sdAvailable
+        lastAvailableBytes = chosen.availableBytes
+        return ResolvedStorage(root, loop, locked, chosen.isRemovable, sdAvailable, chosen.availableBytes, null)
     }
 
     fun configure(
         enabled: Boolean,
         maxStorageGb: Int,
         segmentSeconds: Int,
+        storageMode: DashcamStorageMode = DashcamStorageMode.AUTO_SD,
     ) {
         val prevEffective = isRecordingEnabled
+        val prevMode = this.storageMode
         this.loopEnabled = enabled
-        this.maxStorageBytes = maxStorageGb.coerceIn(1, 64).toLong() * 1024L * 1024L * 1024L
+        this.storageMode = storageMode
+        this.maxStorageBytes = maxStorageGb.coerceIn(1, 256).toLong() * 1024L * 1024L * 1024L
         this.segmentDurationMs = segmentSeconds.coerceIn(20, 180).toLong() * 1_000L
         muxerExecutor.execute {
+            if (prevMode != storageMode && muxer != null) {
+                finalizeActiveSegmentLocked()
+            }
+            val resolved = probeStorageVolumesLocked(storageMode)
             if (!isRecordingEnabled) {
                 if (muxer != null || prevEffective) {
                     finalizeActiveSegmentLocked()
                 }
-                publishStatusLocked(force = true)
+                publishStatusLocked(force = true, errorOverride = resolved.error)
             } else {
-                pruneStorageLocked()
-                publishStatusLocked(force = true)
+                if (resolved.loopDir != null && resolved.lockedDir != null) {
+                    pruneStorageLocked(resolved.loopDir, resolved.lockedDir)
+                }
+                publishStatusLocked(force = true, errorOverride = resolved.error)
             }
+        }
+    }
+
+    /** Refreshes live SD card / internal storage availability for Settings Studio even when idle. */
+    fun refreshStorageStatus() {
+        muxerExecutor.execute {
+            val resolved = probeStorageVolumesLocked(storageMode)
+            publishStatusLocked(force = true, errorOverride = resolved.error)
         }
     }
 
@@ -111,8 +221,11 @@ class CommaDashcamRecorder(
         manualActive = true
         muxerExecutor.execute {
             activeClipLockedReason = "MANUAL"
-            pruneStorageLocked()
-            publishStatusLocked(force = true, eventOverride = "MANUAL")
+            val resolved = probeStorageVolumesLocked(storageMode)
+            if (resolved.loopDir != null && resolved.lockedDir != null) {
+                pruneStorageLocked(resolved.loopDir, resolved.lockedDir)
+            }
+            publishStatusLocked(force = true, eventOverride = "MANUAL", errorOverride = resolved.error)
         }
         Log.i(TAG, "Manual dashcam recording armed")
     }
@@ -271,14 +384,21 @@ class CommaDashcamRecorder(
             Log.w(TAG, "Keyframe for ${hdr.camName} missing inline CSD; waiting for next IDR")
             return false
         }
-        pruneStorageLocked()
+        val resolved = probeStorageVolumesLocked(storageMode)
+        val curLoopDir = resolved.loopDir
+        val curLockedDir = resolved.lockedDir
+        if (curLoopDir == null || curLockedDir == null) {
+            publishStatusLocked(force = true, errorOverride = resolved.error)
+            return false
+        }
+        pruneStorageLocked(curLoopDir, curLockedDir)
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(nowMs))
         val resTag = when {
             hdr.isAtlasStream -> "4K_ATLAS"
             hdr.width >= 2000 -> "4MP"
             else -> "${hdr.width}p"
         }
-        val outFile = File(loopDir, "OR_${resTag}_${stamp}_${hdr.camName}.mp4")
+        val outFile = File(curLoopDir, "OR_${resTag}_${stamp}_${hdr.camName}.mp4")
 
         return try {
             val fmt = MediaFormat.createVideoFormat(mime, hdr.width, hdr.height)
@@ -303,7 +423,11 @@ class CommaDashcamRecorder(
             lastPtsUs = -1L
             activeClipLockedReason = if (manualActive) "MANUAL" else null
 
-            Log.i(TAG, "Dashcam recording started: ${outFile.name} (${hdr.codecName} ${hdr.width}x${hdr.height})")
+            Log.i(
+                TAG,
+                "Dashcam recording started (${if (resolved.usingRemovableSd) "SD" else "Internal"}): " +
+                    "${outFile.name} (${hdr.codecName} ${hdr.width}x${hdr.height})",
+            )
             publishStatusLocked(force = true)
             true
         } catch (err: Exception) {
@@ -345,12 +469,17 @@ class CommaDashcamRecorder(
                 prevCompletedAtMs = System.currentTimeMillis()
             }
         }
-        pruneStorageLocked()
+        val root = resolvedRootDir
+        if (root != null) {
+            pruneStorageLocked(File(root, "loop"), File(root, "locked"))
+        }
     }
 
     private fun moveClipToLockedLocked(src: File, tag: String) {
+        val parentRoot = src.parentFile?.parentFile ?: resolvedRootDir ?: return
+        val targetLockedDir = File(parentRoot, "locked").apply { mkdirs() }
         val baseName = src.nameWithoutExtension
-        val dst = File(lockedDir, "${baseName}_${tag}.mp4")
+        val dst = File(targetLockedDir, "${baseName}_${tag}.mp4")
         val moved = src.renameTo(dst)
         if (!moved) {
             runCatching {
@@ -360,49 +489,76 @@ class CommaDashcamRecorder(
         }
     }
 
-    private fun pruneStorageLocked() {
-        val loopFiles = loopDir.listFiles { f -> f.isFile && f.name.endsWith(".mp4") }
+    private fun pruneStorageLocked(curLoopDir: File, curLockedDir: File) {
+        val loopFiles = curLoopDir.listFiles { f -> f.isFile && f.name.endsWith(".mp4") }
             ?.sortedBy { it.lastModified() }
             ?.toMutableList()
             ?: mutableListOf()
-        val lockedFiles = lockedDir.listFiles { f -> f.isFile && f.name.endsWith(".mp4") }
+        val lockedFiles = curLockedDir.listFiles { f -> f.isFile && f.name.endsWith(".mp4") }
             ?.sortedBy { it.lastModified() }
             ?.toMutableList()
             ?: mutableListOf()
 
         var totalBytes = loopFiles.sumOf { it.length() } + lockedFiles.sumOf { it.length() }
-        // First prune oldest rolling loop clips (never deleting the active in-progress file)
+        var usableBytes = runCatching { curLoopDir.usableSpace }.getOrDefault(Long.MAX_VALUE)
+        // First prune oldest rolling loop clips (never deleting the active in-progress file),
+        // respecting BOTH maxStorageBytes AND a 512 MB volume free-space floor so SD cards never fill 100%.
         val activePath = activeFile?.absolutePath
-        while (totalBytes > maxStorageBytes && loopFiles.isNotEmpty()) {
+        while ((totalBytes > maxStorageBytes || usableBytes < MIN_FREE_HEADROOM_BYTES) && loopFiles.isNotEmpty()) {
             val oldest = loopFiles.removeAt(0)
             if (oldest.absolutePath == activePath) continue
             val len = oldest.length()
             if (oldest.delete()) {
                 totalBytes -= len
+                usableBytes += len
             }
         }
-        // Only if locked clips alone exceed quota, prune oldest locked clips while preserving newest 3
-        while (totalBytes > maxStorageBytes && lockedFiles.size > 3) {
+        // Only if locked clips alone exceed quota/headroom, prune oldest locked clips while preserving newest 3
+        while ((totalBytes > maxStorageBytes || usableBytes < MIN_FREE_HEADROOM_BYTES) && lockedFiles.size > 3) {
             val oldest = lockedFiles.removeAt(0)
             val len = oldest.length()
             if (oldest.delete()) {
                 totalBytes -= len
+                usableBytes += len
             }
         }
     }
 
-    private fun publishStatusLocked(force: Boolean, eventOverride: String? = null) {
+    private fun publishStatusLocked(
+        force: Boolean,
+        eventOverride: String? = null,
+        errorOverride: String? = null,
+    ) {
         val nowMs = System.currentTimeMillis()
         if (!force && (nowMs - lastStatusPublishMs) < 1_000L) return
         lastStatusPublishMs = nowMs
 
-        val loopFiles = loopDir.listFiles { f -> f.isFile && f.name.endsWith(".mp4") }.orEmpty()
-        val lockedFiles = lockedDir.listFiles { f -> f.isFile && f.name.endsWith(".mp4") }.orEmpty()
+        val root = resolvedRootDir
+        val loopFiles = if (root != null) {
+            File(root, "loop").listFiles { f -> f.isFile && f.name.endsWith(".mp4") }.orEmpty()
+        } else {
+            emptyArray()
+        }
+        val lockedFiles = if (root != null) {
+            File(root, "locked").listFiles { f -> f.isFile && f.name.endsWith(".mp4") }.orEmpty()
+        } else {
+            emptyArray()
+        }
         val totalMb = (loopFiles.sumOf { it.length() } + lockedFiles.sumOf { it.length() }) / (1024L * 1024L)
+        val availMb = if (root != null) {
+            runCatching { root.usableSpace / (1024L * 1024L) }.getOrDefault(lastAvailableBytes / (1024L * 1024L))
+        } else {
+            0L
+        }
         val activeSec = if (muxer != null && segmentStartWallMs > 0L) {
             ((nowMs - segmentStartWallMs) / 1_000L).toInt().coerceAtLeast(0)
         } else {
             0
+        }
+        val targetLabel = when {
+            root == null -> "No SD Card"
+            resolvedUsingRemovableSd -> "SD Card"
+            else -> "Internal"
         }
         val prev = _state.value
         _state.value = DashcamStatusState(
@@ -414,8 +570,18 @@ class CommaDashcamRecorder(
             savedClipsCount = loopFiles.size,
             lockedClipsCount = lockedFiles.size,
             usedStorageMb = totalMb,
+            storageTargetLabel = targetLabel,
+            usingRemovableSd = resolvedUsingRemovableSd && root != null,
+            removableSdAvailable = lastRemovableSdAvailable,
+            availableStorageMb = availMb,
+            storagePath = root?.absolutePath.orEmpty(),
             lastEventLabel = eventOverride ?: activeClipLockedReason ?: prev.lastEventLabel,
-            lastError = if (muxer != null) null else prev.lastError,
+            lastError = when {
+                errorOverride != null -> errorOverride
+                muxer != null -> null
+                root != null -> null
+                else -> prev.lastError
+            },
         )
     }
 
@@ -428,5 +594,6 @@ class CommaDashcamRecorder(
         private const val TAG = "CommaDashcam"
         private const val PRE_EVENT_LOCK_WINDOW_MS = 45_000L
         private const val MANUAL_MAX_SEGMENT_MS = 600_000L // 10 min unbroken manual clip
+        private const val MIN_FREE_HEADROOM_BYTES = 512L * 1024L * 1024L // Keep >= 512 MB free on SD/eMMC
     }
 }

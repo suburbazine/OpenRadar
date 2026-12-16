@@ -1620,4 +1620,65 @@ class CommaArProjectionTest {
         assertEquals(ArCameraLens.NARROW_HQ, arbiter.desiredCameraLens(atlasLensSettings, 65.0, null, hqAvailable = true, atlasAvailable = false))
         assertEquals(ArCameraLens.NARROW, arbiter.desiredCameraLens(atlasLensSettings, 65.0, null, hqAvailable = false, atlasAvailable = false))
     }
+
+    @Test
+    fun dashcamStorageSelectorPrefersRemovableSdAndProtectsInternalInSdOnlyMode() {
+        val internal = com.openradar.core.engine.ar.DashcamStorageCandidate(
+            path = "/storage/emulated/0/Android/data/com.openradar.app/files/Movies",
+            isRemovable = false,
+            isMounted = true,
+            isWritable = true,
+            availableBytes = 80L * 1024L * 1024L * 1024L,
+        )
+        val sdSmall = com.openradar.core.engine.ar.DashcamStorageCandidate(
+            path = "/storage/1111-2222/Android/data/com.openradar.app/files/Movies",
+            isRemovable = true,
+            isMounted = true,
+            isWritable = true,
+            availableBytes = 32L * 1024L * 1024L * 1024L,
+        )
+        val sdLarge = com.openradar.core.engine.ar.DashcamStorageCandidate(
+            path = "/storage/ABCD-1234/Android/data/com.openradar.app/files/Movies",
+            isRemovable = true,
+            isMounted = true,
+            isWritable = true,
+            availableBytes = 128L * 1024L * 1024L * 1024L,
+        )
+        val sdUnmounted = sdLarge.copy(isMounted = false)
+        val sdReadOnly = sdLarge.copy(isWritable = false)
+
+        // AUTO_SD picks largest mounted writable removable SD card over internal eMMC/UFS
+        val autoChosen = com.openradar.core.engine.ar.DashcamStorageSelector.select(
+            listOf(internal, sdSmall, sdLarge),
+            com.openradar.core.engine.ar.DashcamStorageMode.AUTO_SD,
+        )
+        assertEquals(sdLarge.path, autoChosen?.path)
+
+        // AUTO_SD falls back seamlessly to internal when no removable SD is mounted/writable
+        val autoFallback = com.openradar.core.engine.ar.DashcamStorageSelector.select(
+            listOf(internal, sdUnmounted, sdReadOnly),
+            com.openradar.core.engine.ar.DashcamStorageMode.AUTO_SD,
+        )
+        assertEquals(internal.path, autoFallback?.path)
+
+        // SD_ONLY strictly refuses to write to internal eMMC/UFS when SD is absent or read-only
+        val sdOnlyBlocked = com.openradar.core.engine.ar.DashcamStorageSelector.select(
+            listOf(internal, sdUnmounted, sdReadOnly),
+            com.openradar.core.engine.ar.DashcamStorageMode.SD_ONLY,
+        )
+        assertNull(sdOnlyBlocked)
+
+        val sdOnlyOk = com.openradar.core.engine.ar.DashcamStorageSelector.select(
+            listOf(internal, sdLarge),
+            com.openradar.core.engine.ar.DashcamStorageMode.SD_ONLY,
+        )
+        assertEquals(sdLarge.path, sdOnlyOk?.path)
+
+        // INTERNAL always chooses internal storage even when a removable SD is mounted
+        val forcedInternal = com.openradar.core.engine.ar.DashcamStorageSelector.select(
+            listOf(internal, sdLarge),
+            com.openradar.core.engine.ar.DashcamStorageMode.INTERNAL,
+        )
+        assertEquals(internal.path, forcedInternal?.path)
+    }
 }
