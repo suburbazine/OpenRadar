@@ -15,6 +15,7 @@ import com.openradar.core.engine.ar.CommaArAtlasRect
 import com.openradar.core.engine.ar.CommaArCapabilities
 import com.openradar.core.engine.ar.CommaArCodec
 import com.openradar.core.engine.ar.CommaArConnectionStatus
+import com.openradar.core.engine.ar.CommaArHealthProbePolicy
 import com.openradar.core.engine.ar.CommaArHqHealth
 import com.openradar.core.engine.ar.CommaArLinkState
 import com.openradar.core.engine.ar.CommaArSettings
@@ -88,6 +89,7 @@ class CommaArClient(
     private val onVisionSignBurstJob: ((SignBurstJob) -> Unit)? = null,
     private val onAssistAck: ((Long, String, Double) -> Unit)? = null,
     private val onRawVideoPacket: ((CommaArVideoFrameHeader, ByteArray, Boolean) -> Unit)? = null,
+    private val onCapabilitiesUpdated: (() -> Unit)? = null,
 ) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -211,6 +213,7 @@ class CommaArClient(
     private var configuredHeight: Int = 0
     private var configuredSurface: Surface? = null
     private var awaitingKeyframe: Boolean = true
+    private var awaitingKeyframeSinceMs: Long = 0L
     private var lastDecodedFrameId: Long = 0L
     private var fpsWindowStartMs: Long = 0L
     private var fpsFrameCount: Int = 0
@@ -221,6 +224,8 @@ class CommaArClient(
     @Volatile private var consecutiveAtlasConfigFailures: Int = 0
     @Volatile private var atlasUnsupportedOnDevice: Boolean = false
     @Volatile private var lastRecoveryKeyframeReqMs: Long = 0L
+    @Volatile private var lastHqPacketElapsedMs: Long = 0L
+    @Volatile private var hqSubscribedAtElapsedMs: Long = 0L
 
     // Secondary 4MP HQ headless decoder state (ONLY accessed on hqDecoderExecutor!)
     private var hqMediaCodec: MediaCodec? = null
@@ -228,6 +233,7 @@ class CommaArClient(
     private var hqConfiguredWidth: Int = 0
     private var hqConfiguredHeight: Int = 0
     private var hqAwaitingKeyframe: Boolean = true
+    private var hqAwaitingKeyframeSinceMs: Long = 0L
     private var hqFpsWindowStartMs: Long = 0L
     private var hqFpsFrameCount: Int = 0
     private var hqCurrentFps: Float = 0f
@@ -301,6 +307,10 @@ class CommaArClient(
         activeServerHqFps = 0
         connectedHost = null
         secondaryHqSignOcrRunning = false
+        consecutiveAtlasConfigFailures = 0
+        atlasUnsupportedOnDevice = false
+        lastHqPacketElapsedMs = 0L
+        hqSubscribedAtElapsedMs = 0L
         runCatching { activeWebSocket?.close(1000, "Client stopped") }
         activeWebSocket = null
 
@@ -338,6 +348,13 @@ class CommaArClient(
         wsGeneration.incrementAndGet()
         wsConnected.set(false)
         activeServerCamera = null
+        activeServerStreams = emptyList()
+        activeServerHqBitrateBps = 0
+        activeServerHqFps = 0
+        consecutiveAtlasConfigFailures = 0
+        atlasUnsupportedOnDevice = false
+        lastHqPacketElapsedMs = 0L
+        hqSubscribedAtElapsedMs = 0L
         runCatching { activeWebSocket?.close(1000, "Reconnect requested") }
         activeWebSocket = null
         launchConnectionSupervisor()
@@ -458,8 +475,14 @@ class CommaArClient(
                     activeServerCamera = plan.primary
                     activeServerHqBitrateBps = plan.hqBitrateBps
                     activeServerHqFps = plan.hqFps
+                    if (plan.hqActive) {
+                        hqSubscribedAtElapsedMs = SystemClock.elapsedRealtime()
+                    }
                     if (primaryChanged || forceResend) {
-                        decoderExecutor.execute { awaitingKeyframe = true }
+                        decoderExecutor.execute {
+                            awaitingKeyframe = true
+                            awaitingKeyframeSinceMs = SystemClock.elapsedRealtime()
+                        }
                     }
                     Log.i(TAG, "set_streams -> cams=${plan.cams} primary=${plan.primary} hq=${plan.hqBitrateBps / 1_000_000}Mbps@${plan.hqFps}fps")
                 }
@@ -509,6 +532,7 @@ class CommaArClient(
                 configuredSurface = null
                 configuredHeadless = false
                 awaitingKeyframe = true
+                awaitingKeyframeSinceMs = SystemClock.elapsedRealtime()
                 // When returning to headless Map mode on single-stream primary HQ (e.g. atlas_hq),
                 // release the tee decoder so primary headless MediaCodec handles vision + 1:1 Sign OCR
                 // in a single decode pass without double-decoding.
@@ -525,6 +549,7 @@ class CommaArClient(
                 configuredSurface = null
                 configuredHeadless = false
                 awaitingKeyframe = true
+                awaitingKeyframeSinceMs = SystemClock.elapsedRealtime()
                 // Ask server to immediately burst cached IDR GOP so new Surface renders in <50 ms!
                 val cam = currentStreamPlan.primary
                 if (activeWebSocket != null && wsConnected.get()) {
@@ -674,8 +699,8 @@ class CommaArClient(
                     continue
                 }
 
-                // 1b. Probe GET /health for 4MP HQ capability & live encoder status before connecting
-                probeHealthCapabilities(targetHost, targetPort)
+                // 1b. Probe GET /health for 4MP HQ / 4K Atlas capability & live encoder status before connecting
+                var initialHealthProbeSucceeded = probeHealthCapabilities(targetHost, targetPort)
 
                 // 2. Open WebSocket & hold until closed/errored
                 val gen = wsGeneration.incrementAndGet()
@@ -726,6 +751,9 @@ class CommaArClient(
                         activeServerStreams = initialPlan.cams
                         activeServerHqBitrateBps = initialPlan.hqBitrateBps
                         activeServerHqFps = initialPlan.hqFps
+                        if (initialPlan.hqActive) {
+                            hqSubscribedAtElapsedMs = SystemClock.elapsedRealtime()
+                        }
                         lastKnownHost = targetHost
                         lastKnownWsPort = targetPort
                         backoffMs = 1_000L
@@ -744,7 +772,8 @@ class CommaArClient(
                         }
                         startPingLoop(gen, webSocket)
 
-                        // Sync desired camera/streams immediately if settings changed while connecting
+                        // Notify controller if capabilities/HQ readiness are now live, and sync desired streams
+                        onCapabilitiesUpdated?.invoke()
                         syncStreamsWithServer(forceResend = false)
                     }
 
@@ -770,6 +799,8 @@ class CommaArClient(
                             activeServerStreams = emptyList()
                             connectedHost = null
                             secondaryHqSignOcrRunning = false
+                            lastHqPacketElapsedMs = 0L
+                            hqSubscribedAtElapsedMs = 0L
                             hqDecoderExecutor.execute { releaseHqCodecLocked() }
                             onConnectionLost?.invoke()
                         }
@@ -784,6 +815,8 @@ class CommaArClient(
                             activeServerStreams = emptyList()
                             connectedHost = null
                             secondaryHqSignOcrRunning = false
+                            lastHqPacketElapsedMs = 0L
+                            hqSubscribedAtElapsedMs = 0L
                             hqDecoderExecutor.execute { releaseHqCodecLocked() }
                             onConnectionLost?.invoke()
                             _state.update {
@@ -803,30 +836,77 @@ class CommaArClient(
                 val ws = httpClient.newWebSocket(Request.Builder().url(url).build(), listener)
                 activeWebSocket = ws
 
-                // Wait for this socket session to end, and auto-reprobe /health if 4MP HQ was still
-                // booting (hqConnected=false) when we first connected so 4MP narrow_hq activates
-                // automatically as soon as Comma Four goes onroad!
+                // Wait for this socket session to end while auto-healing two common Comma Four daemon races:
+                // 1. `ar_streamd` opens port 8091 several seconds before `camerad` connects `/tmp/camss_hq.sock`
+                //    (initially reporting `multiStream=true, hq4mp=false, atlas4k=false, hq.connected=false`),
+                //    or initial `/health` failed transiently during daemon startup.
+                // 2. `camerad` restarts underneath an open `ar_streamd` WebSocket, stalling an active HQ/Atlas feed.
                 var lastHqReprobeMs = SystemClock.elapsedRealtime()
+                var consecutiveUnreadyProbes = 0
+                var lastHqStallRecoveryMs = 0L
                 while (isActive && running && gen == wsGeneration.get() && !closedSignal.get()) {
                     delay(200L)
-                    if (wsConnected.get() &&
-                        (serverCapabilities.hq4mp || serverCapabilities.atlas4k) &&
-                        !serverHqConnected &&
-                        latestTelemetry?.started == true
-                    ) {
-                        val nowElapsed = SystemClock.elapsedRealtime()
-                        if ((nowElapsed - lastHqReprobeMs) >= 5_000L) {
-                            lastHqReprobeMs = nowElapsed
-                            probeHealthCapabilities(targetHost, targetPort)
-                            if (serverHqConnected) {
-                                _state.update {
-                                    it.copy(
-                                        capabilities = serverCapabilities,
-                                        hqConnected = true,
-                                    )
-                                }
-                                syncStreamsWithServer(forceResend = false)
+                    if (!wsConnected.get()) continue
+                    val commaOnroad = latestTelemetry?.started == true
+                    val nowElapsed = SystemClock.elapsedRealtime()
+
+                    val reprobeIntervalMs = CommaArHealthProbePolicy.nextHealthReprobeIntervalMs(
+                        commaOnroad = commaOnroad,
+                        initialProbeSucceeded = initialHealthProbeSucceeded,
+                        capabilities = serverCapabilities,
+                        hqConnected = serverHqConnected,
+                        consecutiveUnreadyProbes = consecutiveUnreadyProbes,
+                    )
+                    if (reprobeIntervalMs != null && (nowElapsed - lastHqReprobeMs) >= reprobeIntervalMs) {
+                        lastHqReprobeMs = nowElapsed
+                        val prevCaps = serverCapabilities
+                        val prevHqConn = serverHqConnected
+                        val ok = probeHealthCapabilities(targetHost, targetPort)
+                        if (ok) {
+                            initialHealthProbeSucceeded = true
+                        }
+                        val hqNowReady = serverHqConnected && (serverCapabilities.atlas4k || serverCapabilities.hq4mp)
+                        consecutiveUnreadyProbes = if (hqNowReady) 0 else (consecutiveUnreadyProbes + 1)
+                        if (ok && (serverCapabilities != prevCaps || serverHqConnected != prevHqConn)) {
+                            _state.update {
+                                it.copy(
+                                    capabilities = serverCapabilities,
+                                    hqConnected = serverHqConnected,
+                                )
                             }
+                            onCapabilitiesUpdated?.invoke()
+                            syncStreamsWithServer(forceResend = false)
+                        }
+                    } else if (CommaArHealthProbePolicy.shouldRecoverStalledHqStream(
+                            commaOnroad = commaOnroad,
+                            hqStreamActive = currentStreamPlan.hqActive,
+                            lastHqPacketElapsedMs = lastHqPacketElapsedMs,
+                            hqSubscribedAtElapsedMs = hqSubscribedAtElapsedMs,
+                            lastRecoveryAttemptElapsedMs = lastHqStallRecoveryMs,
+                            nowElapsedMs = nowElapsed,
+                        )
+                    ) {
+                        lastHqStallRecoveryMs = nowElapsed
+                        lastHqReprobeMs = nowElapsed
+                        val stalledCam = currentStreamPlan.hqCameraName ?: currentStreamPlan.primary
+                        Log.w(TAG, "HQ stream ($stalledCam) stalled >= ${CommaArHealthProbePolicy.HQ_STALL_TIMEOUT_MS}ms; re-probing /health & resyncing")
+                        val ok = probeHealthCapabilities(targetHost, targetPort)
+                        if (ok) {
+                            initialHealthProbeSucceeded = true
+                            _state.update {
+                                it.copy(
+                                    capabilities = serverCapabilities,
+                                    hqConnected = serverHqConnected,
+                                )
+                            }
+                            onCapabilitiesUpdated?.invoke()
+                        }
+                        if (serverHqConnected && (serverCapabilities.atlas4k || serverCapabilities.hq4mp)) {
+                            syncStreamsWithServer(forceResend = true)
+                            requestKeyframe(currentStreamPlan.hqCameraName ?: stalledCam)
+                        } else {
+                            consecutiveUnreadyProbes = 0
+                            syncStreamsWithServer(forceResend = false)
                         }
                     }
                 }
@@ -973,6 +1053,9 @@ class CommaArClient(
         val parsed = CommaArVideoFrameHeader.parse(packet) ?: return
         val (hdr, payload) = parsed
         if (payload.isEmpty()) return
+        if (hdr.isHqStream) {
+            lastHqPacketElapsedMs = SystemClock.elapsedRealtime()
+        }
 
         // Zero-reencode raw CARV tap for 4MP HEVC ring dashcam muxer
         onRawVideoPacket?.invoke(hdr, payload, !currentStreamPlan.hqActive)
@@ -1055,7 +1138,14 @@ class CommaArClient(
         if (needsReconfigure) {
             if (!hdr.isKeyframe) {
                 // Drop P-frames until IDR keyframe with inline VPS/SPS/PPS arrives
+                if (!awaitingKeyframe || awaitingKeyframeSinceMs == 0L) {
+                    awaitingKeyframeSinceMs = nowMs
+                }
                 awaitingKeyframe = true
+                if ((nowMs - awaitingKeyframeSinceMs) >= 1_500L && (nowMs - lastRecoveryKeyframeReqMs) >= 2_000L) {
+                    lastRecoveryKeyframeReqMs = nowMs
+                    requestKeyframe(hdr.camName)
+                }
                 return
             }
             if (!reconfigureCodecLocked(
@@ -1070,9 +1160,18 @@ class CommaArClient(
             }
             configuredHeadless = useHeadlessVision
             awaitingKeyframe = false
+            awaitingKeyframeSinceMs = 0L
         } else if (awaitingKeyframe) {
-            if (!hdr.isKeyframe) return
+            if (!hdr.isKeyframe) {
+                if (awaitingKeyframeSinceMs == 0L) awaitingKeyframeSinceMs = nowMs
+                if ((nowMs - awaitingKeyframeSinceMs) >= 1_500L && (nowMs - lastRecoveryKeyframeReqMs) >= 2_000L) {
+                    lastRecoveryKeyframeReqMs = nowMs
+                    requestKeyframe(hdr.camName)
+                }
+                return
+            }
             awaitingKeyframe = false
+            awaitingKeyframeSinceMs = 0L
         }
 
         val codec = mediaCodec ?: return
@@ -1303,16 +1402,32 @@ class CommaArClient(
 
         if (needsReconfigure) {
             if (!hdr.isKeyframe) {
+                if (!hqAwaitingKeyframe || hqAwaitingKeyframeSinceMs == 0L) {
+                    hqAwaitingKeyframeSinceMs = nowMs
+                }
                 hqAwaitingKeyframe = true
+                if ((nowMs - hqAwaitingKeyframeSinceMs) >= 1_500L && (nowMs - hqLastRecoveryKeyframeReqMs) >= 2_500L) {
+                    hqLastRecoveryKeyframeReqMs = nowMs
+                    requestKeyframe(hdr.camName)
+                }
                 return
             }
             if (!reconfigureHqCodecLocked(mime, hdr.width, hdr.height, isAtlas = hdr.isAtlasStream)) {
                 return
             }
             hqAwaitingKeyframe = false
+            hqAwaitingKeyframeSinceMs = 0L
         } else if (hqAwaitingKeyframe) {
-            if (!hdr.isKeyframe) return
+            if (!hdr.isKeyframe) {
+                if (hqAwaitingKeyframeSinceMs == 0L) hqAwaitingKeyframeSinceMs = nowMs
+                if ((nowMs - hqAwaitingKeyframeSinceMs) >= 1_500L && (nowMs - hqLastRecoveryKeyframeReqMs) >= 2_500L) {
+                    hqLastRecoveryKeyframeReqMs = nowMs
+                    requestKeyframe(hdr.camName)
+                }
+                return
+            }
             hqAwaitingKeyframe = false
+            hqAwaitingKeyframeSinceMs = 0L
         }
 
         val codec = hqMediaCodec ?: return
@@ -1690,16 +1805,20 @@ class CommaArClient(
 
     /**
      * Queries `GET http://<host>:<port>/health` (fast 2.5 s timeout, non-fatal on legacy bridges)
-     * to detect `capabilities.hq4mp` and `hq.connected` before negotiating 4MP / multi-stream mode.
+     * to detect `capabilities.hq4mp`, `capabilities.atlas4k`, and `hq.connected` before negotiating
+     * 4K Atlas / 4MP multi-stream mode. Returns `true` when HTTP 200 JSON was parsed cleanly.
      */
-    private fun probeHealthCapabilities(host: String, port: Int) {
-        runCatching {
+    private fun probeHealthCapabilities(host: String, port: Int): Boolean {
+        return runCatching {
             val req = Request.Builder()
                 .url("http://$host:$port/health")
                 .get()
                 .build()
             healthClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use
+                if (!resp.isSuccessful) {
+                    Log.w(TAG, "Health probe HTTP ${resp.code} ($host:$port)")
+                    return@use false
+                }
                 val body = resp.body?.string().orEmpty()
                 val root = CommaArCodec.json.parseToJsonElement(body).jsonObject
                 val capsObj = root["capabilities"] as? JsonObject
@@ -1728,8 +1847,11 @@ class CommaArClient(
                         "hq4mp=${caps.hq4mp} atlas4k=${caps.atlas4k} hqConnected=$hqConnected " +
                         "max=${caps.maxHqWidth}x${caps.maxHqHeight} maxBps=${caps.maxHqBitrateBps}",
                 )
+                true
             }
-        }
+        }.onFailure { err ->
+            Log.w(TAG, "Health probe failed ($host:$port): ${err.message}")
+        }.getOrDefault(false)
     }
 
     private data class NativeSignOcrFrame(

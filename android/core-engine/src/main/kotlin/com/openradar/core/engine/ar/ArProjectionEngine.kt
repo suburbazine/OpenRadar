@@ -2568,3 +2568,78 @@ object CommaArStreamPlanner {
         )
     }
 }
+
+/**
+ * Pure-Kotlin recovery policy governing `/health` capability re-probing and stalled HQ/Atlas
+ * stream recovery on live Comma AR Link v1 sessions.
+ *
+ * Comma Four's `ar_streamd` opens its HTTP/WebSocket port several seconds before `camerad` brings
+ * up `/tmp/camss_hq.sock`, reporting `capabilities.multiStream=true` with `hq4mp=false, atlas4k=false,
+ * hq.connected=false` until the HQ encoder daemon connects (and similarly during mid-session `camerad`
+ * restarts). This policy ensures OpenRadar keeps re-probing `/health` automatically and recovers
+ * stalled 4K Atlas / 4MP HQ feeds without requiring manual reconnects or settings toggles.
+ */
+object CommaArHealthProbePolicy {
+    const val FAST_REPROBE_INTERVAL_MS = 5_000L
+    const val SLOW_REPROBE_INTERVAL_MS = 30_000L
+    const val FAST_REPROBE_MAX_ATTEMPTS = 6
+    const val HQ_STALL_TIMEOUT_MS = 8_000L
+    const val HQ_STALL_RECOVERY_COOLDOWN_MS = 8_000L
+
+    /**
+     * Returns the desired `/health` re-probe interval in milliseconds, or `null` when no periodic
+     * re-probe is needed (e.g., offroad, already HQ-connected with capabilities, or confirmed legacy
+     * non-multiStream bridge).
+     */
+    fun nextHealthReprobeIntervalMs(
+        commaOnroad: Boolean,
+        initialProbeSucceeded: Boolean,
+        capabilities: CommaArCapabilities,
+        hqConnected: Boolean,
+        consecutiveUnreadyProbes: Int,
+    ): Long? {
+        if (!commaOnroad) return null
+
+        val hqFullyReady = hqConnected && (capabilities.atlas4k || capabilities.hq4mp)
+        if (initialProbeSucceeded && hqFullyReady) return null
+
+        // Retry when initial /health failed, when HQ is still booting, or whenever a v1 multiStream
+        // bridge currently reports hq4mp=false/atlas4k=false (ar_streamd up before camerad connects).
+        val mayGainHqCapabilities = !initialProbeSucceeded ||
+            capabilities.multiStream ||
+            capabilities.hq4mp ||
+            capabilities.atlas4k
+        if (!mayGainHqCapabilities) return null
+
+        return if (consecutiveUnreadyProbes < FAST_REPROBE_MAX_ATTEMPTS) {
+            FAST_REPROBE_INTERVAL_MS
+        } else {
+            SLOW_REPROBE_INTERVAL_MS
+        }
+    }
+
+    /**
+     * Returns `true` when an actively subscribed 4K Atlas / 4MP HQ stream has delivered zero binary
+     * packets for at least [HQ_STALL_TIMEOUT_MS] while onroad (e.g. `camerad` restarted underneath an
+     * open `ar_streamd` WebSocket), and recovery cooldown has elapsed.
+     */
+    fun shouldRecoverStalledHqStream(
+        commaOnroad: Boolean,
+        hqStreamActive: Boolean,
+        lastHqPacketElapsedMs: Long,
+        hqSubscribedAtElapsedMs: Long,
+        lastRecoveryAttemptElapsedMs: Long,
+        nowElapsedMs: Long,
+    ): Boolean {
+        if (!commaOnroad || !hqStreamActive) return false
+        val baselineMs = maxOf(lastHqPacketElapsedMs, hqSubscribedAtElapsedMs)
+        if (baselineMs <= 0L) return false
+        if ((nowElapsedMs - baselineMs) < HQ_STALL_TIMEOUT_MS) return false
+        if (lastRecoveryAttemptElapsedMs > 0L &&
+            (nowElapsedMs - lastRecoveryAttemptElapsedMs) < HQ_STALL_RECOVERY_COOLDOWN_MS
+        ) {
+            return false
+        }
+        return true
+    }
+}

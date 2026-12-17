@@ -1725,4 +1725,175 @@ class CommaArProjectionTest {
         assertFalse(policy.shouldAbortActiveSegmentOnUnmount(activeSegmentOnSd = true, newlyResolvedOnSd = true))
         assertFalse(policy.shouldAbortActiveSegmentOnUnmount(activeSegmentOnSd = false, newlyResolvedOnSd = false))
     }
+
+    @Test
+    fun healthProbePolicyRecoversFromCameradStartupRaceInitialFailureAndHqStalls() {
+        val policy = com.openradar.core.engine.ar.CommaArHealthProbePolicy
+
+        // 1. Comma Four ar_streamd starts before camerad connects /tmp/camss_hq.sock:
+        //    /health returns multiStream=true, hq4mp=false, atlas4k=false, hq.connected=false.
+        //    OpenRadar MUST keep re-probing every 5 s while onroad instead of giving up permanently!
+        val bootingC4Caps = com.openradar.core.engine.ar.CommaArCapabilities(
+            multiStream = true,
+            hq4mp = false,
+            atlas4k = false,
+        )
+        assertEquals(
+            policy.FAST_REPROBE_INTERVAL_MS,
+            policy.nextHealthReprobeIntervalMs(
+                commaOnroad = true,
+                initialProbeSucceeded = true,
+                capabilities = bootingC4Caps,
+                hqConnected = false,
+                consecutiveUnreadyProbes = 0,
+            ),
+        )
+        assertEquals(
+            policy.FAST_REPROBE_INTERVAL_MS,
+            policy.nextHealthReprobeIntervalMs(
+                commaOnroad = true,
+                initialProbeSucceeded = true,
+                capabilities = bootingC4Caps,
+                hqConnected = false,
+                consecutiveUnreadyProbes = 5,
+            ),
+        )
+        // After 6 fast probes without HQ readiness, backs off gently to 30 s
+        assertEquals(
+            policy.SLOW_REPROBE_INTERVAL_MS,
+            policy.nextHealthReprobeIntervalMs(
+                commaOnroad = true,
+                initialProbeSucceeded = true,
+                capabilities = bootingC4Caps,
+                hqConnected = false,
+                consecutiveUnreadyProbes = 6,
+            ),
+        )
+
+        // 2. Transient initial /health failure (default empty capabilities) MUST also re-probe every 5 s
+        val emptyCaps = com.openradar.core.engine.ar.CommaArCapabilities()
+        assertEquals(
+            policy.FAST_REPROBE_INTERVAL_MS,
+            policy.nextHealthReprobeIntervalMs(
+                commaOnroad = true,
+                initialProbeSucceeded = false,
+                capabilities = emptyCaps,
+                hqConnected = false,
+                consecutiveUnreadyProbes = 0,
+            ),
+        )
+
+        // 3. Confirmed legacy non-multiStream bridge (initial probe succeeded, multiStream=false) does NOT spam /health
+        assertNull(
+            policy.nextHealthReprobeIntervalMs(
+                commaOnroad = true,
+                initialProbeSucceeded = true,
+                capabilities = emptyCaps,
+                hqConnected = false,
+                consecutiveUnreadyProbes = 0,
+            ),
+        )
+
+        // 4. Healthy connected 4K Atlas bridge does NOT need periodic /health polling
+        val readyAtlasCaps = com.openradar.core.engine.ar.CommaArCapabilities(
+            multiStream = true,
+            hq4mp = true,
+            atlas4k = true,
+        )
+        assertNull(
+            policy.nextHealthReprobeIntervalMs(
+                commaOnroad = true,
+                initialProbeSucceeded = true,
+                capabilities = readyAtlasCaps,
+                hqConnected = true,
+                consecutiveUnreadyProbes = 0,
+            ),
+        )
+
+        // 5. Offroad (parked) pauses periodic re-probing
+        assertNull(
+            policy.nextHealthReprobeIntervalMs(
+                commaOnroad = false,
+                initialProbeSucceeded = true,
+                capabilities = bootingC4Caps,
+                hqConnected = false,
+                consecutiveUnreadyProbes = 0,
+            ),
+        )
+
+        // 6. Active HQ/Atlas stream stall detection (e.g. camerad restarted under an open WebSocket)
+        assertFalse(
+            policy.shouldRecoverStalledHqStream(
+                commaOnroad = true,
+                hqStreamActive = true,
+                lastHqPacketElapsedMs = 10_000L,
+                hqSubscribedAtElapsedMs = 5_000L,
+                lastRecoveryAttemptElapsedMs = 0L,
+                nowElapsedMs = 17_999L,
+            ),
+        )
+        assertTrue(
+            policy.shouldRecoverStalledHqStream(
+                commaOnroad = true,
+                hqStreamActive = true,
+                lastHqPacketElapsedMs = 10_000L,
+                hqSubscribedAtElapsedMs = 5_000L,
+                lastRecoveryAttemptElapsedMs = 0L,
+                nowElapsedMs = 18_000L,
+            ),
+        )
+        // Respects recovery cooldown after attempting recovery
+        assertFalse(
+            policy.shouldRecoverStalledHqStream(
+                commaOnroad = true,
+                hqStreamActive = true,
+                lastHqPacketElapsedMs = 10_000L,
+                hqSubscribedAtElapsedMs = 5_000L,
+                lastRecoveryAttemptElapsedMs = 18_000L,
+                nowElapsedMs = 25_000L,
+            ),
+        )
+        assertTrue(
+            policy.shouldRecoverStalledHqStream(
+                commaOnroad = true,
+                hqStreamActive = true,
+                lastHqPacketElapsedMs = 10_000L,
+                hqSubscribedAtElapsedMs = 5_000L,
+                lastRecoveryAttemptElapsedMs = 18_000L,
+                nowElapsedMs = 26_000L,
+            ),
+        )
+        // Fresh subscription without any packet yet also triggers recovery after 8 s
+        assertTrue(
+            policy.shouldRecoverStalledHqStream(
+                commaOnroad = true,
+                hqStreamActive = true,
+                lastHqPacketElapsedMs = 0L,
+                hqSubscribedAtElapsedMs = 20_000L,
+                lastRecoveryAttemptElapsedMs = 0L,
+                nowElapsedMs = 28_000L,
+            ),
+        )
+        // Offroad or inactive HQ never triggers stall recovery
+        assertFalse(
+            policy.shouldRecoverStalledHqStream(
+                commaOnroad = false,
+                hqStreamActive = true,
+                lastHqPacketElapsedMs = 10_000L,
+                hqSubscribedAtElapsedMs = 5_000L,
+                lastRecoveryAttemptElapsedMs = 0L,
+                nowElapsedMs = 50_000L,
+            ),
+        )
+        assertFalse(
+            policy.shouldRecoverStalledHqStream(
+                commaOnroad = true,
+                hqStreamActive = false,
+                lastHqPacketElapsedMs = 10_000L,
+                hqSubscribedAtElapsedMs = 5_000L,
+                lastRecoveryAttemptElapsedMs = 0L,
+                nowElapsedMs = 50_000L,
+            ),
+        )
+    }
 }

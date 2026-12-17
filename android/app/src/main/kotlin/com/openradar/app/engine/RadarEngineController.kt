@@ -249,6 +249,7 @@ class RadarEngineController(private val appContext: Context) {
         onVisionSignBurstJob = ::handleHeadlessSignBurstJob,
         onAssistAck = ::handleBridgeAssistAck,
         onRawVideoPacket = dashcamRecorder::onVideoPacket,
+        onCapabilitiesUpdated = { scope.launch { refreshArModeAndLens() } },
     )
     private val arModeArbiter = ArModeArbiter()
     private val leadAssistLock = Any()
