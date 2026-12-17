@@ -2051,6 +2051,13 @@ class CommaArClient(
             format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(width * height, MIN_ATLAS_INPUT_BUFFER_BYTES))
             if (surface == null) {
                 format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+            } else {
+                // Comma Four Venus HEVC/H.264 streams encode BT.601 limited-range NV12 (Y=16..235)
+                // without explicit VUI color flags; declare range/standard/transfer so SurfaceTexture
+                // expands black floor 16->0 cleanly instead of lifting dark scenes into milky gray.
+                runCatching { format.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED) }
+                runCatching { format.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT601_NTSC) }
+                runCatching { format.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO) }
             }
             runCatching { format.setInteger(MediaFormat.KEY_PRIORITY, 0) }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {

@@ -1,12 +1,17 @@
 package com.openradar.app.ui.ar
 
 import android.graphics.Bitmap
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RectF
+import android.graphics.RenderEffect
 import android.graphics.SurfaceTexture
 import android.graphics.Typeface
+import android.os.Build
 import android.os.SystemClock
+import android.util.Log
 import android.view.Surface
 import android.view.TextureView
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -99,6 +104,8 @@ import com.openradar.core.engine.ar.ArSceneBuilder
 import com.openradar.core.engine.ar.ArScreenPoint
 import com.openradar.core.engine.ar.ArThreatMarker
 import com.openradar.core.engine.ar.ArViewport
+import com.openradar.core.engine.ar.ArVideoDisplayToneEngine
+import com.openradar.core.engine.ar.ArVideoDisplayToneParams
 import com.openradar.core.engine.ar.CommaArAtlasRect
 import com.openradar.core.engine.ar.CommaArConnectionStatus
 import com.openradar.core.engine.ar.CommaArLinkState
@@ -175,7 +182,13 @@ fun CommaArCameraSurface(
     val lastVisionSampleMs = remember { longArrayOf(0L) }
     val lastStrobeSampleMs = remember { longArrayOf(0L) }
     val lastSignOcrSampleMs = remember { longArrayOf(0L) }
+    val lastToneSampleMs = remember { longArrayOf(0L) }
+    val lastToneLogMs = remember { longArrayOf(0L) }
     val visionFrameSlot = remember { intArrayOf(0) }
+    val displayToneEngine = remember { ArVideoDisplayToneEngine() }
+    val toneArgbScratch = remember { IntArray(160 * 90) }
+    val appliedToneParams = remember { arrayOfNulls<ArVideoDisplayToneParams>(1) }
+    val lastToneCamera = remember { arrayOf("") }
     val density = LocalDensity.current.density
 
     var boundSurface by remember { mutableIntStateOf(0) }
@@ -210,6 +223,7 @@ fun CommaArCameraSurface(
     val latestVideoW by rememberUpdatedState(videoW)
     val latestVideoH by rememberUpdatedState(videoH)
     val latestAtlasPanel by rememberUpdatedState(atlasDisplayPanel)
+    val latestActiveCamera by rememberUpdatedState(arState.activeCamera)
 
     // Subtle breathing animation for floating 3D turn chevron & orbiting patrol aircraft rings.
     // Keep as State<Float> and read ONLY inside Canvas draw lambda so CommaArCameraSurface
@@ -292,26 +306,68 @@ fun CommaArCameraSurface(
                         }
 
                         override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
-                            if (!latestVisionEnabled) return
                             val now = SystemClock.elapsedRealtime()
-                            val thermal = latestThermalState
                             val curVideoW = latestVideoW
                             val curVideoH = latestVideoH
                             val curAtlasPanel = latestAtlasPanel
-                            // Dedicated ~10 FPS uniform 160x90 strobe feed (matches headless CommaArClient so
-                            // AR mode never interleaves 320x320 and 160x90 frames or aliases 2-4 Hz lightbars).
+                            val curCam = latestActiveCamera
+                            if (lastToneCamera[0] != curCam) {
+                                lastToneCamera[0] = curCam
+                                displayToneEngine.reset()
+                                appliedToneParams[0] = null
+                                lastToneSampleMs[0] = 0L
+                            }
+
+                            // Dedicated ~10 FPS uniform 160x90 strobe feed + ~4 Hz adaptive GPU display tone probe
+                            // share a single tiny 160x90 readback whenever both are due on the same tick.
                             val strobeSampler = latestStrobeSampler
-                            if (strobeSampler != null &&
+                            val needStrobe = latestVisionEnabled &&
+                                strobeSampler != null &&
                                 latestEmergencyLightsEnabled &&
-                                now - lastStrobeSampleMs[0] >= 100L
-                            ) {
-                                lastStrobeSampleMs[0] = now
-                                val sBmp = captureSurfaceBitmap(this@apply, 160, 90, curVideoH, curAtlasPanel)
-                                if (sBmp != null) {
-                                    strobeSampler(sBmp)
-                                    if (!sBmp.isRecycled) sBmp.recycle()
+                                (now - lastStrobeSampleMs[0]) >= 100L
+                            val needTone = (now - lastToneSampleMs[0]) >= 250L
+                            if (needStrobe || needTone) {
+                                val smallBmp = captureSurfaceBitmap(this@apply, 160, 90, curVideoH, curAtlasPanel)
+                                if (smallBmp != null) {
+                                    if (needTone) {
+                                        lastToneSampleMs[0] = now
+                                        val sw = smallBmp.width
+                                        val sh = smallBmp.height
+                                        if (sw > 0 && sh > 0 && sw * sh <= toneArgbScratch.size) {
+                                            smallBmp.getPixels(toneArgbScratch, 0, sw, 0, 0, sw, sh)
+                                            val tone = displayToneEngine.updateFromArgb(toneArgbScratch, sw, sh)
+                                            if (tone.differsMateriallyFrom(appliedToneParams[0])) {
+                                                appliedToneParams[0] = tone
+                                                val cf = ColorMatrixColorFilter(ColorMatrix(tone.toColorMatrixArray()))
+                                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                                    this@apply.setRenderEffect(RenderEffect.createColorFilterEffect(cf))
+                                                } else {
+                                                    val filterPaint = Paint().apply { colorFilter = cf }
+                                                    this@apply.setLayerPaint(filterPaint)
+                                                    this@apply.invalidate()
+                                                }
+                                            }
+                                            if (lastToneLogMs[0] == 0L || (now - lastToneLogMs[0]) >= 15_000L) {
+                                                lastToneLogMs[0] = now
+                                                Log.i(
+                                                    "ArDisplayTone",
+                                                    "cam=$curCam in=(p5=${tone.inP5},p50=${tone.inP50},p95=${tone.inP95}) " +
+                                                        "b=${"%.1f".format(tone.blackCut)} g=${"%.2f".format(tone.gain)} " +
+                                                        "sat=${"%.2f".format(tone.saturation)} day=${"%.2f".format(tone.dayFactor)}",
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (needStrobe) {
+                                        lastStrobeSampleMs[0] = now
+                                        strobeSampler?.invoke(smallBmp)
+                                    }
+                                    if (!smallBmp.isRecycled) smallBmp.recycle()
                                 }
                             }
+
+                            if (!latestVisionEnabled) return
+                            val thermal = latestThermalState
                             val sampler = latestVisionSampler
                             if (sampler != null && now - lastVisionSampleMs[0] >= thermal.targetVisionIntervalMs) {
                                 lastVisionSampleMs[0] = now
@@ -471,12 +527,12 @@ fun CommaArCameraSurface(
             val arrowWavePhase = arrowWavePhaseState.value
             val scaleFactor = (size.width / 600f).safeCoerceIn(0.68f, 1.35f)
 
-            // Subtle top & bottom vignette for high-contrast HUD legibility in bright sun
+            // Subtle top-bar vignette strictly behind the status pill row so the sky stays bright & clear
             drawRect(
                 brush = Brush.verticalGradient(
-                    colors = listOf(Color(0x99030711), Color.Transparent),
+                    colors = listOf(Color(0x4D030711), Color.Transparent),
                     startY = 0f,
-                    endY = size.height * 0.18f,
+                    endY = size.height * 0.12f,
                 ),
             )
 
