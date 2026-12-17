@@ -173,6 +173,11 @@ class MultiEntityTracker {
         var prevBearingRad: Double = 0.0,
         var bearingRateRadPerSec: Double = 0.0,
         var roadLatUpdates: Int = 0,
+        var latSignStreak: Int = 0,
+        var latMoveOriginM: Double = 0.0,
+        var prevWorldX: Double = 0.0,
+        var longSignStreak: Int = 0,
+        var longMoveOriginWorldX: Double = 0.0,
     ) {
         // 4x4 symmetric covariance P stored row-major: [x, y, vx, vy]
         val p = doubleArrayOf(
@@ -186,10 +191,16 @@ class MultiEntityTracker {
             if (dtSec <= 0.0) return
             x += vx * dtSec
             y += vy * dtSec
-            // Gentle velocity damping when coasting without measurement prevents runaway arrows
+            // Velocity damping when coasting without measurement prevents runaway arrows & drifting boxes
             if (missedFrames > 0) {
-                vx *= 0.90
-                vy *= 0.85
+                if (radarAnchored) {
+                    vx *= 0.90
+                    vy *= 0.85
+                } else {
+                    vx *= 0.65
+                    vy *= 0.55
+                    roadLatVelMps *= 0.55
+                }
             }
 
             // P = F P F^T + Q  (block-diagonal for x/vx and y/vy)
@@ -274,6 +285,7 @@ class MultiEntityTracker {
     private var lastUpdateMs = 0L
     private var lastCameraFovScale = 0.0
     private var slopeScaleFactor = 1.0
+    private var egoOdomM = 0.0
     private var lastAlertTrackId = -1
     private var lastAlertKind = PathIntersectKind.NONE
     private var lastAlertAtMs = 0L
@@ -285,6 +297,7 @@ class MultiEntityTracker {
         lastUpdateMs = 0L
         lastCameraFovScale = 0.0
         slopeScaleFactor = 1.0
+        egoOdomM = 0.0
         lastAlertTrackId = -1
         lastAlertKind = PathIntersectKind.NONE
         lastAlertAtMs = 0L
@@ -349,6 +362,10 @@ class MultiEntityTracker {
                 abs(telemetry.steerDeg) >= EGO_LANE_CHANGE_STEER_DEG
             )
         val safeVEgo = vEgoMps.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+        egoOdomM += safeVEgo * dtSec
+        // Ignore modelV2 lane-path curvature while ego is stopped (prevents parking-lot path wobble
+        // from injecting phantom Frenet lateral velocity onto parked vehicles).
+        val effectiveEgoPathPts = if (safeVEgo >= 1.5) egoPathPts else emptyList()
 
         // 1. Predict all existing tracks forward by dtSec
         for (tr in tracks) {
@@ -356,8 +373,13 @@ class MultiEntityTracker {
         }
 
         // 2. Lift raw 2D detections into calibrated 3D car-frame measurements (anchored to native 32-track radar + leads)
+        //    Skip boxes sliced by a non-full ROI crop boundary (e.g. HORIZON_ZOOM left/right/bottom edges) so
+        //    straddling vehicles update solely from unclipped FULL frames instead of bouncing full-box <-> half-box!
         val projected = ArrayList<ProjectedObservation>(observations.size)
         for (obs in observations) {
+            if (!activeRoi.isFullFrame && activeRoi.isBoxClippedByCropEdge(obs.x1, obs.y1, obs.x2, obs.y2)) {
+                continue
+            }
             projectObservation3d(
                 obs = obs,
                 camera = camera,
@@ -484,7 +506,7 @@ class MultiEntityTracker {
                 tr.y2 = tr.y2 * 0.35f + po.raw.y2 * 0.65f
             }
 
-            updateTrackFrenetKinematics(tr, po.xFwdM, po.yRightM, egoPathPts, nowMs)
+            updateTrackFrenetKinematics(tr, tr.x, tr.y, effectiveEgoPathPts, nowMs)
             tr.ageFrames++
             tr.missedFrames = 0
             tr.lastSeenMs = nowMs
@@ -496,8 +518,9 @@ class MultiEntityTracker {
             val po = projected[oi]
             val initVx = po.radarVxRelMps?.takeIf { it.isFinite() } ?: 0.0
             val initVy = po.radarVyRightMps?.takeIf { it.isFinite() } ?: 0.0
-            val initRoadLat = po.yRightM - sampleEgoPathY(egoPathPts, po.xFwdM)
+            val initRoadLat = po.yRightM - sampleEgoPathY(effectiveEgoPathPts, po.xFwdM)
             val initBearing = initRoadLat / po.xFwdM.coerceAtLeast(2.0)
+            val initWorldX = egoOdomM + po.xFwdM
             val newId = nextTrackId++
             matchedTrackIds.add(newId)
             tracks.add(
@@ -523,6 +546,9 @@ class MultiEntityTracker {
                     outerRoadLatM = initRoadLat,
                     prevRoadLatM = initRoadLat,
                     prevBearingRad = initBearing,
+                    latMoveOriginM = initRoadLat,
+                    prevWorldX = initWorldX,
+                    longMoveOriginWorldX = initWorldX,
                 ),
             )
         }
@@ -602,14 +628,15 @@ class MultiEntityTracker {
                         else -> 0.78f
                     }
                     tr.conf = max(tr.conf, rdrConf)
-                    updateTrackFrenetKinematics(tr, trk.dRel, yRight, egoPathPts, nowMs)
+                    updateTrackFrenetKinematics(tr, tr.x, tr.y, effectiveEgoPathPts, nowMs)
                     tr.ageFrames++
                     tr.missedFrames = 0
                     tr.lastSeenMs = nowMs
                 } else {
                     if (rId != null) claimedRadarTrackIds.add(rId)
-                    val initRoadLat = yRight - sampleEgoPathY(egoPathPts, trk.dRel)
+                    val initRoadLat = yRight - sampleEgoPathY(effectiveEgoPathPts, trk.dRel)
                     val initBearing = initRoadLat / trk.dRel.coerceAtLeast(2.0)
+                    val initWorldX = egoOdomM + trk.dRel
                     val newId = nextTrackId++
                     matchedTrackIds.add(newId)
                     val rdrConf = when {
@@ -640,6 +667,9 @@ class MultiEntityTracker {
                             outerRoadLatM = initRoadLat,
                             prevRoadLatM = initRoadLat,
                             prevBearingRad = initBearing,
+                            latMoveOriginM = initRoadLat,
+                            prevWorldX = initWorldX,
+                            longMoveOriginWorldX = initWorldX,
                         ),
                     )
                 }
@@ -690,14 +720,15 @@ class MultiEntityTracker {
                         if (obj.vRel.isFinite() && abs(obj.vRel) > 0.05) {
                             tr.fuseRadarVelocity(obj.vRel)
                         }
-                        updateTrackFrenetKinematics(tr, obj.dRel, yRight, egoPathPts, nowMs)
+                        updateTrackFrenetKinematics(tr, tr.x, tr.y, effectiveEgoPathPts, nowMs)
                         tr.ageFrames++
                         tr.missedFrames = 0
                         tr.lastSeenMs = nowMs
                     }
                 } else {
-                    val initRoadLat = yRight - sampleEgoPathY(egoPathPts, obj.dRel)
+                    val initRoadLat = yRight - sampleEgoPathY(effectiveEgoPathPts, obj.dRel)
                     val initBearing = initRoadLat / obj.dRel.coerceAtLeast(2.0)
+                    val initWorldX = egoOdomM + obj.dRel
                     val newId = nextTrackId++
                     matchedTrackIds.add(newId)
                     tracks.add(
@@ -719,6 +750,9 @@ class MultiEntityTracker {
                             outerRoadLatM = initRoadLat,
                             prevRoadLatM = initRoadLat,
                             prevBearingRad = initBearing,
+                            latMoveOriginM = initRoadLat,
+                            prevWorldX = initWorldX,
+                            longMoveOriginWorldX = initWorldX,
                         ),
                     )
                 }
@@ -737,9 +771,7 @@ class MultiEntityTracker {
                     // Mando radar covers the full forward FOV every update (independent of camera zoom ROI)
                     tr.missedFrames++
                 } else {
-                    val cx = (tr.x1 + tr.x2) * 0.5f
-                    val cy = (tr.y1 + tr.y2) * 0.5f
-                    if (activeRoi.coversPoint(cx, cy)) {
+                    if (activeRoi.coversBox(tr.x1, tr.y1, tr.x2, tr.y2)) {
                         tr.missedFrames++
                     }
                 }
@@ -865,12 +897,8 @@ class MultiEntityTracker {
                 )
             val predictedPath = if (confirmed || tr.radarAnchored) {
                 buildPredictedWorldPath(
-                    x0 = tr.x,
-                    y0 = tr.y,
-                    vxRel = tr.vx,
-                    aRel = if (tr.radarAnchored) tr.radarARelMps2 else 0.0,
-                    vyRoad = tr.roadLatVelMps,
-                    egoPathPts = egoPathPts,
+                    tr = tr,
+                    egoPathPts = effectiveEgoPathPts,
                     vEgoMps = safeVEgo,
                     camHeightM = camHeightM,
                 )
@@ -986,25 +1014,104 @@ class MultiEntityTracker {
 
     private fun updateTrackFrenetKinematics(
         tr: TrackState,
-        measXFwdM: Double,
-        measYRightM: Double,
+        filteredXFwdM: Double,
+        filteredYRightM: Double,
         egoPathPts: List<Pair<Double, Double>>,
         nowMs: Long,
     ) {
         // Update Frenet road-following lateral offset/velocity & depth-independent angular bearing rate
-        // (eliminates curve-induced phantom vy AND depth-settling fake cut-ins on newly spotted side-lane cars!)
-        val curRoadLat = measYRightM - sampleEgoPathY(egoPathPts, measXFwdM)
-        val curBearing = curRoadLat / measXFwdM.coerceAtLeast(2.0)
+        // from Kalman-filtered (tr.x, tr.y) so single-frame monocular depth jitter cannot whip lateral arrows!
+        val curRoadLat = filteredYRightM - sampleEgoPathY(egoPathPts, filteredXFwdM)
+        val curBearing = curRoadLat / filteredXFwdM.coerceAtLeast(2.0)
+        val curWorldX = egoOdomM + filteredXFwdM
         val obsDtSec = ((nowMs - tr.lastSeenMs).coerceIn(80L, 1_500L)) / 1000.0
         val instRoadVy = ((curRoadLat - tr.prevRoadLatM) / obsDtSec).coerceIn(-12.0, 12.0)
         val instBetaRate = ((curBearing - tr.prevBearingRad) / obsDtSec).coerceIn(-2.0, 2.0)
+        val instWorldVx = ((curWorldX - tr.prevWorldX) / obsDtSec).coerceIn(-38.0, 38.0)
+
+        val alpha = if (tr.radarAnchored) 0.45 else 0.35
         if (tr.roadLatUpdates == 0) {
             tr.roadLatVelMps = instRoadVy
             tr.bearingRateRadPerSec = instBetaRate
         } else {
-            tr.roadLatVelMps = tr.roadLatVelMps * 0.55 + instRoadVy * 0.45
-            tr.bearingRateRadPerSec = tr.bearingRateRadPerSec * 0.55 + instBetaRate * 0.45
+            tr.roadLatVelMps = tr.roadLatVelMps * (1.0 - alpha) + instRoadVy * alpha
+            tr.bearingRateRadPerSec = tr.bearingRateRadPerSec * (1.0 - alpha) + instBetaRate * alpha
         }
+
+        // Track sustained lateral directional run & origin (immediately breaks sign-flipping jitter on parked targets)
+        val latNoiseFloor = if (tr.radarAnchored) {
+            0.45
+        } else {
+            (0.65 + 0.022 * filteredXFwdM).coerceIn(0.65, 2.2)
+        }
+        val latStepSign = when {
+            instRoadVy >= latNoiseFloor * 0.65 -> 1
+            instRoadVy <= -latNoiseFloor * 0.65 -> -1
+            else -> 0
+        }
+        when {
+            latStepSign == 0 -> {
+                if (abs(tr.roadLatVelMps) < latNoiseFloor) {
+                    tr.latSignStreak = 0
+                    tr.latMoveOriginM = curRoadLat
+                }
+            }
+            latStepSign > 0 -> {
+                if (tr.latSignStreak >= 0) {
+                    if (tr.latSignStreak == 0) tr.latMoveOriginM = tr.prevRoadLatM
+                    tr.latSignStreak = (tr.latSignStreak + 1).coerceAtMost(20)
+                } else {
+                    tr.latSignStreak = 1
+                    tr.latMoveOriginM = tr.prevRoadLatM
+                }
+            }
+            else -> {
+                if (tr.latSignStreak <= 0) {
+                    if (tr.latSignStreak == 0) tr.latMoveOriginM = tr.prevRoadLatM
+                    tr.latSignStreak = (tr.latSignStreak - 1).coerceAtLeast(-20)
+                } else {
+                    tr.latSignStreak = -1
+                    tr.latMoveOriginM = tr.prevRoadLatM
+                }
+            }
+        }
+
+        // Track sustained world-frame longitudinal run & origin (suppresses depth jitter when ego is stopped)
+        val longNoiseFloor = if (tr.radarAnchored) {
+            0.85
+        } else {
+            (1.25 + 0.042 * filteredXFwdM).coerceIn(1.25, 3.4)
+        }
+        val longStepSign = when {
+            instWorldVx >= longNoiseFloor * 0.65 -> 1
+            instWorldVx <= -longNoiseFloor * 0.65 -> -1
+            else -> 0
+        }
+        when {
+            longStepSign == 0 -> {
+                tr.longSignStreak = 0
+                tr.longMoveOriginWorldX = curWorldX
+            }
+            longStepSign > 0 -> {
+                if (tr.longSignStreak >= 0) {
+                    if (tr.longSignStreak == 0) tr.longMoveOriginWorldX = tr.prevWorldX
+                    tr.longSignStreak = (tr.longSignStreak + 1).coerceAtMost(20)
+                } else {
+                    tr.longSignStreak = 1
+                    tr.longMoveOriginWorldX = tr.prevWorldX
+                }
+            }
+            else -> {
+                if (tr.longSignStreak <= 0) {
+                    if (tr.longSignStreak == 0) tr.longMoveOriginWorldX = tr.prevWorldX
+                    tr.longSignStreak = (tr.longSignStreak - 1).coerceAtLeast(-20)
+                } else {
+                    tr.longSignStreak = -1
+                    tr.longMoveOriginWorldX = tr.prevWorldX
+                }
+            }
+        }
+
         // Track outer lateral watermark on the same side of ego path to verify genuine net inward travel
         val sameSide = (curRoadLat >= 0.0 && tr.outerRoadLatM >= 0.0) || (curRoadLat <= 0.0 && tr.outerRoadLatM <= 0.0)
         if (!sameSide || abs(curRoadLat) > abs(tr.outerRoadLatM)) {
@@ -1012,6 +1119,7 @@ class MultiEntityTracker {
         }
         tr.prevRoadLatM = curRoadLat
         tr.prevBearingRad = curBearing
+        tr.prevWorldX = curWorldX
         tr.roadLatUpdates++
     }
 
@@ -1256,39 +1364,85 @@ class MultiEntityTracker {
     }
 
     private fun buildPredictedWorldPath(
-        x0: Double,
-        y0: Double,
-        vxRel: Double,
-        aRel: Double,
-        vyRoad: Double,
+        tr: TrackState,
         egoPathPts: List<Pair<Double, Double>>,
         vEgoMps: Double,
         camHeightM: Double,
     ): List<CarFramePoint> {
-        val vWorldX = vEgoMps + vxRel
-        val vWorldY = vyRoad
-        val worldSpeed = hypot(vWorldX, vWorldY)
-        // Stationary objects (parked cars/stopped traffic) get a compact ground anchor rather than noise tail
+        val x0 = tr.x
+        val y0 = tr.y
+        val dLat0 = y0 - sampleEgoPathY(egoPathPts, x0)
+
+        // 1. Gate lateral velocity for path plotting against monocular bounding-box & depth jitter:
+        //    Requires sustained same-direction lateral motion + real physical travel + consistent
+        //    angular bearing rate (eliminates stationary targets bouncing left/right arrows!).
+        val latFloor = if (tr.radarAnchored) {
+            0.50
+        } else {
+            (0.75 + 0.025 * x0).coerceIn(0.75, 2.4)
+        }
+        val minLatStreak = if (tr.radarAnchored) 2 else 3
+        val minLatDispM = if (tr.radarAnchored) {
+            0.35
+        } else {
+            max(0.55, 0.028 * x0).coerceAtMost(1.8)
+        }
+        val runLatDispM = abs(dLat0 - tr.latMoveOriginM)
+        val vyRaw = tr.roadLatVelMps
+        val bearingVyMps = x0 * tr.bearingRateRadPerSec
+        val bearingConsistent = tr.radarAnchored ||
+            abs(tr.vx) >= 3.0 ||
+            (vyRaw * bearingVyMps > 0.0 && abs(bearingVyMps) >= latFloor * 0.50)
+        val allowLateralPlot = (tr.missedFrames == 0 || tr.radarAnchored) &&
+            abs(vyRaw) >= latFloor &&
+            abs(tr.latSignStreak) >= minLatStreak &&
+            runLatDispM >= minLatDispM &&
+            bearingConsistent
+        val plotVy = if (allowLateralPlot) vyRaw.coerceIn(-10.0, 10.0) else 0.0
+
+        // 2. Gate longitudinal world velocity against monocular depth jitter when ego is stopped/crawling
+        val rawVWorldX = vEgoMps + tr.vx
+        val plotVWorldX = when {
+            tr.radarAnchored -> if (abs(rawVWorldX) >= 1.2) rawVWorldX else 0.0
+            vEgoMps >= 3.0 -> if (abs(rawVWorldX) >= 1.2) rawVWorldX else 0.0
+            else -> {
+                val longFloor = (1.35 + 0.045 * x0).coerceIn(1.35, 3.6)
+                val runLongDispM = abs((egoOdomM + x0) - tr.longMoveOriginWorldX)
+                val minLongDispM = max(1.2, 0.05 * x0).coerceAtMost(3.5)
+                if (tr.missedFrames == 0 &&
+                    abs(rawVWorldX) >= longFloor &&
+                    abs(tr.longSignStreak) >= 3 &&
+                    runLongDispM >= minLongDispM
+                ) {
+                    rawVWorldX
+                } else {
+                    0.0
+                }
+            }
+        }
+
+        val worldSpeed = hypot(plotVWorldX, plotVy)
+        // Stationary objects (parked cars/stopped traffic) return a single ground anchor point so
+        // radar-only boxes stay anchored while ZERO misleading arrows or lateral jitter tails render.
         if (worldSpeed < 1.2) {
             return listOf(
                 CarFramePoint(xFwd = x0.coerceAtLeast(2.0), yRight = y0, zDown = camHeightM),
-                CarFramePoint(xFwd = (x0 + 1.2).coerceAtLeast(2.5), yRight = y0, zDown = camHeightM),
             )
         }
+        val aRel = if (tr.radarAnchored) tr.radarARelMps2 else 0.0
         val effAccel = if (aRel.isFinite() && abs(aRel) >= 0.4) aRel.coerceIn(-6.5, 2.5) else 0.0
-        val dLat0 = y0 - sampleEgoPathY(egoPathPts, x0)
         val pts = ArrayList<CarFramePoint>(PATH_STEPS + 1)
         for (step in 0..PATH_STEPS) {
             val t = step * PATH_STEP_SEC
-            val dispX = if (vWorldX > 0.0 && effAccel < 0.0) {
-                val tStop = (-vWorldX / effAccel).coerceAtLeast(0.0)
+            val dispX = if (plotVWorldX > 0.0 && effAccel < 0.0) {
+                val tStop = (-plotVWorldX / effAccel).coerceAtLeast(0.0)
                 val tEff = min(t, tStop)
-                vWorldX * tEff + 0.5 * effAccel * tEff * tEff
+                plotVWorldX * tEff + 0.5 * effAccel * tEff * tEff
             } else {
-                vWorldX * t + 0.5 * effAccel * t * t
+                plotVWorldX * t + 0.5 * effAccel * t * t
             }
             val px = x0 + dispX
-            val py = sampleEgoPathY(egoPathPts, px) + dLat0 + vyRoad * t
+            val py = sampleEgoPathY(egoPathPts, px) + dLat0 + plotVy * t
             if (px < 1.8) break
             if (px > 130.0) break
             pts.add(CarFramePoint(xFwd = px, yRight = py, zDown = camHeightM))

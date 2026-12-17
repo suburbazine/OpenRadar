@@ -747,4 +747,103 @@ class MultiEntityTrackerTest {
         assertEquals(TrackedEntityKind.CAR, kept.kind)
         assertTrue(kept.radarAnchored)
     }
+
+    @Test
+    fun parkedVehicleStraddlingHorizonZoomAndJitterNeverBouncesLateralPlotArrows() {
+        val settings = CommaArSettings()
+        val tracker = MultiEntityTracker()
+
+        // 1. Stationary SUV straddling HORIZON_ZOOM right edge (x = 0.70..0.82) at vEgo = 0 with wobbling parking-lot path
+        val fullSuv = RawEntityObservation(
+            kind = TrackedEntityKind.CAR,
+            conf = 0.72f,
+            x1 = 0.70f,
+            y1 = 0.46f,
+            x2 = 0.82f,
+            y2 = 0.57f,
+        )
+        // Clipped HORIZON_ZOOM half-box truncated flush at x = 0.78 (exact live failure pattern from parking lot!)
+        val clippedZoomSuv = RawEntityObservation(
+            kind = TrackedEntityKind.CAR,
+            conf = 0.66f,
+            x1 = 0.70f,
+            y1 = 0.46f,
+            x2 = 0.779f,
+            y2 = 0.57f,
+        )
+        assertTrue("Clipped zoom box must be flagged by VisionRoi", VisionRoi.HORIZON_ZOOM.isBoxClippedByCropEdge(clippedZoomSuv.x1, clippedZoomSuv.y1, clippedZoomSuv.x2, clippedZoomSuv.y2))
+        assertFalse("Straddling SUV must not be counted as missed on HORIZON_ZOOM pass", VisionRoi.HORIZON_ZOOM.coversBox(fullSuv.x1, fullSuv.y1, fullSuv.x2, fullSuv.y2))
+
+        for (frame in 0..11) {
+            val isZoom = (frame % 2) == 1
+            val roi = if (isZoom) VisionRoi.HORIZON_ZOOM else VisionRoi.FULL
+            // Inject small +/- 1.5% box jitter on FULL frames AND oscillating parking-lot modelV2 path
+            val jitter = if ((frame / 2) % 2 == 0) 0.005f else -0.005f
+            val obs = if (isZoom) {
+                listOf(clippedZoomSuv)
+            } else {
+                listOf(fullSuv.copy(x1 = fullSuv.x1 + jitter, x2 = fullSuv.x2 + jitter, y2 = fullSuv.y2 + jitter * 0.5f))
+            }
+            val wobbleSign = if (frame % 2 == 0) 1.0 else -1.0
+            val wobblingLotPath = (0..10).map { idx ->
+                val px = idx * 4.0
+                listOf(px, wobbleSign * 0.004 * px * px, camHeightM)
+            }
+            val telem = CommaArTelemetry(
+                camWidth = camWidth,
+                camHeight = camHeight,
+                focalPx = 567.0,
+                camHeightM = camHeightM,
+                vEgoMps = 0.0,
+                path = wobblingLotPath,
+            )
+            val snap = tracker.update(
+                observations = obs,
+                camera = camera,
+                telemetry = telem,
+                vEgoMps = 0.0,
+                settings = settings,
+                activeRoi = roi,
+                nowMs = 1_000L + frame * 220L,
+            )
+            assertEquals("Parked SUV must remain a single stable track across FULL/ZOOM passes (frame $frame)", 1, snap.entities.size)
+            val ent = snap.entities.single()
+            if (ent.confirmed) {
+                assertEquals(
+                    "Stationary parked SUV must collapse to a single ground anchor (no bouncing lateral arrow) on frame $frame",
+                    1,
+                    ent.predictedPathCarFrame.size,
+                )
+            }
+        }
+
+        // 2. Real perpendicular cross-traffic driving across parking lot at vEgo = 0 MUST still plot a crisp lateral arrow!
+        val crossTracker = MultiEntityTracker()
+        val staticTelem = CommaArTelemetry(camWidth = camWidth, camHeight = camHeight, focalPx = 567.0, camHeightM = camHeightM)
+        var lastCrossSnap = crossTracker.update(emptyList(), camera, staticTelem, 0.0, settings, nowMs = 10_000L)
+        for (frame in 0..6) {
+            val tSec = frame * 0.22
+            val obs = listOf(synthObs(TrackedEntityKind.CAR, xFwdM = 20.0, yRightM = 6.5 - 4.2 * tSec))
+            lastCrossSnap = crossTracker.update(obs, camera, staticTelem, vEgoMps = 0.0, settings = settings, nowMs = 10_000L + frame * 220L)
+        }
+        val mover = lastCrossSnap.entities.single()
+        assertTrue("Genuinely moving cross-traffic car at vEgo=0 must plot a multi-point trajectory", mover.predictedPathCarFrame.size >= 5)
+        assertTrue(
+            "Cross-traffic arrow must point steadily to the left (endY < startY - 2.0m)",
+            mover.predictedPathCarFrame.last().yRight < mover.predictedPathCarFrame.first().yRight - 2.0,
+        )
+
+        // 3. Highway adjacent-lane car pacing straight with small lateral box jitter must draw a dead-straight arrow!
+        val hwyTracker = MultiEntityTracker()
+        var hwySnap = hwyTracker.update(emptyList(), camera, staticTelem, 28.0, settings, nowMs = 20_000L)
+        for (frame in 0..7) {
+            val latJitter = if (frame % 2 == 0) 0.22 else -0.22
+            val obs = listOf(synthObs(TrackedEntityKind.CAR, xFwdM = 24.0, yRightM = 3.6 + latJitter))
+            hwySnap = hwyTracker.update(obs, camera, staticTelem, vEgoMps = 28.0, settings = settings, nowMs = 20_000L + frame * 220L)
+        }
+        val pacer = hwySnap.entities.single()
+        assertTrue("Pacing highway vehicle must plot a full forward trajectory", pacer.predictedPathCarFrame.size >= 5)
+        val lateralDrift = kotlin.math.abs(pacer.predictedPathCarFrame.last().yRight - pacer.predictedPathCarFrame.first().yRight)
+        assertTrue("Pacing highway vehicle must have zero lateral arrow wag (drift=$lateralDrift m)", lateralDrift < 0.05)
+    }
 }

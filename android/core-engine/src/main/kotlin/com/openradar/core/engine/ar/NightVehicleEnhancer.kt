@@ -45,6 +45,45 @@ data class VisionRoi(
             cy in (y0 + edgeMargin)..(y1 - edgeMargin)
     }
 
+    /**
+     * Returns true when a full-frame normalized bounding box is clipped against the left, right,
+     * or bottom crop boundary of a non-full ROI (such as [HORIZON_ZOOM]). Clipped zoom boxes have
+     * a shifted centroid, shrunk width, and/or truncated tire bottom that cause alternating
+     * full-box vs half-box depth and lateral-velocity oscillation when fused with [FULL] frames.
+     */
+    fun isBoxClippedByCropEdge(
+        bx1: Float,
+        by1: Float,
+        bx2: Float,
+        by2: Float,
+        edgeMargin: Float = 0.012f,
+    ): Boolean {
+        if (isFullFrame) return false
+        return bx1 <= (x0 + edgeMargin) ||
+            bx2 >= (x1 - edgeMargin) ||
+            by2 >= (y1 - edgeMargin)
+    }
+
+    /**
+     * Returns true when a full-frame normalized box lies comfortably inside this ROI without
+     * straddling its left, right, or bottom crop boundaries (used so straddling tracks coast
+     * cleanly across [HORIZON_ZOOM] passes without accumulating false misses).
+     */
+    fun coversBox(
+        bx1: Float,
+        by1: Float,
+        bx2: Float,
+        by2: Float,
+        edgeMargin: Float = 0.020f,
+    ): Boolean {
+        if (isFullFrame) return true
+        val cy = (by1 + by2) * 0.5f
+        return bx1 >= (x0 + edgeMargin) &&
+            bx2 <= (x1 - edgeMargin) &&
+            by2 <= (y1 - edgeMargin) &&
+            cy >= (y0 + edgeMargin)
+    }
+
     companion object {
         val FULL = VisionRoi(0f, 0f, 1f, 1f)
 
