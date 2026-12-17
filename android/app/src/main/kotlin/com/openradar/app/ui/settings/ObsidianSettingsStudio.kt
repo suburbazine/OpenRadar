@@ -1274,7 +1274,7 @@ private fun RadarDetectorsPane(
 
         ObsidianToggleRow(
             title = "Sync Mute to Physical Detector Speaker",
-            subtitle = "Sends BLE mute to Uniden speaker when BSD, Vision, Signal K, or GPS filters silence all active bogeys",
+            subtitle = "Sends BLE mute to Uniden speaker when Auto-Mute/Auto-Duck, BSD, Vision, Signal K, or GPS filters silence alerts",
             checked = det.syncHardwareMuteOnFilter,
             accent = Obsidian.Cyan,
         ) { on -> controller.updateSettings { it.copy(detector = it.detector.copy(syncHardwareMuteOnFilter = on)) } }

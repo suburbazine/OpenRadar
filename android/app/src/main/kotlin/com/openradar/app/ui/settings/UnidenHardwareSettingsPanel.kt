@@ -195,6 +195,18 @@ fun UnidenHardwareSettingsPanel(
                 }
             }
 
+            hw.valueOf(UnidenSettingIdx.AUTO_MUTE_VOL)?.let { amVolVal ->
+                val def = UnidenSettingsSchema.BY_WRITE_INDEX[UnidenSettingIdx.AUTO_MUTE_VOL]!!
+                UnidenStepperRow(
+                    def = def,
+                    currentValue = amVolVal,
+                    metric = metric,
+                    isR4 = isR4,
+                    accent = Obsidian.Amber,
+                    onWrite = { v -> controller.writeDetectorHardwareSetting(def.writeIndex, v) },
+                )
+            }
+
             hw.valueOf(UnidenSettingIdx.REAR_K_MUTE)?.let { rkVal ->
                 ObsidianToggleRow(
                     title = "Hardware Rear K Mute",
@@ -399,7 +411,7 @@ private fun UnidenStepperRow(
             Column(modifier = Modifier.weight(1f)) {
                 Text(def.title, color = Obsidian.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 if (def.subtitle.isNotBlank()) {
-                    Text(def.subtitle, color = Obsidian.TextSecondary, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(def.subtitle, color = Obsidian.TextSecondary, fontSize = 10.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
             }
             OutlinedButton(

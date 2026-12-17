@@ -96,10 +96,14 @@ class SmartRadarFilterEngineTest {
         val d1 = engine.evaluate(listOf(stalkerKa), duckCfg, ctxNearPolice, nowMs = 5_500L)
         assertFalse(d1.bogeys.single().muted)
         assertEquals("Prioritized 34.7 GHz Ka must auto-duck after delay even near Waze police", 0.30f, d1.bogeys.single().duckGain, 0.001f)
+        assertTrue("Physical detector speaker mute should sync when Ka enters Auto-Duck", d1.shouldMuteHardwareSpeaker)
+        assertFalse(d1.shouldUnmuteHardwareSpeaker)
         assertTrue("Ka must NEVER be GPS/BSD locked out", store.activeLockouts().isEmpty())
 
         val dBreakout = engine.evaluate(listOf(stalkerKa.copy(signalStrength = 7)), duckCfg, ctxNearPolice, nowMs = 6_000L)
         assertEquals("Ka climbing above maxStrength must break out to full volume", 1.0f, dBreakout.bogeys.single().duckGain, 0.001f)
+        assertFalse(dBreakout.shouldMuteHardwareSpeaker)
+        assertTrue("Physical detector speaker should unmute cleanly on Ka strong-signal breakout", dBreakout.shouldUnmuteHardwareSpeaker)
 
         // 2. Full Auto-Mute mode with maxStrength=8 ("All Levels"): mutes even at 8/8 after delay + syncs HW mute!
         val engineFull = SmartRadarFilterEngine(store)
@@ -234,6 +238,12 @@ class SmartRadarFilterEngineTest {
         assertTrue(t1.bogeys.single().muted)
         assertEquals(MuteReason.BSD_AUTO_LOCKOUT, t1.bogeys.single().muteReason)
         assertEquals(1, t1.activeTempLockouts.size)
+        assertTrue("First BSD lockout tick should sync hardware speaker mute", t1.shouldMuteHardwareSpeaker)
+
+        // Immediate next BLE tick 150ms later must NOT re-fire duplicate hardware mute (prevents RDrespNAK)
+        val t1Next = engine.evaluate(listOf(bsdBogey), cfg, pacingCtx, nowMs = 3_150L)
+        assertTrue(t1Next.bogeys.single().muted)
+        assertFalse("Consecutive tick on same temp BSD lockout must not duplicate hardware mute", t1Next.shouldMuteHardwareSpeaker)
 
         // After TTL expires with vehicle gone, fresh K-band on open road alerts again
         val openRoadCtx = RadarVisionContext(driverPos = GeoPoint(33.4800, -88.8184), driverSpeedMph = 68.0)

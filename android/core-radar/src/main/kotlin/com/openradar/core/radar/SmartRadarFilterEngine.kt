@@ -53,6 +53,7 @@ data class RadarVisionContext(
 data class SmartFilterResult(
     val bogeys: List<RadarBogey>,
     val shouldMuteHardwareSpeaker: Boolean = false,
+    val shouldUnmuteHardwareSpeaker: Boolean = false,
     val hardwareMuteReason: String? = null,
     val activeTempLockouts: List<TemporaryRadarLockout> = emptyList(),
     val learnedTrafficSensor: LockoutEntry? = null,
@@ -106,6 +107,7 @@ class SmartRadarFilterEngine(
 
     private var lastHwMuteKey: String = ""
     private var lastHwMuteMs: Long = 0L
+    private var hwMutedByAutoMute: Boolean = false
 
     @Synchronized
     fun activeTemporaryLockouts(nowMs: Long = System.currentTimeMillis()): List<TemporaryRadarLockout> {
@@ -128,6 +130,7 @@ class SmartRadarFilterEngine(
         tempLockouts.clear()
         lastHwMuteKey = ""
         lastHwMuteMs = 0L
+        hwMutedByAutoMute = false
     }
 
     @Synchronized
@@ -139,6 +142,7 @@ class SmartRadarFilterEngine(
     ): SmartFilterResult {
         pruneExpired(nowMs)
         if (bogeys.isEmpty()) {
+            hwMutedByAutoMute = false
             return SmartFilterResult(
                 bogeys = emptyList(),
                 activeTempLockouts = tempLockouts.values.sortedByDescending { it.expiresAtMs },
@@ -182,6 +186,9 @@ class SmartRadarFilterEngine(
                     }
                     SoftwareAutoMuteMode.DUCK -> {
                         val gain = settings.softwareAutoDuckGain.coerceIn(0.15f, 0.75f)
+                        newlyAutoMuted = true
+                        hwMuteReason = hwMuteReason ?: "Auto-Duck (${settings.softwareAutoMuteDelaySec}s)"
+                        hwMuteKeyParts += "AUTODUCK_${track.key}"
                         bogey.copy(
                             duckGain = gain,
                             muteDetail = "Ducked ${(gain * 100f).roundToInt()}%",
@@ -275,7 +282,7 @@ class SmartRadarFilterEngine(
                         )
                     }
                     // Also install a short temporary band window so multi-lane Wavetronix sub-frequencies stay silent
-                    upsertTempLockout(
+                    val lock = upsertTempLockout(
                         band = RadarBand.K,
                         centerFreqMhz = freq,
                         toleranceMhz = 16.0,
@@ -286,7 +293,7 @@ class SmartRadarFilterEngine(
                     )
                     newlySoftwareFiltered = true
                     hwMuteReason = hwMuteReason ?: reasonLabel
-                    hwMuteKeyParts += "SIGK_${(freq / 10.0).roundToInt()}"
+                    hwMuteKeyParts += "TEMP_${lock.id}"
                     return@map bogey.copy(
                         lockedOut = true,
                         muteReason = MuteReason.TRAFFIC_SENSOR_LOCKOUT,
@@ -395,7 +402,7 @@ class SmartRadarFilterEngine(
                     val reason = if (isVisionPrimary) MuteReason.VISION_TEMP_LOCKOUT else MuteReason.BSD_AUTO_LOCKOUT
                     newlySoftwareFiltered = true
                     hwMuteReason = hwMuteReason ?: label
-                    hwMuteKeyParts += "BSD_${lock.id}"
+                    hwMuteKeyParts += "TEMP_${lock.id}"
                     return@map bogey.copy(
                         lockedOut = true,
                         muteReason = reason,
@@ -414,27 +421,36 @@ class SmartRadarFilterEngine(
                 .thenByDescending { it.signalStrength },
         )
 
-        // Only mute the physical detector speaker if ZERO unmuted bogeys remain active!
-        // Post-alert Auto-Mute (FULL_MUTE) is honored even under safetyOverride because the initial
-        // full-volume alert has already played; false-filter mutes stay suspended during safetyOverride.
-        val anyUnmutedRemaining = evaluated.any { !it.muted }
+        // Only mute the physical detector speaker when ZERO full-volume unmuted bogeys remain!
+        // Post-alert Auto-Mute (FULL_MUTE) and Auto-Duck (DUCK) silence the physical detector speaker
+        // after the initial full-volume alert delay so the detector doesn't blast over OpenRadar's
+        // ducked/muted car-speaker audio. If a bogey later breaks out above maxStrength, unmute the
+        // physical detector speaker cleanly when OpenRadar had muted it for Auto-Mute/Auto-Duck.
+        val anyFullVolumeUnmutedRemaining = evaluated.any { !it.muted && it.duckGain >= 0.95f }
         var triggerHwMute = false
+        var triggerHwUnmute = false
         val allowHwMute = newlyAutoMuted || (newlySoftwareFiltered && !safetyOverride)
         if (settings.syncHardwareMuteOnFilter &&
             allowHwMute &&
-            !anyUnmutedRemaining
+            !anyFullVolumeUnmutedRemaining
         ) {
             val key = hwMuteKeyParts.sorted().joinToString("|")
             if (key != lastHwMuteKey || (nowMs - lastHwMuteMs) >= HW_MUTE_REARM_MS) {
                 triggerHwMute = true
                 lastHwMuteKey = key
                 lastHwMuteMs = nowMs
+                hwMutedByAutoMute = newlyAutoMuted && !newlySoftwareFiltered
             }
+        } else if (settings.syncHardwareMuteOnFilter && hwMutedByAutoMute && anyFullVolumeUnmutedRemaining) {
+            triggerHwUnmute = true
+            hwMutedByAutoMute = false
+            lastHwMuteKey = ""
         }
 
         return SmartFilterResult(
             bogeys = evaluated,
             shouldMuteHardwareSpeaker = triggerHwMute,
+            shouldUnmuteHardwareSpeaker = triggerHwUnmute,
             hardwareMuteReason = if (triggerHwMute) hwMuteReason else null,
             activeTempLockouts = tempLockouts.values.sortedByDescending { it.expiresAtMs },
             learnedTrafficSensor = learnedSensor,

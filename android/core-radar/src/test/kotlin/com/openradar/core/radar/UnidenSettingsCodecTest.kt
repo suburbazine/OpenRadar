@@ -64,6 +64,12 @@ class UnidenSettingsCodecTest {
         assertEquals(24_195, state.valueOf(155))
         assertEquals(24_205, state.valueOf(156))
         assertEquals(5, state.valueOf(UnidenSettingIdx.AUTO_MUTE_ALERT_LEVEL))
+        val amDef = UnidenSettingsSchema.BY_WRITE_INDEX[UnidenSettingIdx.AUTO_MUTE_ALERT_LEVEL]!!
+        assertEquals("Off", UnidenSettingsCodec.formatValue(amDef, 0, metric = false, isR4 = false))
+        assertEquals("≤ Bar 1", UnidenSettingsCodec.formatValue(amDef, 1, metric = false, isR4 = false))
+        assertEquals("≤ Bar 5", UnidenSettingsCodec.formatValue(amDef, 5, metric = false, isR4 = false))
+        assertEquals("All (On)", UnidenSettingsCodec.formatValue(amDef, 8, metric = false, isR4 = false))
+        assertEquals("All (On)", UnidenSettingsCodec.formatValue(amDef, 5, metric = false, isR4 = true))
         // 0xFF indices must be absent (unsupported)
         assertNull(state.valueOf(UnidenSettingIdx.LASER_GUN_ID))
         assertFalse(state.isAvailable(UnidenSettingIdx.LASER_GUN_ID))

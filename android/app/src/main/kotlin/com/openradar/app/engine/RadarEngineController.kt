@@ -2896,9 +2896,18 @@ class RadarEngineController(private val appContext: Context) {
         )
         val processedBogeys = smartRes.bogeys
 
-        if (smartRes.shouldMuteHardwareSpeaker && !_simulationEnabled.value) {
+        val alreadyHardwareMuted = rawDs.activeBogeys.isNotEmpty() && rawDs.activeBogeys.all {
+            it.muteReason == MuteReason.USER_MUTED ||
+                it.muteReason == MuteReason.MUTE_MEMORY ||
+                it.muteReason == MuteReason.AUTO_MUTE_MEMORY ||
+                it.muteReason == MuteReason.QUIET_RIDE_MUTE
+        }
+        if (smartRes.shouldMuteHardwareSpeaker && !alreadyHardwareMuted && !_simulationEnabled.value) {
             Log.i("SmartRadarFilter", "Auto-muting hardware detector speaker: ${smartRes.hardwareMuteReason}")
             activeDriver.requestMute(true)
+        } else if (smartRes.shouldUnmuteHardwareSpeaker && !_simulationEnabled.value) {
+            Log.i("SmartRadarFilter", "Unmuting hardware detector speaker on strong signal breakout")
+            activeDriver.requestMute(false)
         }
 
         // Optional: promote recurring BSD K-band channel into a free Uniden hardware User K Block slot

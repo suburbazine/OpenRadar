@@ -471,7 +471,10 @@ class UnidenBleDriver(
             "UnidenBleDriver",
             "Settings 1 decoded: bytes=${value.size} available=${decoded.valuesByWriteIndex.size} " +
                 "model=${decoded.modelTag} sw=${decoded.softwareTag} tsf=${decoded.valueOf(UnidenSettingIdx.TSF)} " +
-                "autoMute=${decoded.valueOf(UnidenSettingIdx.AUTO_MUTE)} vol=${decoded.valueOf(UnidenSettingIdx.MASTER_VOLUME)}",
+                "autoMute=${decoded.valueOf(UnidenSettingIdx.AUTO_MUTE)} " +
+                "autoMuteLv=${decoded.valueOf(UnidenSettingIdx.AUTO_MUTE_ALERT_LEVEL)} " +
+                "autoMuteVol=${decoded.valueOf(UnidenSettingIdx.AUTO_MUTE_VOL)} " +
+                "vol=${decoded.valueOf(UnidenSettingIdx.MASTER_VOLUME)}",
         )
     }
 

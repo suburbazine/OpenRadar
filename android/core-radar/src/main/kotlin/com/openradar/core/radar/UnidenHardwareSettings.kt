@@ -363,7 +363,7 @@ object UnidenSettingsSchema {
         addDef(75, "Ka Bogey Tone", UnidenSettingCategory.TONES_VOICE, UnidenSettingKind.ENUM, BOGEY_TONES)
         addDef(76, "Laser Tone", UnidenSettingCategory.TONES_VOICE, UnidenSettingKind.ENUM, TONES_12)
         addDef(77, "Hardware Auto-Mute", UnidenSettingCategory.AUDIO_MUTING, UnidenSettingKind.TOGGLE, ON_OFF, subtitle = "Reduces detector speaker volume after 3 s of alerting")
-        addDef(78, "Auto-Mute Volume", UnidenSettingCategory.AUDIO_MUTING, UnidenSettingKind.ENUM, VOL_0_7, subtitle = "Detector volume once hardware Auto-Mute kicks in")
+        addDef(78, "Hardware Auto-Mute Volume", UnidenSettingCategory.AUDIO_MUTING, UnidenSettingKind.ENUM, VOL_0_7, subtitle = "Detector speaker volume after 3 s Auto-Mute kicks in (0 = silent)")
         addDef(79, "Rear K Mute Mode", UnidenSettingCategory.AUDIO_MUTING, UnidenSettingKind.ENUM, listOf("Mute Off", "Mute On"), subtitle = "Mutes K-band alerts arriving from rear horn")
 
         // W=80..86: Dimming & Backlight
@@ -476,12 +476,12 @@ object UnidenSettingsSchema {
         addDef(179, "Rear X Band Balance", UnidenSettingCategory.MODE_SENSITIVITY, UnidenSettingKind.ENUM, SENS_OPTS)
         addDef(
             180,
-            "Auto-Mute Alert Level",
+            "Hardware Auto-Mute",
             UnidenSettingCategory.AUDIO_MUTING,
             UnidenSettingKind.ENUM,
-            listOf("Off") + (1..8).map { "Level $it" },
-            r4Options = listOf("Off") + (1..5).map { "Level $it" },
-            subtitle = "Hardware Auto-Mute cutoff: Off, Level 1–7 break-out, or Level 8 for all alerts",
+            listOf("Off") + (1..7).map { "≤ Bar $it" } + listOf("All (On)"),
+            r4Options = listOf("Off") + (1..4).map { "≤ Bar $it" } + listOf("All (On)"),
+            subtitle = "All (On) = auto-mute all alerts after 3 s; ≤ Bar 1–7 = break out loud above that strength",
         )
         addDef(
             181,
