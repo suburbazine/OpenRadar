@@ -100,6 +100,7 @@ import com.openradar.core.engine.settings.DetectorDriverMode
 import com.openradar.core.engine.settings.DrivingMode
 import com.openradar.core.engine.settings.FrequencyRule
 import com.openradar.core.engine.settings.LocalSightingRecord
+import com.openradar.core.engine.settings.GoogleMapLayerMode
 import com.openradar.core.engine.settings.MapEngineMode
 import com.openradar.core.engine.settings.OpenRadarSettings
 import com.openradar.core.engine.settings.SavedDestination
@@ -2446,6 +2447,59 @@ class RadarEngineController(private val appContext: Context) {
     fun toggleTerrainOverlay() {
         updateSettings {
             it.copy(display = it.display.copy(terrainOverlayEnabled = !it.display.terrainOverlayEnabled))
+        }
+    }
+
+    /**
+     * Cycles active map presentation mode from the bottom-right Layers button:
+     * Google 3D Terrain -> Google Satellite Hybrid -> MapLibre 3D Terrain -> Google 3D Terrain
+     * (or MapLibre 3D Terrain <-> MapLibre Standard when Google Maps is unavailable).
+     */
+    fun cycleMapMode() {
+        val d = settings.value.display
+        if (googleMapsCapability.isReady) {
+            when {
+                d.mapEngine == MapEngineMode.GOOGLE_MAPS && d.googleMapLayerMode == GoogleMapLayerMode.TERRAIN -> {
+                    updateSettings {
+                        it.copy(
+                            display = it.display.copy(
+                                mapEngine = MapEngineMode.GOOGLE_MAPS,
+                                googleMapLayerMode = GoogleMapLayerMode.SATELLITE,
+                            ),
+                        )
+                    }
+                    emitSabreFeedback("Map: Google Satellite")
+                }
+                d.mapEngine == MapEngineMode.GOOGLE_MAPS -> {
+                    updateSettings {
+                        it.copy(
+                            display = it.display.copy(
+                                mapEngine = MapEngineMode.MAPLIBRE,
+                                terrainOverlayEnabled = true,
+                            ),
+                        )
+                    }
+                    emitSabreFeedback("Map: MapLibre 3D Terrain")
+                }
+                else -> {
+                    updateSettings {
+                        it.copy(
+                            display = it.display.copy(
+                                mapEngine = MapEngineMode.GOOGLE_MAPS,
+                                googleMapLayerMode = GoogleMapLayerMode.TERRAIN,
+                                terrainOverlayEnabled = true,
+                            ),
+                        )
+                    }
+                    emitSabreFeedback("Map: Google 3D Terrain")
+                }
+            }
+        } else {
+            val nextTerrain = !d.terrainOverlayEnabled
+            updateSettings {
+                it.copy(display = it.display.copy(terrainOverlayEnabled = nextTerrain))
+            }
+            emitSabreFeedback(if (nextTerrain) "Map: MapLibre 3D Terrain" else "Map: MapLibre Standard")
         }
     }
 

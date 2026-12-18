@@ -49,6 +49,7 @@ import com.google.android.gms.maps.model.Gap
 import com.google.android.gms.maps.model.JointType
 import com.google.android.gms.maps.model.LatLng
 import com.google.android.gms.maps.model.MapColorScheme
+import com.google.android.gms.maps.model.MapStyleOptions
 import com.google.android.gms.maps.model.Marker
 import com.google.android.gms.maps.model.MarkerOptions
 import com.google.android.gms.maps.model.Polyline
@@ -69,6 +70,7 @@ import com.openradar.core.engine.rally.RallyCallout
 import com.openradar.core.engine.rally.RallyCalloutCategory
 import com.openradar.core.engine.rally.RallyPacenoteEngine
 import com.openradar.core.engine.rally.RallySignKind
+import com.openradar.core.engine.settings.GoogleMapLayerMode
 import com.openradar.core.engine.viewport.HudLayoutMode
 import com.openradar.core.engine.viewport.HudLayoutSpec
 import com.openradar.core.engine.viewport.SafeInsetsPx
@@ -93,6 +95,8 @@ fun GoogleMapsSurface(
     controller: RadarEngineController,
     engineState: EngineState,
     layoutSpec: HudLayoutSpec,
+    googleLayerMode: GoogleMapLayerMode = GoogleMapLayerMode.TERRAIN,
+    terrainUrl: String? = null,
     weatherTileUrl: String?,
     weatherMaxZoom: Int,
     weatherOpacity: Float = 0.60f,
@@ -148,8 +152,9 @@ fun GoogleMapsSurface(
         runCatching {
             MapsInitializer.initialize(context.applicationContext, MapsInitializer.Renderer.LATEST) {}
         }
-        val initialScheme = if (engineState.darkTheme) MapColorScheme.DARK else MapColorScheme.LIGHT
-        val options = GoogleMapOptions().mapColorScheme(initialScheme)
+        // Always initialize with LIGHT color scheme so custom MapStyleOptions JSON controls
+        // both Day and Night natural-terrain palettes deterministically on Maps SDK 20.1.
+        val options = GoogleMapOptions().mapColorScheme(MapColorScheme.LIGHT)
         MapView(context, options).apply {
             onCreate(Bundle())
         }
@@ -264,31 +269,89 @@ fun GoogleMapsSurface(
         }
     }
 
-    // 1. Apply native Google Maps SDK 20.1 MapColorScheme (DARK/LIGHT), live Traffic layer, and 3D Buildings.
-    // Always use MAP_TYPE_NORMAL (avoids Dynamite MAP_TYPE_TERRAIN dark-tile cache corruption on DARK->LIGHT switches)
-    // and cycle through MAP_TYPE_NONE when toggling theme to guarantee a clean tile pipeline flush.
+    // 1. Apply Natural-Terrain Day/Night JSON MapStyleOptions or Google Hybrid Satellite mode,
+    //    live Traffic layer, and 3D Buildings. Keep MapColorScheme.LIGHT underneath so Dynamite
+    //    always honors custom MapStyleOptions, and cycle through MAP_TYPE_NONE on theme/mode transitions
+    //    to flush stale cached tiles cleanly.
     LaunchedEffect(
         googleMap,
         renderPaused,
         engineState.darkTheme,
+        googleLayerMode,
         engineState.trafficOverlayEnabled,
         engineState.buildings3dEnabled,
     ) {
         if (renderPaused) return@LaunchedEffect
         val map = googleMap ?: return@LaunchedEffect
-        map.setMapStyle(null)
-        val targetScheme = if (engineState.darkTheme) MapColorScheme.DARK else MapColorScheme.LIGHT
-        if (overlayState.appliedColorScheme != targetScheme) {
-            overlayState.appliedColorScheme = targetScheme
+        val targetDark = engineState.darkTheme
+        val targetMapType = if (googleLayerMode == GoogleMapLayerMode.SATELLITE) {
+            GoogleMap.MAP_TYPE_HYBRID
+        } else {
+            GoogleMap.MAP_TYPE_NORMAL
+        }
+        val targetStyleJson = if (targetDark) {
+            GoogleNaturalTerrainStyles.NIGHT_STYLE_JSON
+        } else {
+            GoogleNaturalTerrainStyles.DAY_STYLE_JSON
+        }
+        val modeKey = "${googleLayerMode.name}|dark=$targetDark"
+        if (overlayState.appliedStyleModeKey != modeKey) {
+            overlayState.appliedStyleModeKey = modeKey
             map.mapType = GoogleMap.MAP_TYPE_NONE
-            map.mapColorScheme = targetScheme
-            map.mapType = GoogleMap.MAP_TYPE_NORMAL
-        } else if (map.mapType != GoogleMap.MAP_TYPE_NORMAL) {
-            map.mapType = GoogleMap.MAP_TYPE_NORMAL
+            map.mapColorScheme = MapColorScheme.LIGHT
+            if (targetMapType == GoogleMap.MAP_TYPE_NORMAL) {
+                val ok = map.setMapStyle(MapStyleOptions(targetStyleJson))
+                android.util.Log.i("GoogleMapsSurface", "Applied ${if (targetDark) "NIGHT" else "DAY"} natural-terrain map style: ok=$ok")
+            } else {
+                map.setMapStyle(null)
+                android.util.Log.i("GoogleMapsSurface", "Applied Google Hybrid Satellite map mode")
+            }
+            map.mapType = targetMapType
+        } else if (map.mapType != targetMapType) {
+            map.mapType = targetMapType
         }
         // Assert traffic & 3D extruded buildings AFTER mapType so Dynamite never resets them on theme flush
         map.isTrafficEnabled = engineState.trafficOverlayEnabled
-        map.isBuildingsEnabled = engineState.buildings3dEnabled
+        map.isBuildingsEnabled = engineState.buildings3dEnabled && targetMapType == GoogleMap.MAP_TYPE_NORMAL
+    }
+
+    // 1b. 3D Terrain Shaded-Relief TileOverlay (AWS Terrarium DEM -> alpha-transparent hillshade,
+    //     overzooming cleanly above z14 so mountains pop in 3D at every cockpit zoom without
+    //     obscuring flat roads, 3D extruded buildings, or live Google Traffic!)
+    LaunchedEffect(
+        googleMap,
+        renderPaused,
+        engineState.terrainOverlayEnabled,
+        engineState.darkTheme,
+        terrainUrl,
+    ) {
+        if (renderPaused) return@LaunchedEffect
+        val map = googleMap ?: return@LaunchedEffect
+        val targetKey = if (engineState.terrainOverlayEnabled && !terrainUrl.isNullOrBlank()) {
+            "$terrainUrl|dark=${engineState.darkTheme}"
+        } else ""
+
+        if (overlayState.terrainKey != targetKey) {
+            overlayState.terrainOverlay?.remove()
+            overlayState.terrainOverlay = null
+            overlayState.terrainKey = targetKey
+
+            if (targetKey.isNotEmpty() && !terrainUrl.isNullOrBlank()) {
+                val provider = TerrariumHillshadeTileProvider(
+                    urlTemplate = terrainUrl,
+                    darkTheme = engineState.darkTheme,
+                    maxNativeZoom = 14,
+                    client = overlayState.tileHttpClient,
+                )
+                overlayState.terrainOverlay = map.addTileOverlay(
+                    TileOverlayOptions()
+                        .tileProvider(provider)
+                        .transparency(0f)
+                        .fadeIn(true)
+                        .zIndex(1f),
+                )
+            }
+        }
     }
 
     // 2. Weather Radar TileOverlay (supports automatic overzoom above IEM/RainViewer native max zoom!)
@@ -768,6 +831,8 @@ private class GoogleHudOverlayState {
         .readTimeout(10, TimeUnit.SECONDS)
         .build()
 
+    var terrainOverlay: TileOverlay? = null
+    var terrainKey: String = ""
     var weatherOverlay: TileOverlay? = null
     var weatherKey: String = ""
     var heatmapOverlay: TileOverlay? = null
@@ -780,7 +845,7 @@ private class GoogleHudOverlayState {
     val rangeCircles = mutableListOf<Circle>()
     val threatMarkers = HashMap<String, Marker>()
 
-    var appliedColorScheme: Int = -1
+    var appliedStyleModeKey: String = ""
     var lastPuckSig = ""
     var lastRingsConfigSig = ""
     var lastRingsCenterSig = ""
@@ -848,6 +913,8 @@ private class GoogleHudOverlayState {
     }
 
     fun clearAll() {
+        terrainOverlay?.remove()
+        terrainOverlay = null
         weatherOverlay?.remove()
         weatherOverlay = null
         heatmapOverlay?.remove()
@@ -931,6 +998,119 @@ private class OverzoomXyzTileProvider(
         client.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) return null
             return resp.body?.bytes()?.takeIf { it.isNotEmpty() }
+        }
+    }
+
+    companion object {
+        private const val TILE_SIZE = 256
+    }
+}
+
+/**
+ * Real-time AWS Terrarium DEM -> alpha-transparent 3D Shaded-Relief TileProvider for Google Maps SDK.
+ * Caches rendered relief bitmaps in a bounded LRU map and smoothly bilinear-overzooms z14 DEM tiles
+ * up to z19 so 3D mountain ridges stay crisp at cockpit driving zoom (16.0–17.5).
+ */
+private class TerrariumHillshadeTileProvider(
+    private val urlTemplate: String,
+    private val darkTheme: Boolean,
+    private val maxNativeZoom: Int,
+    private val client: OkHttpClient,
+) : TileProvider {
+
+    private val renderedCacheLock = Any()
+    private val renderedCache = object : LinkedHashMap<String, ByteArray>(96, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?): Boolean =
+            size > 96
+    }
+
+    override fun getTile(x: Int, y: Int, zoom: Int): Tile {
+        if (zoom < 3 || x < 0 || y < 0) return TileProvider.NO_TILE
+        return runCatching {
+            val cacheKey = "$zoom/$x/$y"
+            synchronized(renderedCacheLock) {
+                renderedCache[cacheKey]?.let { return Tile(TILE_SIZE, TILE_SIZE, it) }
+            }
+
+            val pngBytes = if (zoom <= maxNativeZoom) {
+                renderNativeTilePng(zoom, x, y)
+            } else {
+                val dz = (zoom - maxNativeZoom).coerceAtMost(6)
+                val factor = 1 shl dz
+                val parentX = x shr dz
+                val parentY = y shr dz
+                val parentKey = "$maxNativeZoom/$parentX/$parentY"
+                val parentPng = synchronized(renderedCacheLock) { renderedCache[parentKey] }
+                    ?: renderNativeTilePng(maxNativeZoom, parentX, parentY)?.also { bytes ->
+                        synchronized(renderedCacheLock) { renderedCache[parentKey] = bytes }
+                    }
+                    ?: return TileProvider.NO_TILE
+
+                val srcBmp = BitmapFactory.decodeByteArray(parentPng, 0, parentPng.size)
+                    ?: return TileProvider.NO_TILE
+                try {
+                    val subX = x - (parentX shl dz)
+                    val subY = y - (parentY shl dz)
+                    val cellW = (srcBmp.width.toFloat() / factor).coerceAtLeast(1f)
+                    val cellH = (srcBmp.height.toFloat() / factor).coerceAtLeast(1f)
+                    val left = (subX * cellW).toInt().coerceIn(0, srcBmp.width - 1)
+                    val top = (subY * cellH).toInt().coerceIn(0, srcBmp.height - 1)
+                    val right = ((subX + 1) * cellW).toInt().coerceIn(left + 1, srcBmp.width)
+                    val bottom = ((subY + 1) * cellH).toInt().coerceIn(top + 1, srcBmp.height)
+
+                    val outBmp = Bitmap.createBitmap(TILE_SIZE, TILE_SIZE, Bitmap.Config.ARGB_8888)
+                    val canvas = Canvas(outBmp)
+                    val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+                    canvas.drawBitmap(srcBmp, Rect(left, top, right, bottom), Rect(0, 0, TILE_SIZE, TILE_SIZE), paint)
+                    val baos = ByteArrayOutputStream()
+                    outBmp.compress(Bitmap.CompressFormat.PNG, 90, baos)
+                    outBmp.recycle()
+                    baos.toByteArray()
+                } finally {
+                    srcBmp.recycle()
+                }
+            } ?: return TileProvider.NO_TILE
+
+            synchronized(renderedCacheLock) { renderedCache[cacheKey] = pngBytes }
+            Tile(TILE_SIZE, TILE_SIZE, pngBytes)
+        }.getOrElse { TileProvider.NO_TILE }
+    }
+
+    private fun renderNativeTilePng(z: Int, x: Int, y: Int): ByteArray? {
+        val url = urlTemplate
+            .replace("{z}", z.toString())
+            .replace("{x}", x.toString())
+            .replace("{y}", y.toString())
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", "OpenRadar-Android/1.3")
+            .build()
+        val rawDemBytes = client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return null
+            resp.body?.bytes()?.takeIf { it.isNotEmpty() }
+        } ?: return null
+
+        val demBmp = BitmapFactory.decodeByteArray(rawDemBytes, 0, rawDemBytes.size) ?: return null
+        return try {
+            val w = demBmp.width
+            val h = demBmp.height
+            val rawPixels = IntArray(w * h)
+            demBmp.getPixels(rawPixels, 0, w, 0, 0, w, h)
+            val shaded = TerrariumHillshadeRenderer.renderHillshadeArgb(
+                terrariumArgb = rawPixels,
+                width = w,
+                height = h,
+                zoom = z,
+                tileY = y,
+                darkTheme = darkTheme,
+            )
+            val outBmp = Bitmap.createBitmap(shaded, w, h, Bitmap.Config.ARGB_8888)
+            val baos = ByteArrayOutputStream()
+            outBmp.compress(Bitmap.CompressFormat.PNG, 90, baos)
+            outBmp.recycle()
+            baos.toByteArray()
+        } finally {
+            demBmp.recycle()
         }
     }
 

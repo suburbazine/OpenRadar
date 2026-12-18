@@ -110,8 +110,15 @@ enum class MapEngineMode {
 }
 
 @Serializable
+enum class GoogleMapLayerMode {
+    TERRAIN,
+    SATELLITE,
+}
+
+@Serializable
 data class MapDisplaySettings(
     val mapEngine: MapEngineMode = MapEngineMode.MAPLIBRE,
+    val googleMapLayerMode: GoogleMapLayerMode = GoogleMapLayerMode.TERRAIN,
     val themeMode: ThemeMode = ThemeMode.NIGHT,
     val unitSystem: UnitSystem = UnitSystem.IMPERIAL,
     val keepScreenOn: Boolean = true,

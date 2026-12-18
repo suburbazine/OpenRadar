@@ -170,6 +170,7 @@ import com.openradar.core.engine.rally.RallyCalloutCategory
 import com.openradar.core.engine.rally.RallyCopilotState
 import com.openradar.core.engine.rally.RallyPacenoteEngine
 import com.openradar.core.engine.settings.BackButtonAction
+import com.openradar.core.engine.settings.GoogleMapLayerMode
 import com.openradar.core.engine.settings.MapEngineMode
 import com.openradar.core.engine.settings.SavedDestination
 import com.openradar.core.engine.settings.SpeedLimitPosition
@@ -355,6 +356,8 @@ fun TacticalHudScreen(
                 controller = controller,
                 engineState = engineState,
                 layoutSpec = mapLayoutSpec,
+                googleLayerMode = settings.display.googleMapLayerMode,
+                terrainUrl = manifestState.manifest.terrainHillshade?.urlTemplate,
                 weatherTileUrl = resolvedWeatherUrl,
                 weatherMaxZoom = weatherResolution.maxZoom,
                 weatherOpacity = settings.weather.overlayOpacity,
@@ -551,10 +554,10 @@ fun TacticalHudScreen(
                 RightMapControlStrip(
                     freePanMode = freePanMode,
                     googleMapsActive = useGoogleMaps,
+                    googleLayerMode = settings.display.googleMapLayerMode,
                     trafficEnabled = engineState.trafficOverlayEnabled,
                     terrainEnabled = engineState.terrainOverlayEnabled,
                     weatherEnabled = engineState.weatherOverlayEnabled,
-                    floatingHudRunning = floatingHudRunning,
                     navActive = navigationState.isActive,
                     arActive = effectiveArMode != ArDisplayMode.OFF,
                     arConnected = commaArState.status == CommaArConnectionStatus.STREAMING ||
@@ -569,7 +572,7 @@ fun TacticalHudScreen(
                     onToggleTraffic = controller::toggleTrafficOverlay,
                     onToggleTerrain = controller::toggleTerrainOverlay,
                     onToggleWeather = controller::toggleWeatherOverlay,
-                    onToggleFloatingHud = toggleFloatingHud,
+                    onCycleMapMode = controller::cycleMapMode,
                     onOpenNavSearch = { showNavSearchDialog = true },
                     onCycleArMode = controller::cycleArDisplayMode,
                     modifier = Modifier
@@ -673,10 +676,10 @@ fun TacticalHudScreen(
                 RightMapControlStrip(
                     freePanMode = freePanMode,
                     googleMapsActive = useGoogleMaps,
+                    googleLayerMode = settings.display.googleMapLayerMode,
                     trafficEnabled = engineState.trafficOverlayEnabled,
                     terrainEnabled = engineState.terrainOverlayEnabled,
                     weatherEnabled = engineState.weatherOverlayEnabled,
-                    floatingHudRunning = floatingHudRunning,
                     navActive = navigationState.isActive,
                     arActive = effectiveArMode != ArDisplayMode.OFF,
                     arConnected = commaArState.status == CommaArConnectionStatus.STREAMING ||
@@ -691,7 +694,7 @@ fun TacticalHudScreen(
                     onToggleTraffic = controller::toggleTrafficOverlay,
                     onToggleTerrain = controller::toggleTerrainOverlay,
                     onToggleWeather = controller::toggleWeatherOverlay,
-                    onToggleFloatingHud = toggleFloatingHud,
+                    onCycleMapMode = controller::cycleMapMode,
                     onOpenNavSearch = { showNavSearchDialog = true },
                     onCycleArMode = controller::cycleArDisplayMode,
                     modifier = Modifier
@@ -2191,10 +2194,10 @@ internal fun maneuverIconFor(m: NavManeuverType) = when (m) {
 private fun RightMapControlStrip(
     freePanMode: Boolean,
     googleMapsActive: Boolean,
+    googleLayerMode: GoogleMapLayerMode,
     trafficEnabled: Boolean,
     terrainEnabled: Boolean,
     weatherEnabled: Boolean,
-    floatingHudRunning: Boolean,
     navActive: Boolean,
     arActive: Boolean,
     arConnected: Boolean,
@@ -2205,7 +2208,7 @@ private fun RightMapControlStrip(
     onToggleTraffic: () -> Unit,
     onToggleTerrain: () -> Unit,
     onToggleWeather: () -> Unit,
-    onToggleFloatingHud: () -> Unit,
+    onCycleMapMode: () -> Unit,
     onOpenNavSearch: () -> Unit,
     onCycleArMode: () -> Unit,
     modifier: Modifier = Modifier,
@@ -2279,11 +2282,16 @@ private fun RightMapControlStrip(
                 modifier = Modifier.size(iconSize),
             )
         }
-        SmallMapButton(onClick = onToggleFloatingHud, highlight = floatingHudRunning, accent = AccentAmber, sizeDp = btnSize) {
+        val mapModeAccent = when {
+            !googleMapsActive -> AccentCyan
+            googleLayerMode == GoogleMapLayerMode.SATELLITE -> AccentAmber
+            else -> AccentGreen
+        }
+        SmallMapButton(onClick = onCycleMapMode, highlight = true, accent = mapModeAccent, sizeDp = btnSize) {
             Icon(
                 Icons.Default.Layers,
-                "Floating HUD",
-                tint = if (floatingHudRunning) AccentAmber else TextMuted,
+                "Switch Map Mode",
+                tint = mapModeAccent,
                 modifier = Modifier.size(iconSize),
             )
         }

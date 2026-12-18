@@ -741,7 +741,7 @@ private fun OverlaysAndRiskPane(
         ObsidianToggleRow("3D Extruded Buildings", "OpenFreeMap architectural fill-extrusion with directional lighting", d.buildings3dEnabled, Obsidian.Cyan) {
             controller.toggleBuildings3d()
         }
-        ObsidianToggleRow("3D Terrain Relief", "AWS Terrarium DEM hillshade layer", d.terrainOverlayEnabled, Obsidian.Emerald) {
+        ObsidianToggleRow("3D Terrain Relief", "3D shaded mountain relief on MapLibre & Google Maps", d.terrainOverlayEnabled, Obsidian.Emerald) {
             controller.toggleTerrainOverlay()
         }
         ObsidianToggleRow(
