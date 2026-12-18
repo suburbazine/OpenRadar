@@ -144,23 +144,25 @@ object TerrariumHillshadeRenderer {
  */
 object GoogleNaturalTerrainStyles {
     val DAY_STYLE_JSON: String = """[
-      {"featureType":"landscape.natural","elementType":"geometry.fill","stylers":[{"hue":"#6d8542"},{"saturation":-32},{"lightness":-18}]},
-      {"featureType":"landscape.natural.landcover","elementType":"geometry.fill","stylers":[{"hue":"#5c7a38"},{"saturation":-18},{"lightness":-6}]},
-      {"featureType":"landscape.natural.terrain","elementType":"geometry.fill","stylers":[{"hue":"#7a8c4e"},{"saturation":-22},{"lightness":-5}]},
-      {"featureType":"landscape.man_made","elementType":"geometry.fill","stylers":[{"color":"#d4ccb9"}]},
-      {"featureType":"landscape.man_made","elementType":"geometry.stroke","stylers":[{"color":"#b5ab97"}]},
-      {"featureType":"poi.park","elementType":"geometry.fill","stylers":[{"hue":"#58783a"},{"saturation":-25},{"lightness":-18}]},
-      {"featureType":"water","elementType":"geometry.fill","stylers":[{"color":"#5d9ec9"}]},
+      {"featureType":"landscape.natural","elementType":"geometry.fill","stylers":[{"hue":"#587830"},{"saturation":-22},{"lightness":-44}]},
+      {"featureType":"landscape.natural.landcover","elementType":"geometry.fill","stylers":[{"hue":"#4a6b28"},{"saturation":-10},{"lightness":-10}]},
+      {"featureType":"landscape.natural.terrain","elementType":"geometry.fill","stylers":[{"hue":"#667d3d"},{"saturation":-16},{"lightness":-6}]},
+      {"featureType":"landscape.man_made","elementType":"geometry.fill","stylers":[{"color":"#968e7e"}]},
+      {"featureType":"landscape.man_made","elementType":"geometry.stroke","stylers":[{"color":"#6e675a"}]},
+      {"featureType":"poi","elementType":"geometry.fill","stylers":[{"color":"#8e897b"}]},
+      {"featureType":"poi.park","elementType":"geometry.fill","stylers":[{"hue":"#456b2b"},{"saturation":-15},{"lightness":-48}]},
+      {"featureType":"transit","elementType":"geometry.fill","stylers":[{"color":"#7f878f"}]},
+      {"featureType":"water","elementType":"geometry.fill","stylers":[{"color":"#2f7bb5"}]},
       {"featureType":"road.local","elementType":"geometry.fill","stylers":[{"color":"#ffffff"}]},
-      {"featureType":"road.local","elementType":"geometry.stroke","stylers":[{"color":"#475569"}]},
-      {"featureType":"road.arterial","elementType":"geometry.fill","stylers":[{"color":"#fffbeb"}]},
-      {"featureType":"road.arterial","elementType":"geometry.stroke","stylers":[{"color":"#334155"}]},
+      {"featureType":"road.local","elementType":"geometry.stroke","stylers":[{"color":"#1e293b"},{"weight":1.8}]},
+      {"featureType":"road.arterial","elementType":"geometry.fill","stylers":[{"color":"#fef3c7"}]},
+      {"featureType":"road.arterial","elementType":"geometry.stroke","stylers":[{"color":"#1e293b"},{"weight":2.2}]},
       {"featureType":"road.highway","elementType":"geometry.fill","stylers":[{"color":"#f59e0b"}]},
-      {"featureType":"road.highway","elementType":"geometry.stroke","stylers":[{"color":"#78350f"}]},
+      {"featureType":"road.highway","elementType":"geometry.stroke","stylers":[{"color":"#451a03"},{"weight":2.4}]},
       {"featureType":"road.highway.controlled_access","elementType":"geometry.fill","stylers":[{"color":"#a855f7"}]},
-      {"featureType":"road.highway.controlled_access","elementType":"geometry.stroke","stylers":[{"color":"#4c1d95"}]},
+      {"featureType":"road.highway.controlled_access","elementType":"geometry.stroke","stylers":[{"color":"#3b0764"},{"weight":2.6}]},
       {"featureType":"road","elementType":"labels.text.fill","stylers":[{"color":"#0f172a"}]},
-      {"featureType":"road","elementType":"labels.text.stroke","stylers":[{"color":"#ffffff"}]}
+      {"featureType":"road","elementType":"labels.text.stroke","stylers":[{"color":"#ffffff"},{"weight":3.0}]}
     ]""".trimIndent()
 
     val NIGHT_STYLE_JSON: String = """[

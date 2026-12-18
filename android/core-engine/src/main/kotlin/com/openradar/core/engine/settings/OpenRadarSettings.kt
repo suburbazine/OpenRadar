@@ -9,7 +9,14 @@ import kotlinx.serialization.json.Json
 enum class ThemeMode {
     AUTO_SUN,
     NIGHT,
-    DAY,
+    DAY;
+
+    /** Cycles the on-screen Day/Night toggle through Night -> Auto -> Day -> Night. */
+    fun nextCycle(): ThemeMode = when (this) {
+        NIGHT -> AUTO_SUN
+        AUTO_SUN -> DAY
+        DAY -> NIGHT
+    }
 }
 
 @Serializable

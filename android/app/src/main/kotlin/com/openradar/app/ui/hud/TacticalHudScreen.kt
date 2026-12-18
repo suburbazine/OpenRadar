@@ -45,6 +45,7 @@ import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.BrightnessAuto
 import androidx.compose.material.icons.filled.Campaign
 import androidx.compose.material.icons.filled.CarCrash
 import androidx.compose.material.icons.filled.CheckCircle
@@ -176,6 +177,7 @@ import com.openradar.core.engine.settings.SavedDestination
 import com.openradar.core.engine.settings.SpeedLimitPosition
 import com.openradar.core.engine.settings.SpeedingEvaluator
 import com.openradar.core.engine.settings.SpeedingTier
+import com.openradar.core.engine.settings.ThemeMode
 import java.text.SimpleDateFormat
 import java.util.Date
 import com.openradar.core.engine.viewport.HudLayoutMode
@@ -519,11 +521,20 @@ fun TacticalHudScreen(
         // 2. Adaptive Tactical HUD Chrome
         when (layoutSpec.mode) {
             HudLayoutMode.SIDE_RAIL_LEFT -> {
-                // Symmetric Left Control Ribbon matching the Right Map Control Ribbon
+                // Symmetric Left & Right Control Ribbons sharing identical top alignment and padding
                 val arConnectedNow = commaArState.status == CommaArConnectionStatus.STREAMING ||
                     commaArState.status == CommaArConnectionStatus.CONNECTED_IDLE
+                val topClearanceDp = settings.display.topLeftOverlayClearanceDp.coerceIn(0, 80)
+                val sideRibbonTopDp = if (layoutSpec.denseTypography) {
+                    (topClearanceDp.coerceAtMost(24) + 6).dp
+                } else if (topClearanceDp > 0) {
+                    (topClearanceDp + 14).dp
+                } else {
+                    12.dp
+                }
                 LeftControlRibbon(
                     state = engineState,
+                    themeMode = settings.display.themeMode,
                     rallyEnabled = settings.rally.enabled,
                     sabreEnabled = settings.sabre.enabled,
                     sabreState = sabreState,
@@ -543,10 +554,10 @@ fun TacticalHudScreen(
                     onToggleTheme = controller::toggleDarkTheme,
                     onOpenSettings = { showSettingsStudio = true },
                     modifier = Modifier
-                        .align(Alignment.CenterStart)
+                        .align(Alignment.TopStart)
                         .padding(
                             start = 6.dp,
-                            top = settings.display.topLeftOverlayClearanceDp.coerceIn(0, 80).dp,
+                            top = sideRibbonTopDp,
                             bottom = 6.dp,
                         ),
                 )
@@ -576,8 +587,12 @@ fun TacticalHudScreen(
                     onOpenNavSearch = { showNavSearchDialog = true },
                     onCycleArMode = controller::cycleArDisplayMode,
                     modifier = Modifier
-                        .align(Alignment.CenterEnd)
-                        .padding(end = 6.dp),
+                        .align(Alignment.TopEnd)
+                        .padding(
+                            end = 6.dp,
+                            top = sideRibbonTopDp,
+                            bottom = 6.dp,
+                        ),
                 )
 
                 // Bottom Stack: Full-width untruncated Navigation Box above the icon-only Bottom HUD Dock
@@ -703,6 +718,7 @@ fun TacticalHudScreen(
                 )
                 BottomTacticalCard(
                     state = engineState,
+                    themeMode = settings.display.themeMode,
                     rallyState = rallyState,
                     rallyEnabled = settings.rally.enabled,
                     cardHeightDp = layoutSpec.bottomCardHeightDp,
@@ -1686,6 +1702,7 @@ private fun TopStatusBanner(state: EngineState, modifier: Modifier = Modifier) {
 @Composable
 private fun BottomTacticalCard(
     state: EngineState,
+    themeMode: ThemeMode = ThemeMode.AUTO_SUN,
     rallyState: RallyCopilotState,
     rallyEnabled: Boolean,
     cardHeightDp: Float,
@@ -1796,9 +1813,17 @@ private fun BottomTacticalCard(
                     }
                     IconButton(onClick = onToggleTheme, modifier = Modifier.size(36.dp)) {
                         Icon(
-                            if (state.darkTheme) Icons.Default.LightMode else Icons.Default.DarkMode,
-                            "Theme",
-                            tint = TextPrimary,
+                            imageVector = when (themeMode) {
+                                ThemeMode.DAY -> Icons.Default.LightMode
+                                ThemeMode.AUTO_SUN -> Icons.Default.BrightnessAuto
+                                ThemeMode.NIGHT -> Icons.Default.DarkMode
+                            },
+                            contentDescription = "Theme: ${themeMode.name}",
+                            tint = when (themeMode) {
+                                ThemeMode.DAY -> AccentAmber
+                                ThemeMode.AUTO_SUN -> AccentCyan
+                                ThemeMode.NIGHT -> TextPrimary
+                            },
                         )
                     }
                     IconButton(onClick = onOpenSettings, modifier = Modifier.size(36.dp)) {

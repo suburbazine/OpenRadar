@@ -31,6 +31,7 @@ import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.BrightnessAuto
 import androidx.compose.material.icons.filled.Campaign
 import androidx.compose.material.icons.filled.CarCrash
 import androidx.compose.material.icons.filled.Close
@@ -110,6 +111,7 @@ import com.openradar.core.engine.rally.RallyCopilotState
 import com.openradar.core.engine.settings.AlertFilterSettings
 import com.openradar.core.engine.settings.SpeedLimitPosition
 import com.openradar.core.engine.settings.SpeedingEvaluator
+import com.openradar.core.engine.settings.ThemeMode
 import com.openradar.core.radar.DetectorConnectionState
 import com.openradar.core.radar.DetectorStatus
 import com.openradar.core.radar.RadarBand
@@ -130,6 +132,7 @@ import kotlin.math.roundToInt
 @Composable
 internal fun LeftControlRibbon(
     state: EngineState,
+    themeMode: ThemeMode = ThemeMode.AUTO_SUN,
     rallyEnabled: Boolean,
     sabreEnabled: Boolean,
     sabreState: SabrePluginState,
@@ -294,14 +297,31 @@ internal fun LeftControlRibbon(
                 modifier = Modifier.size(iconSize),
             )
         }
+        val themeIcon = when (themeMode) {
+            ThemeMode.DAY -> Icons.Default.LightMode
+            ThemeMode.AUTO_SUN -> Icons.Default.BrightnessAuto
+            ThemeMode.NIGHT -> Icons.Default.DarkMode
+        }
+        val themeTint = when (themeMode) {
+            ThemeMode.DAY -> AccentAmber
+            ThemeMode.AUTO_SUN -> AccentCyan
+            ThemeMode.NIGHT -> TextPrimary
+        }
+        val themeDesc = when (themeMode) {
+            ThemeMode.DAY -> "Theme: Day (tap for Night)"
+            ThemeMode.AUTO_SUN -> "Theme: Auto Sun (tap for Day)"
+            ThemeMode.NIGHT -> "Theme: Night (tap for Auto)"
+        }
         SmallMapButton(
             onClick = onToggleTheme,
+            highlight = themeMode == ThemeMode.AUTO_SUN || themeMode == ThemeMode.DAY,
+            accent = themeTint,
             sizeDp = btnSize,
         ) {
             Icon(
-                imageVector = if (state.darkTheme) Icons.Default.LightMode else Icons.Default.DarkMode,
-                contentDescription = "Theme",
-                tint = TextPrimary,
+                imageVector = themeIcon,
+                contentDescription = themeDesc,
+                tint = themeTint,
                 modifier = Modifier.size(iconSize),
             )
         }

@@ -2428,11 +2428,10 @@ class RadarEngineController(private val appContext: Context) {
     }
 
     fun toggleDarkTheme() {
-        val currentlyDark = _engineState.value.darkTheme
         updateSettings {
             it.copy(
                 display = it.display.copy(
-                    themeMode = if (currentlyDark) ThemeMode.DAY else ThemeMode.NIGHT,
+                    themeMode = it.display.themeMode.nextCycle(),
                 ),
             )
         }
