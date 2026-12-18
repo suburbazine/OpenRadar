@@ -63,6 +63,7 @@ fun LockstepMapSurface(
     layoutSpec: HudLayoutSpec,
     styleUri: String,
     terrainUrl: String?,
+    satelliteTerrainUrl: String? = null,
     weatherTileUrl: String?,
     weatherMaxZoom: Int,
     weatherOpacity: Float = 0.60f,
@@ -90,6 +91,7 @@ fun LockstepMapSurface(
     val latestLayout by rememberUpdatedState(layoutSpec)
     val latestZoomDelta by rememberUpdatedState(manualZoomDelta)
     val latestTerrainUrl by rememberUpdatedState(terrainUrl)
+    val latestSatelliteTerrainUrl by rememberUpdatedState(satelliteTerrainUrl)
     val latestWeatherUrl by rememberUpdatedState(weatherTileUrl)
     val latestWeatherMaxZoom by rememberUpdatedState(weatherMaxZoom)
     val latestWeatherOpacity by rememberUpdatedState(weatherOpacity)
@@ -235,8 +237,10 @@ fun LockstepMapSurface(
         mapLibreMap,
         renderPaused,
         styleUri,
+        engineState.darkTheme,
         engineState.terrainOverlayEnabled,
         terrainUrl,
+        satelliteTerrainUrl,
         engineState.heatmapOverlayEnabled,
         heatmapUrl,
     ) {
@@ -244,8 +248,10 @@ fun LockstepMapSurface(
         val map = mapLibreMap ?: return@LaunchedEffect
         val targetKey = listOf(
             styleUri,
+            engineState.darkTheme,
             engineState.terrainOverlayEnabled,
             terrainUrl,
+            satelliteTerrainUrl,
             engineState.heatmapOverlayEnabled,
             heatmapUrl,
         ).joinToString("|")
@@ -261,6 +267,7 @@ fun LockstepMapSurface(
                 darkTheme = latestState.darkTheme,
                 terrainEnabled = latestState.terrainOverlayEnabled,
                 terrainUrl = latestTerrainUrl,
+                satelliteTerrainUrl = latestSatelliteTerrainUrl,
                 weatherEnabled = latestState.weatherOverlayEnabled,
                 weatherUrl = latestWeatherUrl,
                 weatherMaxZoom = latestWeatherMaxZoom,
@@ -517,6 +524,7 @@ private fun installHudLayers(
     darkTheme: Boolean,
     terrainEnabled: Boolean,
     terrainUrl: String?,
+    satelliteTerrainUrl: String?,
     weatherEnabled: Boolean,
     weatherUrl: String?,
     weatherMaxZoom: Int,
@@ -524,7 +532,45 @@ private fun installHudLayers(
     heatmapUrl: String?,
     heatmapOpacity: Float,
 ): String? {
-    // 1. Optional 3D Terrain Hillshade (AWS Terrarium DEM) placed beneath roads
+    val roadAnchorLayer = when {
+        style.getLayer("road-minor-casing") != null -> "road-minor-casing"
+        style.getLayer("road-minor") != null -> "road-minor"
+        else -> null
+    }
+    val terrainAnchorLayer = when {
+        style.getLayer("water") != null -> "water"
+        roadAnchorLayer != null -> roadAnchorLayer
+        else -> null
+    }
+
+    // 1a. Natural-color satellite terrain imagery (Sentinel-2 Cloudless) blended beneath water & roads
+    // so topography carries real earth/forest/valley colors instead of flat white/black.
+    if (terrainEnabled && !satelliteTerrainUrl.isNullOrBlank()) {
+        runCatching {
+            val satTileSet = TileSet("2.1.0", satelliteTerrainUrl).apply {
+                minZoom = 0f
+                maxZoom = 14f
+            }
+            style.addSource(RasterSource(SRC_TERRAIN_SATELLITE, satTileSet, 256))
+            val satLayer = RasterLayer(LAYER_TERRAIN_SATELLITE, SRC_TERRAIN_SATELLITE).withProperties(
+                PropertyFactory.rasterOpacity(if (darkTheme) 0.72f else 0.68f),
+                PropertyFactory.rasterBrightnessMin(if (darkTheme) 0.02f else 0.32f),
+                PropertyFactory.rasterBrightnessMax(if (darkTheme) 0.38f else 0.96f),
+                PropertyFactory.rasterContrast(if (darkTheme) 0.05f else -0.18f),
+                PropertyFactory.rasterSaturation(if (darkTheme) 0.18f else 0.10f),
+                PropertyFactory.rasterFadeDuration(150f),
+                PropertyFactory.rasterResampling(Property.RASTER_RESAMPLING_LINEAR),
+            )
+            if (terrainAnchorLayer != null) {
+                style.addLayerBelow(satLayer, terrainAnchorLayer)
+            } else {
+                style.addLayer(satLayer)
+            }
+        }
+    }
+
+    // 1b. Optional 3D Terrain Relief Hillshade (AWS Terrarium DEM) sculpted with natural warm/pine tones
+    // instead of monochrome white/black so mountain ridges never blend with minor roadways.
     if (terrainEnabled && !terrainUrl.isNullOrBlank()) {
         runCatching {
             val demTileSet = TileSet("2.1.0", terrainUrl).apply {
@@ -534,11 +580,13 @@ private fun installHudLayers(
             }
             style.addSource(RasterDemSource(SRC_TERRAIN_DEM, demTileSet, 256))
             val hillshade = HillshadeLayer(LAYER_HILLSHADE, SRC_TERRAIN_DEM).withProperties(
-                PropertyFactory.hillshadeExaggeration(if (darkTheme) 0.35f else 0.45f),
-                PropertyFactory.hillshadeAccentColor(if (darkTheme) "#1E293B" else "#64748B"),
+                PropertyFactory.hillshadeExaggeration(if (darkTheme) 0.34f else 0.42f),
+                PropertyFactory.hillshadeHighlightColor(arrayOf(if (darkTheme) "#3F5947" else "#FFF8E1")),
+                PropertyFactory.hillshadeShadowColor(arrayOf(if (darkTheme) "#050A07" else "#1E2E22")),
+                PropertyFactory.hillshadeAccentColor(if (darkTheme) "#1C2E24" else "#4E634D"),
             )
-            if (style.getLayer("road-minor") != null) {
-                style.addLayerBelow(hillshade, "road-minor")
+            if (terrainAnchorLayer != null) {
+                style.addLayerBelow(hillshade, terrainAnchorLayer)
             } else {
                 style.addLayer(hillshade)
             }
@@ -730,8 +778,13 @@ private fun syncWeatherLayer(
                 if (isSmoothed) Property.RASTER_RESAMPLING_LINEAR else Property.RASTER_RESAMPLING_NEAREST,
             ),
         )
-        if (style.getLayer("road-minor") != null) {
-            style.addLayerBelow(wxLayer, "road-minor")
+        val roadAnchor = when {
+            style.getLayer("road-minor-casing") != null -> "road-minor-casing"
+            style.getLayer("road-minor") != null -> "road-minor"
+            else -> null
+        }
+        if (roadAnchor != null) {
+            style.addLayerBelow(wxLayer, roadAnchor)
         } else {
             style.addLayer(wxLayer)
         }
@@ -775,6 +828,8 @@ private fun createDriverArrowBitmap(): Bitmap {
 }
 
 private const val LAYER_BUILDINGS_3D = "building-3d"
+private const val SRC_TERRAIN_SATELLITE = "openradar-terrain-satellite"
+private const val LAYER_TERRAIN_SATELLITE = "openradar-terrain-satellite-layer"
 private const val SRC_TERRAIN_DEM = "openradar-terrain-dem"
 private const val LAYER_HILLSHADE = "openradar-hillshade"
 private const val SRC_WEATHER = "openradar-weather-src"

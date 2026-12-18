@@ -382,6 +382,7 @@ fun TacticalHudScreen(
                 layoutSpec = mapLayoutSpec,
                 styleUri = activeStyleUri,
                 terrainUrl = manifestState.manifest.terrainHillshade?.urlTemplate,
+                satelliteTerrainUrl = manifestState.manifest.terrainHillshade?.satelliteUrlTemplate,
                 weatherTileUrl = resolvedWeatherUrl,
                 weatherMaxZoom = weatherResolution.maxZoom,
                 weatherOpacity = settings.weather.overlayOpacity,

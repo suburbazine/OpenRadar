@@ -98,4 +98,30 @@ class ManifestTests {
         assertEquals("ILN", roundTripped.weather.nexradSiteCode)
         assertEquals(0.75f, roundTripped.weather.overlayOpacity, 0.001f)
     }
+
+    @Test
+    fun terrainSource_includesNaturalSatelliteDefaultAndBackfillsLegacyManifests() {
+        val def = OpenRadarManifest.defaultOpen()
+        assertEquals(
+            com.openradar.core.engine.manifest.TerrainSource.DEFAULT_SATELLITE_TERRAIN_URL,
+            def.terrainHillshade?.satelliteUrlTemplate,
+        )
+
+        val legacyManifestJson = """
+            {
+              "schemaVersion": 1,
+              "name": "Legacy Terrain Only",
+              "terrainHillshade": {
+                "type": "raster_dem_terrarium",
+                "urlTemplate": "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"
+              }
+            }
+        """.trimIndent()
+        val parsed = ManifestCodec.parse(legacyManifestJson).getOrThrow()
+        val merged = ManifestCodec.mergeWithDefaults(parsed)
+        assertEquals(
+            com.openradar.core.engine.manifest.TerrainSource.DEFAULT_SATELLITE_TERRAIN_URL,
+            merged.terrainHillshade?.satelliteUrlTemplate,
+        )
+    }
 }
