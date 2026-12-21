@@ -29,6 +29,7 @@ object SabreProtocol {
     private val json = Json {
         ignoreUnknownKeys = true
         isLenient = true
+        coerceInputValues = true
         encodeDefaults = true
         explicitNulls = false
     }
@@ -43,9 +44,12 @@ object SabreProtocol {
             ),
         )
 
-    fun parseDiscoveryResponse(rawJson: String): SabreDiscoveryResponse? = runCatching {
+    fun parseDiscoveryResponse(rawJson: String): SabreDiscoveryResponse? =
+        parseDiscoveryResponseResult(rawJson).getOrNull()
+
+    fun parseDiscoveryResponseResult(rawJson: String): Result<SabreDiscoveryResponse> = runCatching {
         json.decodeFromString<SabreDiscoveryResponse>(rawJson.removePrefix("\uFEFF").trim())
-    }.getOrNull()
+    }
 
     fun encodeFetchRequest(
         requestId: String,
@@ -62,9 +66,12 @@ object SabreProtocol {
         ),
     )
 
-    fun parseFetchResponse(rawJson: String): SabreFetchResponse? = runCatching {
+    fun parseFetchResponse(rawJson: String): SabreFetchResponse? =
+        parseFetchResponseResult(rawJson).getOrNull()
+
+    fun parseFetchResponseResult(rawJson: String): Result<SabreFetchResponse> = runCatching {
         json.decodeFromString<SabreFetchResponse>(rawJson.removePrefix("\uFEFF").trim())
-    }.getOrNull()
+    }
 
     fun encodeReportRequest(
         pos: GeoPoint,
@@ -129,8 +136,10 @@ object SabreProtocol {
         val kind = mapAlertTypeToThreatKind(rawType)
         val title = formatAlertTitle(rawType, kind, alert.streetName)
 
-        // SABRE spec uses UNIX epoch seconds; gracefully normalize milliseconds if ever provided.
-        val rawTs = alert.confirmTs ?: alert.reportTs
+        // SABRE spec uses UNIX epoch seconds (int or float); prefer the newest valid timestamp and normalize ms.
+        val reportLong = alert.reportTs.takeIf { it.isFinite() && it > 0.0 }?.toLong() ?: 0L
+        val confirmLong = alert.confirmTs?.takeIf { it.isFinite() && it > 0.0 }?.toLong() ?: 0L
+        val rawTs = maxOf(confirmLong, reportLong)
         val timestampMs = when {
             rawTs <= 0L -> nowMs
             rawTs < 10_000_000_000L -> rawTs * 1000L
@@ -282,8 +291,8 @@ data class SabreFetchResponseAlert(
     val lon: Double = Double.NaN,
     @SerialName("heading_deg") val headingDeg: Double = -720.0,
     @SerialName("street_name") val streetName: String? = null,
-    @SerialName("report_ts") val reportTs: Long = 0L,
-    @SerialName("confirm_ts") val confirmTs: Long? = null,
+    @SerialName("report_ts") val reportTs: Double = 0.0,
+    @SerialName("confirm_ts") val confirmTs: Double? = null,
     @SerialName("n_confirmations") val confirmations: Int = 0,
     @SerialName("is_response_accepted") val isResponseAccepted: Boolean = true,
     @SerialName("speed_limit") val speedLimit: Double? = null,

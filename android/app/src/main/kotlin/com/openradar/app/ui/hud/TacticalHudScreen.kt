@@ -18,6 +18,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -33,6 +34,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -41,31 +43,49 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.BrightnessAuto
 import androidx.compose.material.icons.filled.Campaign
+import androidx.compose.material.icons.filled.CarCrash
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Flag
+import androidx.compose.material.icons.filled.Flight
 import androidx.compose.material.icons.filled.ForkLeft
 import androidx.compose.material.icons.filled.ForkRight
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.LocalPolice
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Merge
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Navigation
+import androidx.compose.material.icons.filled.Pets
+import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Place
+import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.RampLeft
 import androidx.compose.material.icons.filled.RampRight
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.RoundaboutLeft
 import androidx.compose.material.icons.filled.Route
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Straight
+import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Terrain
 import androidx.compose.material.icons.filled.ThumbDown
 import androidx.compose.material.icons.filled.ThumbUp
+import androidx.compose.material.icons.filled.Traffic
 import androidx.compose.material.icons.filled.TurnLeft
 import androidx.compose.material.icons.filled.TurnRight
 import androidx.compose.material.icons.filled.TurnSharpLeft
@@ -73,6 +93,7 @@ import androidx.compose.material.icons.filled.TurnSharpRight
 import androidx.compose.material.icons.filled.TurnSlightLeft
 import androidx.compose.material.icons.filled.TurnSlightRight
 import androidx.compose.material.icons.filled.UTurnLeft
+import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material.icons.filled.WaterDrop
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -100,20 +121,26 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.openradar.app.engine.RadarEngineController
 import com.openradar.app.overlay.FloatingHudService
+import com.openradar.app.ui.map.GoogleMapsSurface
 import com.openradar.app.ui.map.LockstepMapSurface
 import com.openradar.app.ui.map.RallyTurnArrowRenderer
 import com.openradar.app.ui.obsidian.Obsidian
 import com.openradar.app.ui.settings.ObsidianSettingsStudio
 import com.openradar.app.voice.VoiceListenMode
+import com.openradar.app.voice.VoiceListenerState
 import com.openradar.core.data.sabre.SabrePluginState
 import com.openradar.core.data.sabre.SabreReportType
 import com.openradar.core.data.update.UpdateState
@@ -123,6 +150,7 @@ import com.openradar.core.engine.model.GpsHealthState
 import com.openradar.core.engine.model.MPS_TO_KPH
 import com.openradar.core.engine.model.MPS_TO_MPH
 import com.openradar.core.engine.model.MapThreat
+import com.openradar.core.engine.model.SpeedLimitSource
 import com.openradar.core.engine.model.ThreatKind
 import com.openradar.core.engine.model.ThreatSeverity
 import com.openradar.core.engine.navigation.ActiveNavigationState
@@ -133,14 +161,19 @@ import com.openradar.core.engine.rally.RallyCalloutCategory
 import com.openradar.core.engine.rally.RallyCopilotState
 import com.openradar.core.engine.rally.RallyPacenoteEngine
 import com.openradar.core.engine.settings.BackButtonAction
+import com.openradar.core.engine.settings.GoogleMapLayerMode
+import com.openradar.core.engine.settings.MapEngineMode
 import com.openradar.core.engine.settings.SavedDestination
 import com.openradar.core.engine.settings.SpeedLimitPosition
 import com.openradar.core.engine.settings.SpeedingEvaluator
 import com.openradar.core.engine.settings.SpeedingTier
+import com.openradar.core.engine.settings.ThemeMode
 import java.text.SimpleDateFormat
 import java.util.Date
 import com.openradar.core.engine.viewport.HudLayoutMode
 import com.openradar.core.engine.viewport.ViewportCenteringSolver
+import com.openradar.core.radar.DetectorConnectionState
+import com.openradar.core.radar.DetectorStatus
 import com.openradar.core.radar.RadarBand
 import com.openradar.core.radar.RadarBogey
 import com.openradar.core.radar.RadarDirection
@@ -148,15 +181,15 @@ import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.roundToInt
 
-private val PanelBg = Color(0xE60B111C)
-private val PanelBorder = Color(0xFF1E2D45)
-private val AccentCyan = Color(0xFF00D4FF)
-private val AccentGreen = Color(0xFF22C55E)
-private val AccentYellow = Color(0xFFFACC15)
-private val AccentAmber = Color(0xFFF59E0B)
-private val AccentRed = Color(0xFFEF4444)
-private val TextPrimary = Color(0xFFF8FAFC)
-private val TextMuted = Color(0xFF94A3B8)
+internal val PanelBg = Color(0xE60B111C)
+internal val PanelBorder = Color(0xFF1E2D45)
+internal val AccentCyan = Color(0xFF00D4FF)
+internal val AccentGreen = Color(0xFF22C55E)
+internal val AccentYellow = Color(0xFFFACC15)
+internal val AccentAmber = Color(0xFFF59E0B)
+internal val AccentRed = Color(0xFFEF4444)
+internal val TextPrimary = Color(0xFFF8FAFC)
+internal val TextMuted = Color(0xFF94A3B8)
 
 @Composable
 fun TacticalHudScreen(
@@ -193,6 +226,7 @@ fun TacticalHudScreen(
     var showSettingsStudio by remember { mutableStateOf(false) }
     var showNavSearchDialog by remember { mutableStateOf(false) }
     var showSabreReportDialog by remember { mutableStateOf(false) }
+    var showTelemetryDialog by remember { mutableStateOf(false) }
     var activeSabreToast by remember { mutableStateOf<String?>(null) }
     var droppedPin by remember { mutableStateOf<GeoPoint?>(null) }
     var showBackDialog by remember { mutableStateOf(false) }
@@ -250,61 +284,124 @@ fun TacticalHudScreen(
         val layoutSpec = remember(maxWidth, maxHeight) {
             ViewportCenteringSolver.resolveLayout(maxWidth.value, maxHeight.value)
         }
+        val navBannerVisible = navigationState.isActive || navigationState.isRouting || navigationState.errorMessage != null
+        val landscapeBottomInsetDp = if (layoutSpec.mode == HudLayoutMode.SIDE_RAIL_LEFT) {
+            layoutSpec.bottomInsetDp + if (navBannerVisible) 36f else 0f
+        } else {
+            layoutSpec.bottomInsetDp
+        }
+        val mapLayoutSpec = remember(layoutSpec, landscapeBottomInsetDp) {
+            if (layoutSpec.mode == HudLayoutMode.SIDE_RAIL_LEFT) {
+                layoutSpec.copy(bottomInsetDp = landscapeBottomInsetDp)
+            } else {
+                layoutSpec
+            }
+        }
 
-        // 1. Full-bleed 60 FPS Lockstep MapLibre Surface
-        LockstepMapSurface(
-            controller = controller,
-            engineState = engineState,
-            layoutSpec = layoutSpec,
-            styleUri = activeStyleUri,
-            terrainUrl = manifestState.manifest.terrainHillshade?.urlTemplate,
-            weatherTileUrl = resolvedWeatherUrl,
-            weatherMaxZoom = weatherResolution.maxZoom,
-            weatherOpacity = settings.weather.overlayOpacity,
-            heatmapUrl = manifestState.manifest.heatmap?.urlTemplate,
-            heatmapOpacity = manifestState.manifest.heatmap?.opacity ?: 0.55f,
-            mapTiltDeg = settings.display.mapTiltDeg,
-            zoomBias = settings.display.zoomBias,
-            navRoutePoints = navigationState.route?.geometry.orEmpty(),
-            navDestination = navigationState.route?.destination,
-            navDestinationName = navigationState.route?.destinationName.orEmpty(),
-            rallyPathPoints = rallyState.forwardPath,
-            rallyCallouts = rallyState.upcomingCallouts,
-            manualZoomDelta = manualZoomDelta,
-            recenterNonce = recenterNonce,
-            onFreePanChanged = { freePanMode = it },
-            onMapLongPress = { pt -> droppedPin = pt },
-            modifier = Modifier.fillMaxSize(),
-        )
+        // 1. Full-bleed 60 FPS Lockstep Map Surface (Dual Engine: Google Maps + Live Traffic OR Offline MapLibre)
+        val useGoogleMaps = controller.isGoogleMapsEngineActive(settings)
+        if (useGoogleMaps) {
+            GoogleMapsSurface(
+                controller = controller,
+                engineState = engineState,
+                layoutSpec = mapLayoutSpec,
+                googleLayerMode = settings.display.googleMapLayerMode,
+                terrainUrl = manifestState.manifest.terrainHillshade?.urlTemplate,
+                weatherTileUrl = resolvedWeatherUrl,
+                weatherMaxZoom = weatherResolution.maxZoom,
+                weatherOpacity = settings.weather.overlayOpacity,
+                heatmapUrl = manifestState.manifest.heatmap?.urlTemplate,
+                heatmapOpacity = manifestState.manifest.heatmap?.opacity ?: 0.55f,
+                mapTiltDeg = settings.display.mapTiltDeg,
+                zoomBias = settings.display.zoomBias,
+                navRoutePoints = navigationState.route?.geometry.orEmpty(),
+                navTrafficIntervals = navigationState.route?.trafficIntervals.orEmpty(),
+                navDestination = navigationState.route?.destination,
+                navDestinationName = navigationState.route?.destinationName.orEmpty(),
+                rallyPathPoints = rallyState.forwardPath,
+                rallyCallouts = rallyState.upcomingCallouts,
+                manualZoomDelta = manualZoomDelta,
+                recenterNonce = recenterNonce,
+                onFreePanChanged = { freePanMode = it },
+                onMapLongPress = { pt -> droppedPin = pt },
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            LockstepMapSurface(
+                controller = controller,
+                engineState = engineState,
+                layoutSpec = mapLayoutSpec,
+                styleUri = activeStyleUri,
+                terrainUrl = manifestState.manifest.terrainHillshade?.urlTemplate,
+                satelliteTerrainUrl = manifestState.manifest.terrainHillshade?.satelliteUrlTemplate,
+                weatherTileUrl = resolvedWeatherUrl,
+                weatherMaxZoom = weatherResolution.maxZoom,
+                weatherOpacity = settings.weather.overlayOpacity,
+                heatmapUrl = manifestState.manifest.heatmap?.urlTemplate,
+                heatmapOpacity = manifestState.manifest.heatmap?.opacity ?: 0.55f,
+                mapTiltDeg = settings.display.mapTiltDeg,
+                zoomBias = settings.display.zoomBias,
+                navRoutePoints = navigationState.route?.geometry.orEmpty(),
+                navDestination = navigationState.route?.destination,
+                navDestinationName = navigationState.route?.destinationName.orEmpty(),
+                rallyPathPoints = rallyState.forwardPath,
+                rallyCallouts = rallyState.upcomingCallouts,
+                manualZoomDelta = manualZoomDelta,
+                recenterNonce = recenterNonce,
+                onFreePanChanged = { freePanMode = it },
+                onMapLongPress = { pt -> droppedPin = pt },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+
+        // Active spatial threats (strictly in-path — never notify behind or off-path!)
+        val maxThreatBadges = 3
+        val spatialThreats = engineState.activeThreats
+            .filter { it.kind != ThreatKind.RADAR && it.kind != ThreatKind.LASER && !it.acknowledged && it.inPathOfTravel }
+            .take(maxThreatBadges)
 
         // 2. Adaptive Tactical HUD Chrome
         when (layoutSpec.mode) {
             HudLayoutMode.SIDE_RAIL_LEFT -> {
-                LeftTacticalSideRail(
+                // Symmetric Left & Right Control Ribbons sharing identical top alignment and padding
+                val topClearanceDp = settings.display.topLeftOverlayClearanceDp.coerceIn(0, 80)
+                val sideRibbonTopDp = if (layoutSpec.denseTypography) {
+                    (topClearanceDp.coerceAtMost(24) + 6).dp
+                } else if (topClearanceDp > 0) {
+                    (topClearanceDp + 14).dp
+                } else {
+                    12.dp
+                }
+                LeftControlRibbon(
                     state = engineState,
-                    rallyState = rallyState,
+                    themeMode = settings.display.themeMode,
                     rallyEnabled = settings.rally.enabled,
-                    railWidthDp = layoutSpec.railWidthDp,
-                    dense = layoutSpec.denseTypography,
-                    topClearanceDp = settings.display.topLeftOverlayClearanceDp,
-                    cautionOffset = settings.display.speedingCautionOffsetMph,
-                    severeOffset = settings.display.speedingAlertOffsetMph,
-                    speedLimitPosition = settings.display.speedLimitPosition,
-                    showStreet = settings.display.showStreetName,
+                    sabreEnabled = settings.sabre.enabled,
+                    sabreState = sabreState,
+                    voiceState = voiceState,
+                    compact = layoutSpec.denseTypography,
+                    onOpenReport = { showSabreReportDialog = true },
+                    onTriggerVoice = onTriggerVoiceCommand,
                     onToggleMute = controller::toggleMute,
                     onToggleRally = controller::toggleRallyCopilot,
                     onToggleTheme = controller::toggleDarkTheme,
                     onOpenSettings = { showSettingsStudio = true },
                     modifier = Modifier
-                        .align(Alignment.CenterStart)
-                        .fillMaxHeight()
-                        .padding(start = 4.dp, top = 4.dp, bottom = 4.dp),
+                        .align(Alignment.TopStart)
+                        .padding(
+                            start = 6.dp,
+                            top = sideRibbonTopDp,
+                            bottom = 6.dp,
+                        ),
                 )
+
                 RightMapControlStrip(
                     freePanMode = freePanMode,
+                    googleMapsActive = useGoogleMaps,
+                    googleLayerMode = settings.display.googleMapLayerMode,
+                    trafficEnabled = engineState.trafficOverlayEnabled,
                     terrainEnabled = engineState.terrainOverlayEnabled,
                     weatherEnabled = engineState.weatherOverlayEnabled,
-                    floatingHudRunning = floatingHudRunning,
                     navActive = navigationState.isActive,
                     compact = layoutSpec.denseTypography,
                     onZoomIn = { manualZoomDelta = (manualZoomDelta + 0.7f).coerceAtMost(3.5f) },
@@ -313,14 +410,88 @@ fun TacticalHudScreen(
                         manualZoomDelta = 0f
                         recenterNonce++
                     },
+                    onToggleTraffic = controller::toggleTrafficOverlay,
                     onToggleTerrain = controller::toggleTerrainOverlay,
                     onToggleWeather = controller::toggleWeatherOverlay,
-                    onToggleFloatingHud = toggleFloatingHud,
+                    onCycleMapMode = controller::cycleMapMode,
                     onOpenNavSearch = { showNavSearchDialog = true },
                     modifier = Modifier
-                        .align(Alignment.CenterEnd)
-                        .padding(end = 6.dp),
+                        .align(Alignment.TopEnd)
+                        .padding(
+                            end = 6.dp,
+                            top = sideRibbonTopDp,
+                            bottom = 6.dp,
+                        ),
                 )
+
+                // Bottom Stack: Full-width untruncated Navigation Box above the icon-only Bottom HUD Dock
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .padding(
+                            start = (layoutSpec.leftInsetDp + 4f).dp,
+                            end = (layoutSpec.rightInsetDp + 4f).dp,
+                            bottom = 6.dp,
+                        ),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    activeSabreToast?.let { msg ->
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = Color(0xEE0B1D16),
+                            border = BorderStroke(1.dp, AccentGreen.copy(alpha = 0.85f)),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Icon(Icons.Default.CheckCircle, null, tint = AccentGreen, modifier = Modifier.size(13.dp))
+                                Text(
+                                    text = msg,
+                                    color = AccentGreen,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 2,
+                                )
+                            }
+                        }
+                    }
+
+                    if (navBannerVisible) {
+                        BottomNavigationBanner(
+                            nav = navigationState,
+                            unitMetric = engineState.unitMetric,
+                            dense = layoutSpec.denseTypography,
+                            onCancel = controller::cancelNavigation,
+                            modifier = Modifier.widthIn(min = 240.dp, max = 430.dp),
+                        )
+                    }
+
+                    BottomHudDock(
+                        state = engineState,
+                        detectorStatus = detectorStatus,
+                        spatialThreats = spatialThreats,
+                        rallyState = rallyState,
+                        voiceState = voiceState,
+                        updateState = updateState,
+                        dense = layoutSpec.denseTypography,
+                        alertFilters = settings.alerts,
+                        cautionOffset = settings.display.speedingCautionOffsetMph,
+                        severeOffset = settings.display.speedingAlertOffsetMph,
+                        speedLimitPosition = settings.display.speedLimitPosition,
+                        onOpenTelemetry = { showTelemetryDialog = true },
+                        onMuteDetector = controller::muteDetector,
+                        onLockoutBogey = { controller.lockoutPrimaryBogey() },
+                        onAcknowledgeThreat = controller::acknowledgeThreat,
+                        onConfirmThreat = controller::confirmSabreAlert,
+                        onDiscardThreat = controller::discardSabreAlert,
+                        onTriggerVoice = onTriggerVoiceCommand,
+                        onInstallUpdate = controller::installReadyUpdate,
+                    )
+                }
             }
 
             HudLayoutMode.COMPACT_OVERLAY -> {
@@ -346,9 +517,11 @@ fun TacticalHudScreen(
                 )
                 RightMapControlStrip(
                     freePanMode = freePanMode,
+                    googleMapsActive = useGoogleMaps,
+                    googleLayerMode = settings.display.googleMapLayerMode,
+                    trafficEnabled = engineState.trafficOverlayEnabled,
                     terrainEnabled = engineState.terrainOverlayEnabled,
                     weatherEnabled = engineState.weatherOverlayEnabled,
-                    floatingHudRunning = floatingHudRunning,
                     navActive = navigationState.isActive,
                     compact = false,
                     onZoomIn = { manualZoomDelta = (manualZoomDelta + 0.7f).coerceAtMost(3.5f) },
@@ -357,9 +530,10 @@ fun TacticalHudScreen(
                         manualZoomDelta = 0f
                         recenterNonce++
                     },
+                    onToggleTraffic = controller::toggleTrafficOverlay,
                     onToggleTerrain = controller::toggleTerrainOverlay,
                     onToggleWeather = controller::toggleWeatherOverlay,
-                    onToggleFloatingHud = toggleFloatingHud,
+                    onCycleMapMode = controller::cycleMapMode,
                     onOpenNavSearch = { showNavSearchDialog = true },
                     modifier = Modifier
                         .align(Alignment.CenterEnd)
@@ -367,6 +541,7 @@ fun TacticalHudScreen(
                 )
                 BottomTacticalCard(
                     state = engineState,
+                    themeMode = settings.display.themeMode,
                     rallyState = rallyState,
                     rallyEnabled = settings.rally.enabled,
                     cardHeightDp = layoutSpec.bottomCardHeightDp,
@@ -384,58 +559,54 @@ fun TacticalHudScreen(
             }
         }
 
-        // 3. Live Uniden/V1G2 Bogey Banner + Multi-Alert Badge Stack (1–5 severity dots + tap-to-acknowledge!)
-        val leftPad = if (layoutSpec.mode == HudLayoutMode.SIDE_RAIL_LEFT) {
-            (layoutSpec.railWidthDp + 12f).dp
-        } else 10.dp
-        val topPad = if (layoutSpec.mode == HudLayoutMode.BOTTOM_CARD) 56.dp else 8.dp
+        // 3. Map-Floating Bogey / Nav / Alert Stack (portrait & ultra-compact modes ONLY; SIDE_RAIL_LEFT hosts all cards inside the rail)
+        if (layoutSpec.mode != HudLayoutMode.SIDE_RAIL_LEFT) {
+            val leftPad = 10.dp
+            val topPad = if (layoutSpec.mode == HudLayoutMode.BOTTOM_CARD) 56.dp else 44.dp
 
-        Column(
-            modifier = Modifier
-                .align(Alignment.TopStart)
-                .padding(start = leftPad, top = topPad, end = 52.dp),
-            verticalArrangement = Arrangement.spacedBy(5.dp),
-        ) {
-            val primaryBogey = detectorStatus.activeBogeys.firstOrNull()
-            if (primaryBogey != null) {
-                RadarBogeyBanner(
-                    bogey = primaryBogey,
-                    extraCount = (detectorStatus.activeBogeys.size - 1).coerceAtLeast(0),
-                    onMuteRd = controller::muteDetector,
-                    onLockoutRd = { controller.lockoutPrimaryBogey() },
-                )
-            }
+            Column(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(start = leftPad, top = topPad, end = 52.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                val primaryBogey = detectorStatus.activeBogeys.firstOrNull()
+                if (primaryBogey != null) {
+                    RadarBogeyBanner(
+                        bogey = primaryBogey,
+                        extraCount = (detectorStatus.activeBogeys.size - 1).coerceAtLeast(0),
+                        onMuteRd = controller::muteDetector,
+                        onLockoutRd = { controller.lockoutPrimaryBogey() },
+                    )
+                }
 
-            if (navigationState.isActive || navigationState.isRouting || navigationState.errorMessage != null) {
-                TurnByTurnBanner(
-                    nav = navigationState,
-                    unitMetric = engineState.unitMetric,
-                    onCancel = controller::cancelNavigation,
-                )
-            }
+                if (navigationState.isActive || navigationState.isRouting || navigationState.errorMessage != null) {
+                    TurnByTurnBanner(
+                        nav = navigationState,
+                        unitMetric = engineState.unitMetric,
+                        onCancel = controller::cancelNavigation,
+                    )
+                }
 
-            // Active spatial alert badges (strictly in-path threats — never notify behind or off-path!)
-            val maxThreatBadges = if (navigationState.isActive) 2 else 3
-            val spatialThreats = engineState.activeThreats
-                .filter { it.kind != ThreatKind.RADAR && it.kind != ThreatKind.LASER && !it.acknowledged && it.inPathOfTravel }
-                .take(maxThreatBadges)
-            spatialThreats.forEach { threat ->
-                TacticalAlertBadge(
-                    threat = threat,
-                    onAcknowledge = { controller.acknowledgeThreat(threat.id) },
-                    onConfirm = threat.sabreAlertId?.takeIf { threat.canVote }?.let { alertId ->
-                        { controller.confirmSabreAlert(threat.id, alertId) }
-                    },
-                    onDiscard = threat.sabreAlertId?.takeIf { threat.canVote }?.let { alertId ->
-                        { controller.discardSabreAlert(threat.id, alertId) }
-                    },
-                )
+                spatialThreats.forEach { threat ->
+                    TacticalAlertBadge(
+                        threat = threat,
+                        onAcknowledge = { controller.acknowledgeThreat(threat.id) },
+                        onConfirm = threat.sabreAlertId?.takeIf { threat.canVote }?.let { alertId ->
+                            { controller.confirmSabreAlert(threat.id, alertId) }
+                        },
+                        onDiscard = threat.sabreAlertId?.takeIf { threat.canVote }?.let { alertId ->
+                            { controller.discardSabreAlert(threat.id, alertId) }
+                        },
+                    )
+                }
             }
         }
 
-        // 4. Predictive Risk Score Gauge + WzSabre Quick Report + Optional Toast/Update Pill
-        if (layoutSpec.mode != HudLayoutMode.COMPACT_OVERLAY) {
-            val bottomPad = if (layoutSpec.mode == HudLayoutMode.BOTTOM_CARD) (layoutSpec.bottomCardHeightDp + 14f).dp else 10.dp
+        // 4. Map-Floating Risk / Report / Voice / Toast Strip (portrait BOTTOM_CARD mode ONLY; SIDE_RAIL_LEFT hosts all of these inside the rail)
+        if (layoutSpec.mode == HudLayoutMode.BOTTOM_CARD) {
+            val leftPad = 10.dp
+            val bottomPad = (layoutSpec.bottomCardHeightDp + 14f).dp
             Row(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
@@ -610,6 +781,20 @@ fun TacticalHudScreen(
             )
         }
 
+        // 7c. On-Demand Telemetry Popover (GPS, Detector Voltage, Risk Score, WzSabre)
+        if (showTelemetryDialog) {
+            TelemetryStatusDialog(
+                state = engineState,
+                detectorStatus = detectorStatus,
+                sabreState = sabreState,
+                onOpenSettings = {
+                    showTelemetryDialog = false
+                    showSettingsStudio = true
+                },
+                onDismiss = { showTelemetryDialog = false },
+            )
+        }
+
         // 7. Highway Radar–style Back Button Action Dialog
         if (showBackDialog) {
             Dialog(onDismissRequest = { showBackDialog = false }) {
@@ -663,10 +848,10 @@ fun TacticalHudScreen(
                 unitMetric = engineState.unitMetric,
                 navActive = navigationState.isActive,
                 onSearch = controller::searchDestinations,
-                onSelectDestination = { pt, name, sub ->
+                onSelectDestination = { pt, name, sub, placeId ->
                     showNavSearchDialog = false
                     controller.clearDestinationSearch()
-                    controller.startNavigationTo(pt, name, sub)
+                    controller.startNavigationTo(pt, name, sub, placeId = placeId)
                 },
                 onCancelRoute = {
                     controller.cancelNavigation()
@@ -1047,10 +1232,10 @@ private fun RadarBogeyBanner(
                     if (extraCount > 0) {
                         Text("+$extraCount", color = AccentAmber, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     }
-                    if (bogey.muted) {
+                    bogey.muteBadgeLabel?.let { badge ->
                         Text(
-                            text = if (bogey.lockedOut) "LOCKED" else "MUTED",
-                            color = TextMuted,
+                            text = badge,
+                            color = if (bogey.muted) TextMuted else AccentCyan,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Bold,
                         )
@@ -1102,7 +1287,7 @@ private fun RadarBogeyBanner(
     }
 }
 
-private data class SpeedingBorderStyle(
+internal data class SpeedingBorderStyle(
     val outerBorder: BorderStroke,
     val podBorder: BorderStroke,
     val podBg: Color,
@@ -1111,7 +1296,7 @@ private data class SpeedingBorderStyle(
 )
 
 @Composable
-private fun rememberSpeedingBorderStyle(tier: SpeedingTier): SpeedingBorderStyle {
+internal fun rememberSpeedingBorderStyle(tier: SpeedingTier): SpeedingBorderStyle {
     return when (tier) {
         SpeedingTier.NONE -> SpeedingBorderStyle(
             outerBorder = BorderStroke(1.dp, PanelBorder),
@@ -1163,246 +1348,15 @@ private fun rememberSpeedingBorderStyle(tier: SpeedingTier): SpeedingBorderStyle
     }
 }
 
-@Composable
-private fun LeftTacticalSideRail(
-    state: EngineState,
-    rallyState: RallyCopilotState,
-    rallyEnabled: Boolean,
-    railWidthDp: Float,
-    dense: Boolean,
-    topClearanceDp: Int,
-    cautionOffset: Int,
-    severeOffset: Int,
-    speedLimitPosition: SpeedLimitPosition,
-    showStreet: Boolean,
-    onToggleMute: () -> Unit,
-    onToggleRally: () -> Unit,
-    onToggleTheme: () -> Unit,
-    onOpenSettings: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val speed = if (state.unitMetric) {
-        state.pose?.speedKph?.roundToInt() ?: 0
-    } else {
-        state.pose?.speedMph?.roundToInt() ?: 0
-    }
-    val psl = state.postedSpeedLimitMps?.let {
-        (it * if (state.unitMetric) MPS_TO_KPH else MPS_TO_MPH).roundToInt()
-    }
-    val speedingTier = SpeedingEvaluator.evaluate(
-        currentSpeed = speed,
-        speedLimit = psl,
-        cautionOffset = cautionOffset,
-        severeOffset = severeOffset,
-    )
-    val overDelta = if (psl != null && speed > psl) speed - psl else 0
-    val pulseStyle = rememberSpeedingBorderStyle(speedingTier)
-
-    Surface(
-        modifier = modifier.width(railWidthDp.dp),
-        shape = RoundedCornerShape(14.dp),
-        color = PanelBg,
-        border = pulseStyle.outerBorder,
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(start = 8.dp, end = 8.dp, top = (8 + topClearanceDp.coerceIn(0, 80)).dp, bottom = 6.dp),
-            verticalArrangement = Arrangement.SpaceBetween,
-        ) {
-            // Top Telemetry Header (GPS Lock + Detector Link)
-            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    GpsHealthDot(state.health)
-                    Text(
-                        text = formatGpsBadge(state),
-                        color = TextPrimary,
-                        fontSize = if (dense) 11.sp else 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                Text(
-                    text = state.detectorLabel,
-                    color = if (state.detectorConnected) AccentCyan else TextMuted,
-                    fontSize = 10.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                HorizontalDivider(color = PanelBorder.copy(alpha = 0.7f), modifier = Modifier.padding(top = 3.dp))
-            }
-
-            // Center Speed + Tucked Speed Limit Pod (fills left rail cleanly with zero wasted space)
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .padding(vertical = 6.dp),
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = pulseStyle.podBg,
-                    border = pulseStyle.podBorder,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(if (dense) 6.dp else 8.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 6.dp, vertical = if (dense) 8.dp else 10.dp),
-                    ) {
-                        val speedBlock: @Composable () -> Unit = {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Text(
-                                    text = "$speed",
-                                    color = pulseStyle.speedColor,
-                                    fontSize = if (dense) 44.sp else 54.sp,
-                                    fontWeight = FontWeight.Black,
-                                    fontFamily = FontFamily.Monospace,
-                                    lineHeight = if (dense) 44.sp else 54.sp,
-                                )
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Text(
-                                        text = if (state.unitMetric) "KM/H" else "MPH",
-                                        color = pulseStyle.accentColor ?: TextMuted,
-                                        fontSize = 10.5.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        letterSpacing = 0.8.sp,
-                                    )
-                                    if (speedingTier != SpeedingTier.NONE && overDelta > 0) {
-                                        val deltaAccent = pulseStyle.accentColor ?: AccentRed
-                                        Box(
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(4.dp))
-                                                .background(deltaAccent.copy(alpha = 0.22f))
-                                                .border(1.dp, deltaAccent.copy(alpha = 0.85f), RoundedCornerShape(4.dp))
-                                                .padding(horizontal = 5.dp, vertical = 1.dp),
-                                        ) {
-                                            Text(
-                                                text = "+$overDelta",
-                                                color = deltaAccent,
-                                                fontSize = 10.sp,
-                                                fontWeight = FontWeight.Black,
-                                                fontFamily = FontFamily.Monospace,
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        val limitBlock: @Composable () -> Unit = {
-                            PslSignCard(
-                                limitValue = psl,
-                                dense = dense,
-                                speedingTier = speedingTier,
-                            )
-                        }
-
-                        if (speedLimitPosition == SpeedLimitPosition.ABOVE) {
-                            limitBlock()
-                            speedBlock()
-                        } else {
-                            speedBlock()
-                            limitBlock()
-                        }
-                    }
-                }
-
-                if (showStreet && !state.currentStreetName.isNullOrBlank()) {
-                    Spacer(Modifier.height(5.dp))
-                    Text(
-                        text = state.currentStreetName!!,
-                        color = TextMuted,
-                        fontSize = 10.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        textAlign = TextAlign.Center,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        lineHeight = 13.sp,
-                    )
-                }
-
-                if (rallyState.active) {
-                    Spacer(Modifier.height(6.dp))
-                    RallyTurnArrowStrip(
-                        rally = rallyState,
-                        currentSpeedMph = state.pose?.speedMph ?: 0.0,
-                        compact = dense,
-                    )
-                }
-            }
-
-            // Bottom Quick Controls (Mute · Rally Co-Pilot · Theme · Settings)
-            Column {
-                HorizontalDivider(color = PanelBorder.copy(alpha = 0.7f), modifier = Modifier.padding(bottom = 3.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceEvenly,
-                ) {
-                    val iconBtnDp = if (dense) 30.dp else 32.dp
-                    val iconSz = if (dense) 16.dp else 18.dp
-                    IconButton(onClick = onToggleMute, modifier = Modifier.size(iconBtnDp)) {
-                        Icon(
-                            imageVector = if (state.audioMuted) {
-                                Icons.AutoMirrored.Filled.VolumeOff
-                            } else {
-                                Icons.AutoMirrored.Filled.VolumeUp
-                            },
-                            contentDescription = "Mute",
-                            tint = if (state.audioMuted) AccentAmber else TextPrimary,
-                            modifier = Modifier.size(iconSz),
-                        )
-                    }
-                    IconButton(
-                        onClick = onToggleRally,
-                        modifier = Modifier
-                            .size(iconBtnDp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (rallyEnabled) AccentAmber.copy(alpha = 0.22f) else Color.Transparent)
-                            .border(
-                                width = if (rallyEnabled) 1.dp else 0.dp,
-                                color = if (rallyEnabled) AccentAmber.copy(alpha = 0.85f) else Color.Transparent,
-                                shape = RoundedCornerShape(8.dp),
-                            ),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Route,
-                            contentDescription = "Rally Co-Pilot",
-                            tint = if (rallyEnabled) AccentAmber else TextMuted,
-                            modifier = Modifier.size(iconSz),
-                        )
-                    }
-                    IconButton(onClick = onToggleTheme, modifier = Modifier.size(iconBtnDp)) {
-                        Icon(
-                            imageVector = if (state.darkTheme) Icons.Default.LightMode else Icons.Default.DarkMode,
-                            contentDescription = "Theme",
-                            tint = TextPrimary,
-                            modifier = Modifier.size(iconSz),
-                        )
-                    }
-                    IconButton(onClick = onOpenSettings, modifier = Modifier.size(iconBtnDp)) {
-                        Icon(
-                            imageVector = Icons.Default.Settings,
-                            contentDescription = "Settings Studio",
-                            tint = AccentCyan,
-                            modifier = Modifier.size(iconSz),
-                        )
-                    }
-                }
-            }
-        }
-    }
+internal fun threatIconFor(kind: ThreatKind) = when (kind) {
+    ThreatKind.POLICE -> Icons.Default.LocalPolice
+    ThreatKind.CAMERA, ThreatKind.ALPR -> Icons.Default.PhotoCamera
+    ThreatKind.AIRCRAFT -> Icons.Default.Flight
+    ThreatKind.ACCIDENT -> Icons.Default.CarCrash
+    ThreatKind.STOPPED_VEHICLE -> Icons.Default.DirectionsCar
+    ThreatKind.ANIMAL -> Icons.Default.Pets
+    ThreatKind.POTHOLE, ThreatKind.OBJECT_ON_ROAD, ThreatKind.HAZARD -> Icons.Default.WarningAmber
+    ThreatKind.RADAR, ThreatKind.LASER -> Icons.Default.Radar
 }
 
 @Composable
@@ -1484,6 +1438,7 @@ private fun TopStatusBanner(state: EngineState, modifier: Modifier = Modifier) {
 @Composable
 private fun BottomTacticalCard(
     state: EngineState,
+    themeMode: ThemeMode = ThemeMode.AUTO_SUN,
     rallyState: RallyCopilotState,
     rallyEnabled: Boolean,
     cardHeightDp: Float,
@@ -1553,7 +1508,7 @@ private fun BottomTacticalCard(
                     }
                 }
                 if (psl != null) {
-                    PslSignCard(limitValue = psl, dense = true, speedingTier = speedingTier)
+                    PslSignCard(limitValue = psl, dense = true, speedLimitSource = state.speedLimitSource)
                 }
             }
 
@@ -1594,9 +1549,17 @@ private fun BottomTacticalCard(
                     }
                     IconButton(onClick = onToggleTheme, modifier = Modifier.size(36.dp)) {
                         Icon(
-                            if (state.darkTheme) Icons.Default.LightMode else Icons.Default.DarkMode,
-                            "Theme",
-                            tint = TextPrimary,
+                            imageVector = when (themeMode) {
+                                ThemeMode.DAY -> Icons.Default.LightMode
+                                ThemeMode.AUTO_SUN -> Icons.Default.BrightnessAuto
+                                ThemeMode.NIGHT -> Icons.Default.DarkMode
+                            },
+                            contentDescription = "Theme: ${themeMode.name}",
+                            tint = when (themeMode) {
+                                ThemeMode.DAY -> AccentAmber
+                                ThemeMode.AUTO_SUN -> AccentCyan
+                                ThemeMode.NIGHT -> TextPrimary
+                            },
                         )
                     }
                     IconButton(onClick = onOpenSettings, modifier = Modifier.size(36.dp)) {
@@ -1749,7 +1712,7 @@ private fun TurnByTurnBanner(
  * current vehicle speed relative to each corner's target entry speed.
  */
 @Composable
-private fun RallyTurnArrowStrip(
+internal fun RallyTurnArrowStrip(
     rally: RallyCopilotState,
     currentSpeedMph: Double,
     compact: Boolean,
@@ -1831,7 +1794,7 @@ private fun NavigationSearchDialog(
     unitMetric: Boolean,
     navActive: Boolean,
     onSearch: (String) -> Unit,
-    onSelectDestination: (GeoPoint, String, String) -> Unit,
+    onSelectDestination: (GeoPoint, String, String, String?) -> Unit,
     onCancelRoute: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -1901,7 +1864,7 @@ private fun NavigationSearchDialog(
                     Text("SEARCH RESULTS", color = Obsidian.Cyan, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.8.sp)
                     results.forEach { place ->
                         Surface(
-                            onClick = { onSelectDestination(GeoPoint(place.lat, place.lon), place.name, place.subtitle) },
+                            onClick = { onSelectDestination(GeoPoint(place.lat, place.lon), place.name, place.subtitle, place.googlePlaceId) },
                             shape = RoundedCornerShape(10.dp),
                             color = Obsidian.Tile,
                             border = BorderStroke(1.dp, Obsidian.Border),
@@ -1937,7 +1900,7 @@ private fun NavigationSearchDialog(
                     Text("RECENT & SAVED", color = Obsidian.TextSecondary, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.8.sp)
                     savedDestinations.take(6).forEach { saved ->
                         Surface(
-                            onClick = { onSelectDestination(GeoPoint(saved.lat, saved.lon), saved.name, saved.subtitle) },
+                            onClick = { onSelectDestination(GeoPoint(saved.lat, saved.lon), saved.name, saved.subtitle, saved.googlePlaceId) },
                             shape = RoundedCornerShape(10.dp),
                             color = Obsidian.Tile,
                             border = BorderStroke(1.dp, Obsidian.Border),
@@ -1970,7 +1933,7 @@ private fun NavigationSearchDialog(
     }
 }
 
-private fun maneuverIconFor(m: NavManeuverType) = when (m) {
+internal fun maneuverIconFor(m: NavManeuverType) = when (m) {
     NavManeuverType.LEFT -> Icons.Default.TurnLeft
     NavManeuverType.SHARP_LEFT -> Icons.Default.TurnSharpLeft
     NavManeuverType.SLIGHT_LEFT -> Icons.Default.TurnSlightLeft
@@ -1991,23 +1954,26 @@ private fun maneuverIconFor(m: NavManeuverType) = when (m) {
 @Composable
 private fun RightMapControlStrip(
     freePanMode: Boolean,
+    googleMapsActive: Boolean,
+    googleLayerMode: GoogleMapLayerMode,
+    trafficEnabled: Boolean,
     terrainEnabled: Boolean,
     weatherEnabled: Boolean,
-    floatingHudRunning: Boolean,
     navActive: Boolean,
     compact: Boolean,
     onZoomIn: () -> Unit,
     onZoomOut: () -> Unit,
     onRecenter: () -> Unit,
+    onToggleTraffic: () -> Unit,
     onToggleTerrain: () -> Unit,
     onToggleWeather: () -> Unit,
-    onToggleFloatingHud: () -> Unit,
+    onCycleMapMode: () -> Unit,
     onOpenNavSearch: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val btnSize = if (compact) 33.dp else 37.dp
-    val iconSize = if (compact) 17.dp else 19.dp
-    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 6.dp)) {
+    val btnSize = if (compact) 33.dp else 36.dp
+    val iconSize = if (compact) 17.dp else 18.dp
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 5.dp)) {
         SmallMapButton(onClick = onOpenNavSearch, highlight = navActive, sizeDp = btnSize) {
             Icon(
                 Icons.Default.Navigation,
@@ -2030,13 +1996,24 @@ private fun RightMapControlStrip(
                 modifier = Modifier.size(iconSize),
             )
         }
-        SmallMapButton(onClick = onToggleTerrain, highlight = terrainEnabled, accent = AccentGreen, sizeDp = btnSize) {
-            Icon(
-                Icons.Default.Terrain,
-                "3D Terrain",
-                tint = if (terrainEnabled) AccentGreen else TextMuted,
-                modifier = Modifier.size(iconSize),
-            )
+        if (googleMapsActive) {
+            SmallMapButton(onClick = onToggleTraffic, highlight = trafficEnabled, accent = AccentGreen, sizeDp = btnSize) {
+                Icon(
+                    Icons.Default.Traffic,
+                    "Live Google Traffic",
+                    tint = if (trafficEnabled) AccentGreen else TextMuted,
+                    modifier = Modifier.size(iconSize),
+                )
+            }
+        } else {
+            SmallMapButton(onClick = onToggleTerrain, highlight = terrainEnabled, accent = AccentGreen, sizeDp = btnSize) {
+                Icon(
+                    Icons.Default.Terrain,
+                    "3D Terrain",
+                    tint = if (terrainEnabled) AccentGreen else TextMuted,
+                    modifier = Modifier.size(iconSize),
+                )
+            }
         }
         SmallMapButton(onClick = onToggleWeather, highlight = weatherEnabled, sizeDp = btnSize) {
             Icon(
@@ -2046,11 +2023,16 @@ private fun RightMapControlStrip(
                 modifier = Modifier.size(iconSize),
             )
         }
-        SmallMapButton(onClick = onToggleFloatingHud, highlight = floatingHudRunning, accent = AccentAmber, sizeDp = btnSize) {
+        val mapModeAccent = when {
+            !googleMapsActive -> AccentCyan
+            googleLayerMode == GoogleMapLayerMode.SATELLITE -> AccentAmber
+            else -> AccentGreen
+        }
+        SmallMapButton(onClick = onCycleMapMode, highlight = true, accent = mapModeAccent, sizeDp = btnSize) {
             Icon(
                 Icons.Default.Layers,
-                "Floating HUD",
-                tint = if (floatingHudRunning) AccentAmber else TextMuted,
+                "Switch Map Mode",
+                tint = mapModeAccent,
                 modifier = Modifier.size(iconSize),
             )
         }
@@ -2058,11 +2040,12 @@ private fun RightMapControlStrip(
 }
 
 @Composable
-private fun SmallMapButton(
+internal fun SmallMapButton(
     onClick: () -> Unit,
     highlight: Boolean = false,
     accent: Color = AccentCyan,
-    sizeDp: androidx.compose.ui.unit.Dp = 38.dp,
+    sizeDp: androidx.compose.ui.unit.Dp = 36.dp,
+    badgeDotColor: Color? = null,
     content: @Composable () -> Unit,
 ) {
     Surface(
@@ -2072,12 +2055,24 @@ private fun SmallMapButton(
         color = PanelBg,
         border = BorderStroke(1.dp, if (highlight) accent else PanelBorder),
     ) {
-        Box(contentAlignment = Alignment.Center) { content() }
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            content()
+            if (badgeDotColor != null) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 3.dp, end = 3.dp)
+                        .size(5.5.dp)
+                        .clip(CircleShape)
+                        .background(badgeDotColor),
+                )
+            }
+        }
     }
 }
 
 @Composable
-private fun GpsHealthDot(health: GpsHealthState) {
+internal fun GpsHealthDot(health: GpsHealthState, sizeDp: Dp = 10.dp) {
     val color = when (health) {
         GpsHealthState.RACEBOX_LOCK -> AccentCyan
         GpsHealthState.SYSTEM_LOCK -> AccentGreen
@@ -2086,7 +2081,7 @@ private fun GpsHealthDot(health: GpsHealthState) {
     }
     Box(
         modifier = Modifier
-            .size(10.dp)
+            .size(sizeDp)
             .clip(CircleShape)
             .background(color),
     )
@@ -2096,7 +2091,7 @@ private fun GpsHealthDot(health: GpsHealthState) {
 private fun PslSignCard(
     limitValue: Int?,
     dense: Boolean,
-    speedingTier: SpeedingTier,
+    speedLimitSource: SpeedLimitSource = SpeedLimitSource.NONE,
 ) {
     if (limitValue == null) {
         Box(
@@ -2119,21 +2114,21 @@ private fun PslSignCard(
         return
     }
 
-    val outerRingColor = when (speedingTier) {
-        SpeedingTier.SEVERE_RED -> AccentRed
-        SpeedingTier.CAUTION_YELLOW -> AccentYellow
-        SpeedingTier.NONE -> Color(0xFF334155)
+    val (outerRingColor, headerLabel, headerColor) = when (speedLimitSource) {
+        SpeedLimitSource.MAP_FRESH -> Triple(AccentYellow, "MAP LIMIT", Color(0xFFA16207))
+        SpeedLimitSource.STALE -> Triple(AccentRed, "STALE LIMIT", Color(0xFFB91C1C))
+        SpeedLimitSource.NONE -> Triple(Color(0xFF334155), "SPEED LIMIT", Color(0xFF0F172A))
     }
     Box(
         modifier = Modifier
             .clip(RoundedCornerShape(8.dp))
             .background(Color(0xFFF8FAFC))
             .border(
-                width = if (speedingTier == SpeedingTier.NONE) 1.5.dp else 2.dp,
+                width = if (speedLimitSource == SpeedLimitSource.NONE) 1.5.dp else 2.5.dp,
                 color = outerRingColor,
                 shape = RoundedCornerShape(8.dp),
             )
-            .padding(2.dp),
+            .padding(2.5.dp),
         contentAlignment = Alignment.Center,
     ) {
         Column(
@@ -2147,8 +2142,8 @@ private fun PslSignCard(
                 ),
         ) {
             Text(
-                text = "SPEED LIMIT",
-                color = Color(0xFF0F172A),
+                text = headerLabel,
+                color = headerColor,
                 fontSize = if (dense) 7.sp else 8.sp,
                 fontWeight = FontWeight.ExtraBold,
                 letterSpacing = 0.5.sp,
@@ -2166,7 +2161,7 @@ private fun PslSignCard(
     }
 }
 
-private fun formatGpsBadge(state: EngineState): String {
+internal fun formatGpsBadge(state: EngineState): String {
     val hz = state.gpsRateHz.roundToInt()
     return when (state.health) {
         GpsHealthState.RACEBOX_LOCK -> if (hz >= 2) "RB ${hz}Hz" else "RB LOCK"

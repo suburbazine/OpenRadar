@@ -47,6 +47,12 @@ class UnidenBleDriver(
     )
     override val status: StateFlow<DetectorStatus> = _status.asStateFlow()
 
+    private val _hardwareSettings = MutableStateFlow(UnidenHardwareSettingsState())
+    override val hardwareSettings: StateFlow<UnidenHardwareSettingsState> = _hardwareSettings.asStateFlow()
+
+    @Volatile private var softwareRevTag: String = ""
+    private val pendingSettingsReadback = Runnable { refreshHardwareSettings() }
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private val gattOpQueue = ArrayDeque<() -> Unit>()
     private var gattOpInFlight = false
@@ -72,6 +78,7 @@ class UnidenBleDriver(
     override fun stop() {
         running = false
         mainHandler.removeCallbacks(reconnectRunnable)
+        mainHandler.removeCallbacks(pendingSettingsReadback)
         stopScan()
         gattOpQueue.clear()
         gattOpInFlight = false
@@ -81,6 +88,8 @@ class UnidenBleDriver(
         } catch (_: Throwable) {
         }
         gatt = null
+        softwareRevTag = ""
+        _hardwareSettings.value = UnidenHardwareSettingsState()
         _status.value = DetectorStatus(
             driverId = driverId,
             displayName = displayName,
@@ -98,6 +107,76 @@ class UnidenBleDriver(
 
     override fun requestUserMark(add: Boolean) {
         sendAsciiCommand(UnidenProtocolParser.cmdUserMark(add))
+    }
+
+    override fun setDarkMode(dark: Boolean) {
+        // W=102 (Dim): 1 = Dark, 5 = Auto (or 4 = Bright)
+        writeHardwareSetting(UnidenSettingIdx.DIM_LEVEL, if (dark) 1 else 5)
+    }
+
+    @SuppressLint("MissingPermission")
+    override fun refreshHardwareSettings() {
+        val g = gatt ?: return
+        val dataSvc = g.getService(UnidenGattUuids.DATA_SERVICE) ?: return
+        val settingsCh = dataSvc.getCharacteristic(UnidenGattUuids.CHAR_SETTINGS_1) ?: return
+        enqueueGattOp {
+            if (!g.readCharacteristic(settingsCh)) advanceQueue()
+        }
+    }
+
+    override fun writeHardwareSetting(writeIndex: Int, value: Int): Boolean {
+        val g = gatt ?: return false
+        val cmdService = g.getService(UnidenGattUuids.COMMAND_SERVICE) ?: return false
+        if (cmdService.getCharacteristic(UnidenGattUuids.CHAR_CMD_WRITE) == null) return false
+
+        // Optimistically update local snapshot for instant UI feedback (skip danger one-shot actions)
+        val def = UnidenSettingsSchema.BY_WRITE_INDEX[writeIndex]
+        if (def?.kind != UnidenSettingKind.ACTION_DANGER) {
+            _hardwareSettings.update { st ->
+                if (!st.loaded) st
+                else st.copy(
+                    valuesByWriteIndex = st.valuesByWriteIndex + (writeIndex to value),
+                    lastUpdatedEpochMs = System.currentTimeMillis(),
+                )
+            }
+        }
+        sendAsciiCommand(UnidenSettingsCodec.encodeWriteCommand(writeIndex, value))
+        // Schedule read-back verification in case detector FW doesn't push Settings 1 notify
+        mainHandler.removeCallbacks(pendingSettingsReadback)
+        mainHandler.postDelayed(pendingSettingsReadback, 450L)
+        return true
+    }
+
+    override fun writeHardwareSettingsBatch(updates: List<Pair<Int, Int>>): Boolean {
+        if (updates.isEmpty()) return false
+        val g = gatt ?: return false
+        val cmdService = g.getService(UnidenGattUuids.COMMAND_SERVICE) ?: return false
+        if (cmdService.getCharacteristic(UnidenGattUuids.CHAR_CMD_WRITE) == null) return false
+
+        updates.forEachIndexed { idx, (wIdx, value) ->
+            val def = UnidenSettingsSchema.BY_WRITE_INDEX[wIdx]
+            if (def?.kind != UnidenSettingKind.ACTION_DANGER) {
+                _hardwareSettings.update { st ->
+                    if (!st.loaded) st
+                    else st.copy(
+                        valuesByWriteIndex = st.valuesByWriteIndex + (wIdx to value),
+                        lastUpdatedEpochMs = System.currentTimeMillis(),
+                    )
+                }
+            }
+            val delayMs = idx * 85L
+            if (delayMs == 0L) {
+                sendAsciiCommand(UnidenSettingsCodec.encodeWriteCommand(wIdx, value))
+            } else {
+                mainHandler.postDelayed(
+                    { sendAsciiCommand(UnidenSettingsCodec.encodeWriteCommand(wIdx, value)) },
+                    delayMs,
+                )
+            }
+        }
+        mainHandler.removeCallbacks(pendingSettingsReadback)
+        mainHandler.postDelayed(pendingSettingsReadback, updates.size * 85L + 450L)
+        return true
     }
 
     @SuppressLint("MissingPermission")
@@ -208,15 +287,17 @@ class UnidenBleDriver(
             if (newState == BluetoothProfile.STATE_CONNECTED && statusCode == BluetoothGatt.GATT_SUCCESS) {
                 gattOpQueue.clear()
                 gattOpInFlight = false
-                // Request >= 247 MTU so full ~55-byte multi-bogey alert packets are never truncated
-                if (!g.requestMtu(247)) {
+                // Request 512-byte MTU (matching R/Tach 0x200) so full ~240-byte Settings 1 and alert packets arrive intact
+                if (!g.requestMtu(512)) {
                     g.discoverServices()
                 }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED || statusCode != BluetoothGatt.GATT_SUCCESS) {
                 runCatching { g.close() }
                 if (gatt === g) gatt = null
+                mainHandler.removeCallbacks(pendingSettingsReadback)
                 gattOpQueue.clear()
                 gattOpInFlight = false
+                _hardwareSettings.value = UnidenHardwareSettingsState()
                 _status.update {
                     it.copy(
                         connectionState = DetectorConnectionState.DISCONNECTED,
@@ -241,7 +322,7 @@ class UnidenBleDriver(
 
             _status.update { it.copy(connectionState = DetectorConnectionState.CONNECTED) }
 
-            // 1. Read optional Device Info strings
+            // 1. Read Device Info strings (Model, Firmware, Software Rev)
             g.getService(UnidenGattUuids.DEVICE_INFO_SERVICE)?.let { dis ->
                 dis.getCharacteristic(UnidenGattUuids.CHAR_MODEL_NUMBER)?.let { ch ->
                     enqueueGattOp { if (!g.readCharacteristic(ch)) advanceQueue() }
@@ -249,11 +330,21 @@ class UnidenBleDriver(
                 dis.getCharacteristic(UnidenGattUuids.CHAR_FIRMWARE_REV)?.let { ch ->
                     enqueueGattOp { if (!g.readCharacteristic(ch)) advanceQueue() }
                 }
+                dis.getCharacteristic(UnidenGattUuids.CHAR_SOFTWARE_REV)?.let { ch ->
+                    enqueueGattOp { if (!g.readCharacteristic(ch)) advanceQueue() }
+                }
             }
 
-            // 2. Subscribe to Alerts & Telemetry sequentially
+            // 2. Subscribe to Alerts, Telemetry, Settings 1 & Command Response sequentially
             dataSvc.getCharacteristic(UnidenGattUuids.CHAR_ALERTS)?.let { enableNotifyQueued(g, it) }
             dataSvc.getCharacteristic(UnidenGattUuids.CHAR_TELEMETRY)?.let { enableNotifyQueued(g, it) }
+            dataSvc.getCharacteristic(UnidenGattUuids.CHAR_SETTINGS_1)?.let { settingsCh ->
+                enableNotifyQueued(g, settingsCh)
+                enqueueGattOp { if (!g.readCharacteristic(settingsCh)) advanceQueue() }
+            }
+            g.getService(UnidenGattUuids.COMMAND_SERVICE)
+                ?.getCharacteristic(UnidenGattUuids.CHAR_CMD_RESPONSE)
+                ?.let { enableNotifyQueued(g, it) }
         }
 
         override fun onCharacteristicRead(
@@ -331,21 +422,66 @@ class UnidenBleDriver(
     }
 
     private fun handleReadValue(ch: BluetoothGattCharacteristic, value: ByteArray) {
-        val str = value.toString(Charsets.UTF_8).trim().trim('\u0000')
         when (ch.uuid) {
-            UnidenGattUuids.CHAR_MODEL_NUMBER -> if (str.isNotEmpty()) {
-                _status.update { it.copy(modelName = str, displayName = "Uniden $str") }
+            UnidenGattUuids.CHAR_MODEL_NUMBER -> {
+                val str = value.toString(Charsets.UTF_8).trim().trim('\u0000')
+                if (str.isNotEmpty()) {
+                    _status.update { it.copy(modelName = str, displayName = "Uniden $str") }
+                    _hardwareSettings.update { it.copy(modelTag = str) }
+                }
             }
-            UnidenGattUuids.CHAR_FIRMWARE_REV -> if (str.isNotEmpty()) {
-                _status.update { it.copy(firmwareVersion = str) }
+            UnidenGattUuids.CHAR_FIRMWARE_REV -> {
+                val str = value.toString(Charsets.UTF_8).trim().trim('\u0000')
+                if (str.isNotEmpty()) {
+                    _status.update { it.copy(firmwareVersion = str) }
+                    _hardwareSettings.update { it.copy(firmwareTag = str) }
+                }
+            }
+            UnidenGattUuids.CHAR_SOFTWARE_REV -> {
+                val str = value.toString(Charsets.UTF_8).trim().trim('\u0000')
+                if (str.isNotEmpty()) {
+                    softwareRevTag = str
+                    _hardwareSettings.update { it.copy(softwareTag = str) }
+                }
+            }
+            UnidenGattUuids.CHAR_SETTINGS_1 -> {
+                handleSettingsBlob(value)
+            }
+            UnidenGattUuids.CHAR_CMD_RESPONSE -> {
+                val ack = value.toString(Charsets.UTF_8).trim().trim('\u0000')
+                if (ack.isNotEmpty()) {
+                    _hardwareSettings.update { it.copy(lastCommandAck = ack) }
+                }
             }
         }
     }
 
+    private fun handleSettingsBlob(value: ByteArray) {
+        if (value.isEmpty()) return
+        val st = _status.value
+        val prevAck = _hardwareSettings.value.lastCommandAck
+        val decoded = UnidenSettingsCodec.decodeSettingsBlob(
+            blob = value,
+            modelTag = st.modelName.orEmpty(),
+            firmwareTag = st.firmwareVersion.orEmpty(),
+            softwareTag = softwareRevTag,
+        ).copy(lastCommandAck = prevAck)
+        _hardwareSettings.value = decoded
+        android.util.Log.i(
+            "UnidenBleDriver",
+            "Settings 1 decoded: bytes=${value.size} available=${decoded.valuesByWriteIndex.size} " +
+                "model=${decoded.modelTag} sw=${decoded.softwareTag} tsf=${decoded.valueOf(UnidenSettingIdx.TSF)} " +
+                "autoMute=${decoded.valueOf(UnidenSettingIdx.AUTO_MUTE)} " +
+                "autoMuteLv=${decoded.valueOf(UnidenSettingIdx.AUTO_MUTE_ALERT_LEVEL)} " +
+                "autoMuteVol=${decoded.valueOf(UnidenSettingIdx.AUTO_MUTE_VOL)} " +
+                "vol=${decoded.valueOf(UnidenSettingIdx.MASTER_VOLUME)}",
+        )
+    }
+
     private fun handleNotifyValue(ch: BluetoothGattCharacteristic, value: ByteArray) {
-        val text = value.toString(Charsets.UTF_8)
         when (ch.uuid) {
             UnidenGattUuids.CHAR_ALERTS -> {
+                val text = value.toString(Charsets.UTF_8)
                 val pos = currentPositionProvider()
                 val rawBogeys = UnidenProtocolParser.parseAlerts(text)
                 val evaluated = if (pos != null) {
@@ -357,8 +493,20 @@ class UnidenBleDriver(
                 _status.update { it.copy(activeBogeys = evaluated, detectorMuted = anyMuted) }
             }
             UnidenGattUuids.CHAR_TELEMETRY -> {
+                val text = value.toString(Charsets.UTF_8)
                 val tel = UnidenProtocolParser.parseTelemetry(text) ?: return
                 _status.update { it.copy(voltageVolts = tel.voltageVolts ?: it.voltageVolts) }
+            }
+            UnidenGattUuids.CHAR_SETTINGS_1 -> {
+                mainHandler.removeCallbacks(pendingSettingsReadback)
+                handleSettingsBlob(value)
+            }
+            UnidenGattUuids.CHAR_CMD_RESPONSE -> {
+                val ack = value.toString(Charsets.UTF_8).trim().trim('\u0000')
+                if (ack.isNotEmpty()) {
+                    _hardwareSettings.update { it.copy(lastCommandAck = ack) }
+                    android.util.Log.d("UnidenBleDriver", "CMD_RESPONSE: $ack")
+                }
             }
         }
     }

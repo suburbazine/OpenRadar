@@ -167,13 +167,14 @@ object UnidenProtocolParser {
 
     /**
      * Unsigned bounds-safe reader for Uniden binary Settings 1 payload.
-     * Returns -1 when out-of-bounds or marked deprecated (0xFF / 0xFFFF).
+     * Returns -1 when out-of-bounds or marked unsupported/deprecated (`0xFF` sentinel in first byte).
      */
     fun readSettingUnsigned(blob: ByteArray, rawOffset: Int, twoByteBigEndian: Boolean = false): Int {
         if (rawOffset < 0) return -1
         return if (twoByteBigEndian) {
             if (rawOffset + 1 >= blob.size) return -1
             val hi = blob[rawOffset].toInt() and 0xFF
+            if (hi == 0xFF) return -1
             val lo = blob[rawOffset + 1].toInt() and 0xFF
             val v = (hi shl 8) or lo
             if (v == 0xFFFF) -1 else v
@@ -192,6 +193,9 @@ object UnidenProtocolParser {
 
     fun cmdUserMark(add: Boolean): ByteArray =
         (if (add) "BTreqUMRK:1" else "BTreqUMRK:0").toByteArray(Charsets.US_ASCII)
+
+    fun cmdSetSetting(writeIndex: Int, value: Int): ByteArray =
+        "BTreqSETC:$writeIndex=$value".toByteArray(Charsets.US_ASCII)
 
     private fun parseBand(token: String): RadarBand = when (token.uppercase(Locale.US)) {
         "X" -> RadarBand.X

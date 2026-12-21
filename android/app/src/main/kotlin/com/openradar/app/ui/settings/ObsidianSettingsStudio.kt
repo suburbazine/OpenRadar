@@ -48,6 +48,7 @@ import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DrawerValue
@@ -64,6 +65,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -104,6 +106,7 @@ import com.openradar.app.ui.obsidian.ObsidianSectionCard
 import com.openradar.app.ui.obsidian.ObsidianSliderRow
 import com.openradar.app.ui.obsidian.ObsidianStatusPill
 import com.openradar.app.ui.obsidian.ObsidianToggleRow
+import com.openradar.core.audio.AlertSoundCategory
 import com.openradar.core.audio.TtsEngineState
 import com.openradar.core.data.offline.OfflineRegionPackMeta
 import com.openradar.core.data.sabre.SabrePluginState
@@ -118,9 +121,11 @@ import com.openradar.core.engine.rally.RallyCopilotState
 import com.openradar.core.engine.settings.AudioStreamMode
 import com.openradar.core.engine.settings.BackButtonAction
 import com.openradar.core.engine.settings.DetectorDriverMode
+import com.openradar.core.engine.threat.PotholeSensitivity
 import com.openradar.core.engine.settings.DrivingMode
 import com.openradar.core.engine.settings.FrequencyRule
 import com.openradar.core.engine.settings.FrequencyRuleAction
+import com.openradar.core.engine.settings.MapEngineMode
 import com.openradar.core.engine.settings.MesonetNexradLayer
 import com.openradar.core.engine.settings.RadarSmoothingMode
 import com.openradar.core.engine.settings.SpeedLimitPosition
@@ -178,6 +183,9 @@ fun ObsidianSettingsStudio(
     val engineState by controller.engineState.collectAsState()
     val manifestState by controller.manifestState.collectAsState()
     val detectorStatus by controller.detectorStatus.collectAsState()
+    val unidenHwSettings by controller.unidenHardwareSettings.collectAsState()
+    val activeTempLockouts by controller.activeTempLockouts.collectAsState()
+    val smartFilterSafetyOverride by controller.smartFilterSafetyOverride.collectAsState()
     val lockoutEntries by controller.lockoutEntries.collectAsState()
     val lockoutCount by controller.lockoutCount.collectAsState()
     val exCamCount by controller.exCamCount.collectAsState()
@@ -252,8 +260,12 @@ fun ObsidianSettingsStudio(
                         GpsHealthState.ACQUIRING -> Obsidian.Amber
                         GpsHealthState.NO_FIX -> Obsidian.Crimson
                     }
+                    val gpsPillText = when {
+                        engineState.gpsRateHz >= 2.0 -> "${engineState.gpsRateHz.roundToInt()} Hz"
+                        else -> engineState.health.name.take(6)
+                    }
                     ObsidianStatusPill(
-                        label = if (engineState.gpsRateHz >= 2.0) "${engineState.gpsRateHz.roundToInt()} Hz" else engineState.health.name.take(6),
+                        label = gpsPillText,
                         color = gpsColor,
                     )
                     detectorStatus.voltageVolts?.let { v ->
@@ -395,8 +407,21 @@ fun ObsidianSettingsStudio(
                         progress = offlineProgress,
                     )
                     SettingsCategory.ALERTS -> AlertsAndFiltersPane(controller, settings)
-                    SettingsCategory.DETECTORS -> RadarDetectorsPane(controller, settings, detectorStatus)
-                    SettingsCategory.LOCKOUTS -> GpsLockoutsPane(controller, settings, lockoutEntries)
+                    SettingsCategory.DETECTORS -> RadarDetectorsPane(
+                        controller = controller,
+                        settings = settings,
+                        status = detectorStatus,
+                        hwSettings = unidenHwSettings,
+                        tempLockouts = activeTempLockouts,
+                        lockoutEntries = lockoutEntries,
+                        safetyOverride = smartFilterSafetyOverride,
+                    )
+                    SettingsCategory.LOCKOUTS -> GpsLockoutsPane(
+                        controller = controller,
+                        settings = settings,
+                        entries = lockoutEntries,
+                        tempLockouts = activeTempLockouts,
+                    )
                     SettingsCategory.SOURCES -> ManifestAndCamerasPane(controller, settings, manifestState, exCamCount, sabreState)
                     SettingsCategory.GPS -> GpsAndSensorsPane(controller, settings, engineState, externalBridgeDetected, simulationEnabled)
                     SettingsCategory.AUDIO -> AudioAndHapticsPane(controller, settings, voiceState, ttsState, onRequestAudioPermission)
@@ -455,13 +480,43 @@ private fun DisplayAndThemePane(
     settings: com.openradar.core.engine.settings.OpenRadarSettings,
 ) {
     val d = settings.display
+    val gMapsCap = controller.googleMapsCapability
+    val engineLabel = if (controller.isGoogleMapsEngineActive(settings)) "Google Maps + Traffic" else "MapLibre"
     ObsidianHeroStrip(
         title = "Display, Theme & Layout",
-        subtitle = "${d.themeMode.name.replace('_', ' ')} · ${d.unitSystem.name} · Tilt ${d.mapTiltDeg.roundToInt()}°",
+        subtitle = "$engineLabel · ${d.themeMode.name.replace('_', ' ')} · ${d.unitSystem.name} · Tilt ${d.mapTiltDeg.roundToInt()}°",
         accent = Obsidian.Cyan,
     )
 
     ObsidianSectionCard(accentBarColor = Obsidian.Cyan) {
+        ObsidianChipSelector(
+            label = "Map & Traffic Engine",
+            options = listOf(
+                MapEngineMode.MAPLIBRE to "MapLibre (Offline / OSRM)",
+                MapEngineMode.GOOGLE_MAPS to "Google Maps (Live Traffic)",
+            ),
+            selected = d.mapEngine,
+            accent = if (d.mapEngine == MapEngineMode.GOOGLE_MAPS) Obsidian.Emerald else Obsidian.Cyan,
+        ) { engine ->
+            controller.updateSettings { it.copy(display = it.display.copy(mapEngine = engine)) }
+        }
+        Text(
+            text = gMapsCap.statusSummary,
+            color = if (gMapsCap.isReady) Obsidian.Emerald else Obsidian.Amber,
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.Medium,
+        )
+        if (d.mapEngine == MapEngineMode.GOOGLE_MAPS) {
+            ObsidianToggleRow(
+                title = "Live Google Road Traffic Layer",
+                subtitle = "Colors highways and surface streets live by Google traffic flow speed",
+                checked = d.trafficOverlayEnabled,
+                accent = Obsidian.Emerald,
+            ) { on ->
+                controller.updateSettings { it.copy(display = it.display.copy(trafficOverlayEnabled = on)) }
+            }
+        }
+        HorizontalDivider(color = Obsidian.Border)
         ObsidianChipSelector(
             label = "Map Color Theme",
             options = listOf(
@@ -647,7 +702,7 @@ private fun OverlaysAndRiskPane(
         ObsidianToggleRow("3D Extruded Buildings", "OpenFreeMap architectural fill-extrusion with directional lighting", d.buildings3dEnabled, Obsidian.Cyan) {
             controller.toggleBuildings3d()
         }
-        ObsidianToggleRow("3D Terrain Relief", "AWS Terrarium DEM hillshade layer", d.terrainOverlayEnabled, Obsidian.Emerald) {
+        ObsidianToggleRow("3D Terrain Relief", "3D shaded mountain relief on MapLibre & Google Maps", d.terrainOverlayEnabled, Obsidian.Emerald) {
             controller.toggleTerrainOverlay()
         }
         ObsidianToggleRow(
@@ -889,8 +944,116 @@ private fun AlertsAndFiltersPane(
         ObsidianToggleRow("Animals / Roadkill", "Wildlife warnings on roadway", a.alertAnimals, Obsidian.Yellow) { on ->
             controller.updateSettings { it.copy(alerts = it.alerts.copy(alertAnimals = on)) }
         }
-        ObsidianToggleRow("Potholes", "Surface pothole reports", a.alertPotholes, Obsidian.Yellow) { on ->
+        ObsidianToggleRow("Potholes", "Crowdsourced Waze surface pothole reports", a.alertPotholes, Obsidian.Yellow) { on ->
             controller.updateSettings { it.copy(alerts = it.alerts.copy(alertPotholes = on)) }
+        }
+    }
+
+    val ph = settings.potholeAutoMap
+    val phTelemetry by controller.potholeTelemetry.collectAsState()
+    val imuLive = phTelemetry.imuSource != "STANDBY"
+    ObsidianCollapsibleCard(
+        title = "Pothole Auto-Mapping (IMU Memory)",
+        subtitle = "${phTelemetry.imuSource} · ${phTelemetry.activeCount} active · ${phTelemetry.repairedCount} fixed · ${phTelemetry.relearnedTotal} relearned",
+        accent = Obsidian.Amber,
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            ObsidianMetricTile(
+                label = "IMU Feed",
+                value = phTelemetry.imuSource,
+                modifier = Modifier.weight(1.3f),
+                valueColor = if (imuLive) Obsidian.Emerald else Obsidian.TextMuted,
+            )
+            ObsidianMetricTile(
+                label = "Live Vert G",
+                value = String.format(Locale.US, "%+.2fG", phTelemetry.liveVertG),
+                modifier = Modifier.weight(1f),
+                valueColor = if (kotlin.math.abs(phTelemetry.liveVertG) >= ph.sensitivity.triggerVertG) Obsidian.Crimson else Obsidian.Cyan,
+            )
+            ObsidianMetricTile(
+                label = "Active / Fixed",
+                value = "${phTelemetry.activeCount} / ${phTelemetry.repairedCount}",
+                modifier = Modifier.weight(1f),
+                valueColor = Obsidian.Amber,
+            )
+        }
+        if (phTelemetry.lastEventLabel.isNotBlank()) {
+            Text(
+                text = "Last event: ${phTelemetry.lastEventLabel}",
+                color = Obsidian.TextSecondary,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+            )
+        }
+        ObsidianToggleRow(
+            title = "Auto-Map Potholes (Permanent Memory)",
+            subtitle = "Detects sharp wheel impacts via 25 Hz RaceBox or device IMU and saves them permanently",
+            checked = ph.enabled,
+            accent = Obsidian.Amber,
+        ) { on ->
+            controller.updateSettings { it.copy(potholeAutoMap = it.potholeAutoMap.copy(enabled = on)) }
+        }
+        ObsidianChipSelector(
+            label = "Impact Sensitivity",
+            options = listOf(
+                PotholeSensitivity.HIGH to "High (0.42G)",
+                PotholeSensitivity.NORMAL to "Normal (0.56G)",
+                PotholeSensitivity.LOW to "Low (0.74G)",
+            ),
+            selected = ph.sensitivity,
+            accent = Obsidian.Amber,
+        ) { sens ->
+            controller.updateSettings { it.copy(potholeAutoMap = it.potholeAutoMap.copy(sensitivity = sens)) }
+        }
+        ObsidianToggleRow(
+            title = "Self-Healing & Relearning",
+            subtitle = "Archives pothole after smooth direct wheel-track passes; instantly relearns if hit again after repair",
+            checked = ph.autoRepairEnabled,
+            accent = Obsidian.Emerald,
+        ) { on ->
+            controller.updateSettings { it.copy(potholeAutoMap = it.potholeAutoMap.copy(autoRepairEnabled = on)) }
+        }
+        ObsidianSliderRow(
+            title = "Smooth Direct Passes to Mark Fixed",
+            subtitle = "Lane-change swerves around a pothole never clear it; relearned potholes require extra passes",
+            valueLabel = "${ph.clearPassesToRepair} passes",
+            value = ph.clearPassesToRepair.toFloat(),
+            range = 2f..6f,
+            accent = Obsidian.Emerald,
+        ) { v ->
+            controller.updateSettings { it.copy(potholeAutoMap = it.potholeAutoMap.copy(clearPassesToRepair = v.roundToInt())) }
+        }
+        ObsidianSliderRow(
+            title = "Minimum Speed Gate",
+            subtitle = "Ignores parked door slams and slow driveway bumps below this speed",
+            valueLabel = "${ph.minSpeedMph} mph",
+            value = ph.minSpeedMph.toFloat(),
+            range = 8f..25f,
+            accent = Obsidian.Amber,
+        ) { v ->
+            controller.updateSettings { it.copy(potholeAutoMap = it.potholeAutoMap.copy(minSpeedMph = v.roundToInt())) }
+        }
+        ObsidianToggleRow(
+            title = "Audio Warnings for Learned Potholes",
+            subtitle = "Speak/chime ahead of your mapped potholes (map & 3D AR pins remain visible when off)",
+            checked = ph.audioAlertsEnabled,
+            accent = Obsidian.Yellow,
+        ) { on ->
+            controller.updateSettings { it.copy(potholeAutoMap = it.potholeAutoMap.copy(audioAlertsEnabled = on)) }
+        }
+        if (phTelemetry.activeCount + phTelemetry.repairedCount > 0) {
+            OutlinedButton(
+                onClick = { controller.clearLearnedPotholes() },
+                border = BorderStroke(1.dp, Obsidian.Crimson.copy(alpha = 0.7f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = "Clear Saved Pothole Memory (${phTelemetry.activeCount + phTelemetry.repairedCount})",
+                    color = Obsidian.Crimson,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
         }
     }
 }
@@ -900,12 +1063,19 @@ private fun RadarDetectorsPane(
     controller: RadarEngineController,
     settings: com.openradar.core.engine.settings.OpenRadarSettings,
     status: com.openradar.core.radar.DetectorStatus,
+    hwSettings: com.openradar.core.radar.UnidenHardwareSettingsState,
+    tempLockouts: List<com.openradar.core.radar.TemporaryRadarLockout>,
+    lockoutEntries: List<com.openradar.core.radar.LockoutEntry>,
+    safetyOverride: Boolean,
 ) {
     val det = settings.detector
     val connColor = when (status.connectionState) {
         DetectorConnectionState.CONNECTED -> Obsidian.Emerald
         DetectorConnectionState.SCANNING, DetectorConnectionState.CONNECTING -> Obsidian.Amber
         DetectorConnectionState.DISCONNECTED -> Obsidian.TextSecondary
+    }
+    val trafficSensorLockCount = lockoutEntries.count {
+        it.category == com.openradar.core.radar.LockoutCategory.TRAFFIC_SENSOR && it.isLockedActive
     }
 
     ObsidianHeroStrip(
@@ -917,7 +1087,8 @@ private fun RadarDetectorsPane(
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             ObsidianMetricTile("Model", status.modelName ?: "None", Modifier.weight(1f), Obsidian.Cyan)
             ObsidianMetricTile("Battery", status.voltageVolts?.let { String.format(Locale.US, "%.1f V", it) } ?: "—", Modifier.weight(1f), Obsidian.Emerald)
-            ObsidianMetricTile("Bogeys", "${status.activeBogeys.size}", Modifier.weight(1f), if (status.activeBogeys.isNotEmpty()) Obsidian.Crimson else Obsidian.TextPrimary)
+            ObsidianMetricTile("Temp Locks", "${tempLockouts.size}", Modifier.weight(1f), if (tempLockouts.isNotEmpty()) Obsidian.Amber else Obsidian.TextPrimary)
+            ObsidianMetricTile("Signal K", "$trafficSensorLockCount", Modifier.weight(1f), if (trafficSensorLockCount > 0) Obsidian.Cyan else Obsidian.TextPrimary)
         }
     }
 
@@ -959,6 +1130,194 @@ private fun RadarDetectorsPane(
             }
             OutlinedButton(onClick = { controller.lockoutPrimaryBogey() }, modifier = Modifier.weight(1f)) {
                 Text("Lockout Active Bogey", color = Obsidian.Amber, fontSize = 12.sp)
+            }
+        }
+    }
+
+    // Complete Uniden R/Tach BLE Hardware Settings Control Parity
+    if (det.driverMode == DetectorDriverMode.UNIDEN_BLE) {
+        UnidenHardwareSettingsPanel(
+            controller = controller,
+            connectionState = status.connectionState,
+            hw = hwSettings,
+        )
+    }
+
+    // Advanced Smart Noise Controls: Auto-Mute / Duck, BSD Auto-Lockout, K-Band Traffic Signal Filter
+    ObsidianSectionCard(accentBarColor = Obsidian.Amber) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Smart Auto-Mute, Auto-Duck & Speaker Sync",
+                    color = Obsidian.TextPrimary,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = "Plays full initial alert, then ducks or mutes after delay (never locks out Laser or Ka)",
+                    color = Obsidian.TextSecondary,
+                    fontSize = 11.sp,
+                )
+            }
+            if (safetyOverride) {
+                ObsidianStatusPill("SAFETY BYPASS", Obsidian.Crimson)
+            }
+        }
+
+        ObsidianToggleRow(
+            title = "Software Auto-Mute / Auto-Duck",
+            subtitle = "Plays full alert initially, then ducks or mutes after delay (Ka, K, X, MRCD)",
+            checked = det.softwareAutoMuteEnabled,
+            accent = Obsidian.Amber,
+        ) { on -> controller.updateSettings { it.copy(detector = it.detector.copy(softwareAutoMuteEnabled = on)) } }
+
+        if (det.softwareAutoMuteEnabled) {
+            ObsidianToggleRow(
+                title = "Apply Auto-Mute / Auto-Duck to Ka Band",
+                subtitle = "Always plays full initial Ka alert first; never locks out or hides Ka",
+                checked = det.softwareAutoMuteKaEnabled,
+                accent = Obsidian.Crimson,
+            ) { on -> controller.updateSettings { it.copy(detector = it.detector.copy(softwareAutoMuteKaEnabled = on)) } }
+
+            ObsidianChipSelector(
+                label = "After Delay Behavior",
+                options = listOf(
+                    com.openradar.core.engine.settings.SoftwareAutoMuteMode.DUCK to "Auto-Duck Vol",
+                    com.openradar.core.engine.settings.SoftwareAutoMuteMode.FULL_MUTE to "Full Auto-Mute",
+                    com.openradar.core.engine.settings.SoftwareAutoMuteMode.OFF to "Off",
+                ),
+                selected = det.softwareAutoMuteMode,
+                accent = Obsidian.Amber,
+            ) { mode ->
+                controller.updateSettings { it.copy(detector = it.detector.copy(softwareAutoMuteMode = mode)) }
+            }
+
+            ObsidianSliderRow(
+                title = "Initial Alert Before Duck / Mute",
+                valueLabel = "${det.softwareAutoMuteDelaySec} sec",
+                value = det.softwareAutoMuteDelaySec.toFloat(),
+                range = 2f..15f,
+                steps = 12,
+                accent = Obsidian.Amber,
+            ) { v -> controller.updateSettings { it.copy(detector = it.detector.copy(softwareAutoMuteDelaySec = v.roundToInt())) } }
+
+            if (det.softwareAutoMuteMode == com.openradar.core.engine.settings.SoftwareAutoMuteMode.DUCK) {
+                ObsidianSliderRow(
+                    title = "Auto-Duck Audio Level",
+                    valueLabel = "${(det.softwareAutoDuckGain * 100f).roundToInt()}%",
+                    value = det.softwareAutoDuckGain * 100f,
+                    range = 15f..75f,
+                    accent = Obsidian.Amber,
+                ) { v -> controller.updateSettings { it.copy(detector = it.detector.copy(softwareAutoDuckGain = (v / 100f).coerceIn(0.15f, 0.75f))) } }
+            }
+
+            ObsidianSliderRow(
+                title = "Break-Out Strength (Always Unmute Above)",
+                subtitle = "Returns to full alert if signal exceeds this level (Level 8 = always auto-mute)",
+                valueLabel = if (det.softwareAutoMuteMaxStrength >= 8) "Never (All Levels)" else "Level ${det.softwareAutoMuteMaxStrength} / 8",
+                value = det.softwareAutoMuteMaxStrength.coerceIn(2, 8).toFloat(),
+                range = 2f..8f,
+                steps = 5,
+                accent = Obsidian.Crimson,
+            ) { v -> controller.updateSettings { it.copy(detector = it.detector.copy(softwareAutoMuteMaxStrength = v.roundToInt().coerceIn(2, 8))) } }
+        }
+
+        ObsidianToggleRow(
+            title = "Software Rear K-Band Mute",
+            subtitle = "Silences low/moderate K-band alerts arriving from rear horn",
+            checked = det.rearKMuteEnabled,
+            accent = Obsidian.Amber,
+        ) { on -> controller.updateSettings { it.copy(detector = it.detector.copy(rearKMuteEnabled = on)) } }
+
+        ObsidianToggleRow(
+            title = "Sync Mute to Physical Detector Speaker",
+            subtitle = "Sends BLE mute to Uniden speaker when Auto-Mute/Auto-Duck, BSD, Signal K, or GPS filters silence alerts",
+            checked = det.syncHardwareMuteOnFilter,
+            accent = Obsidian.Cyan,
+        ) { on -> controller.updateSettings { it.copy(detector = it.detector.copy(syncHardwareMuteOnFilter = on)) } }
+    }
+
+    // BSD Auto-Lockout + K-Band Traffic Signal Sensor Auto-Filter
+    ObsidianSectionCard(accentBarColor = Obsidian.Emerald) {
+        Text(
+            text = "BSD Auto-Lockout & Traffic Signal K Filter",
+            color = Obsidian.TextPrimary,
+            fontSize = 13.5.sp,
+            fontWeight = FontWeight.Bold,
+        )
+        Text(
+            text = "Safety invariant: Ka band & Laser are never suppressed; nearby Police alerts immediately suspend temporary K-band filters.",
+            color = Obsidian.TextSecondary,
+            fontSize = 10.5.sp,
+        )
+
+        ObsidianToggleRow(
+            title = "Auto-Lockout BSD / BSM Channels (K-Band)",
+            subtitle = "Detects Honda/Mazda/GM BSM notches & moving-with-ego K-band cars (>320 m) and creates temporary channel lockouts",
+            checked = det.bsdAutoLockoutEnabled,
+            accent = Obsidian.Emerald,
+        ) { on -> controller.updateSettings { it.copy(detector = it.detector.copy(bsdAutoLockoutEnabled = on)) } }
+
+        if (det.bsdAutoLockoutEnabled) {
+            ObsidianSliderRow(
+                title = "Temporary BSD Lockout TTL",
+                subtitle = "Refreshes while vehicle stays nearby, auto-expires after car clears",
+                valueLabel = "${det.bsdTempLockoutSeconds} sec",
+                value = det.bsdTempLockoutSeconds.toFloat(),
+                range = 30f..300f,
+                accent = Obsidian.Emerald,
+            ) { v -> controller.updateSettings { it.copy(detector = it.detector.copy(bsdTempLockoutSeconds = v.roundToInt())) } }
+
+            if (det.driverMode == DetectorDriverMode.UNIDEN_BLE) {
+                ObsidianToggleRow(
+                    title = "Auto-Program Uniden User K Block (Opt-In)",
+                    subtitle = "After 3 separate encounters on the same BSD frequency, writes an unused User K Block 1–5 slot in Mute mode",
+                    checked = det.bsdPromoteToHardwareBlock,
+                    accent = Obsidian.Violet,
+                ) { on -> controller.updateSettings { it.copy(detector = it.detector.copy(bsdPromoteToHardwareBlock = on)) } }
+            }
+        }
+
+        HorizontalDivider(color = Obsidian.Border)
+
+        ObsidianToggleRow(
+            title = "Auto-Filter K-Band Traffic Signal Sensors",
+            subtitle = "Detects K-band radar sensors (Wavetronix/SmartSensor) at OSM traffic lights and keeps them silenced",
+            checked = det.trafficSignalKFilterEnabled,
+            accent = Obsidian.Cyan,
+        ) { on -> controller.updateSettings { it.copy(detector = it.detector.copy(trafficSignalKFilterEnabled = on)) } }
+
+        if (det.trafficSignalKFilterEnabled) {
+            ObsidianToggleRow(
+                title = "1-Pass Instant Permanent Signal Lockout",
+                subtitle = "Permanently saves confirmed intersection K-band sensors on the first pass (otherwise uses standard pass count)",
+                checked = det.trafficSignalFastLearnEnabled,
+                accent = Obsidian.Cyan,
+            ) { on -> controller.updateSettings { it.copy(detector = it.detector.copy(trafficSignalFastLearnEnabled = on)) } }
+        }
+
+        if (tempLockouts.isNotEmpty() || trafficSensorLockCount > 0) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (tempLockouts.isNotEmpty()) {
+                    OutlinedButton(
+                        onClick = controller::clearTemporaryLockouts,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("Clear ${tempLockouts.size} Temp Locks", color = Obsidian.Amber, fontSize = 11.5.sp)
+                    }
+                }
+                if (trafficSensorLockCount > 0) {
+                    OutlinedButton(
+                        onClick = controller::clearTrafficSensorLockouts,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("Clear $trafficSensorLockCount Signal K", color = Obsidian.Cyan, fontSize = 11.5.sp)
+                    }
+                }
             }
         }
     }
@@ -1044,14 +1403,60 @@ private fun GpsLockoutsPane(
     controller: RadarEngineController,
     settings: com.openradar.core.engine.settings.OpenRadarSettings,
     entries: List<com.openradar.core.radar.LockoutEntry>,
+    tempLockouts: List<com.openradar.core.radar.TemporaryRadarLockout>,
 ) {
     val det = settings.detector
     val active = entries.filter { it.isLockedActive }
+    val signalKCount = active.count { it.category == com.openradar.core.radar.LockoutCategory.TRAFFIC_SENSOR }
+    val nowMs = System.currentTimeMillis()
     ObsidianHeroStrip(
-        title = "GPS Auto-Lockout Engine",
-        subtitle = "${active.size} active lockouts · ${entries.size - active.size} learning candidates (Ka & Laser never auto-locked)",
+        title = "GPS & Smart Lockout Engine",
+        subtitle = "${active.size} permanent (${signalKCount} Traffic Signal K) · ${tempLockouts.size} temporary BSD (Ka & Laser never locked)",
         accent = Obsidian.Amber,
     )
+
+    if (tempLockouts.isNotEmpty()) {
+        ObsidianCollapsibleCard(
+            title = "Active Temporary BSD Lockouts (${tempLockouts.size})",
+            subtitle = "Auto-expire once the vehicle or intersection clears",
+            accent = Obsidian.Emerald,
+            initiallyExpanded = true,
+        ) {
+            tempLockouts.forEach { tl ->
+                Surface(
+                    color = Obsidian.Tile,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, Obsidian.Emerald.copy(alpha = 0.45f)),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "${tl.kind.shortLabel} · ${tl.band.name} ${String.format(Locale.US, "%.3f GHz", tl.centerFreqMhz / 1000.0)}",
+                                color = Obsidian.Emerald,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(
+                                "${tl.reasonLabel} · ${tl.remainingSeconds(nowMs)}s left · ±${tl.toleranceMhz.roundToInt()} MHz",
+                                color = Obsidian.TextSecondary,
+                                fontSize = 10.sp,
+                            )
+                        }
+                        IconButton(onClick = { controller.removeTemporaryLockout(tl.id) }, modifier = Modifier.size(30.dp)) {
+                            Icon(Icons.Default.Delete, "Remove temp lockout", tint = Obsidian.Crimson, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+            }
+            OutlinedButton(onClick = controller::clearTemporaryLockouts, modifier = Modifier.fillMaxWidth()) {
+                Text("Clear All Temporary Lockouts", color = Obsidian.Amber, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+            }
+        }
+    }
 
     ObsidianSectionCard(accentBarColor = Obsidian.Amber) {
         ObsidianToggleRow("Enable GPS Auto-Lockouts", "Learn repeating stationary X / K / MRCD / MRCT false alerts", det.autoLockoutEnabled, Obsidian.Amber) { on ->
@@ -1063,22 +1468,37 @@ private fun GpsLockoutsPane(
         ObsidianSliderRow("Passes Before Auto-Lock", "${det.autoLockoutPasses} passes", det.autoLockoutPasses.toFloat(), 2f..6f, steps = 3, accent = Obsidian.Amber) { v ->
             controller.updateSettings { it.copy(detector = it.detector.copy(autoLockoutPasses = v.roundToInt())) }
         }
+        if (signalKCount > 0) {
+            OutlinedButton(onClick = controller::clearTrafficSensorLockouts, modifier = Modifier.fillMaxWidth()) {
+                Text("Clear $signalKCount Traffic Signal Sensor Lockouts", color = Obsidian.Cyan, fontWeight = FontWeight.Bold)
+            }
+        }
         if (entries.isNotEmpty()) {
             OutlinedButton(onClick = controller::clearAllLockouts, modifier = Modifier.fillMaxWidth()) {
-                Text("Clear All ${entries.size} Lockouts", color = Obsidian.Crimson, fontWeight = FontWeight.Bold)
+                Text("Clear All ${entries.size} Permanent Lockouts", color = Obsidian.Crimson, fontWeight = FontWeight.Bold)
             }
         }
     }
 
-    ObsidianCollapsibleCard("Stored Lockouts (${entries.size})", "Tap trash icon to delete an individual lockout", Obsidian.Amber, initiallyExpanded = true) {
+    ObsidianCollapsibleCard("Stored Permanent Lockouts (${entries.size})", "Tap trash icon to delete an individual lockout", Obsidian.Amber, initiallyExpanded = true) {
         if (entries.isEmpty()) {
-            Text("No GPS lockouts stored yet. Drive past repeating false alerts or tap LOCK on the HUD.", color = Obsidian.TextSecondary, fontSize = 11.5.sp)
+            Text("No GPS lockouts stored yet. Drive past repeating false alerts, K-band traffic signal sensors, or tap LOCK on the HUD.", color = Obsidian.TextSecondary, fontSize = 11.5.sp)
         } else {
             entries.forEach { e ->
+                val catColor = when (e.category) {
+                    com.openradar.core.radar.LockoutCategory.TRAFFIC_SENSOR -> Obsidian.Cyan
+                    com.openradar.core.radar.LockoutCategory.MANUAL -> Obsidian.Violet
+                    com.openradar.core.radar.LockoutCategory.STATIONARY -> Obsidian.Amber
+                }
+                val catTag = when (e.category) {
+                    com.openradar.core.radar.LockoutCategory.TRAFFIC_SENSOR -> "SIGNAL K"
+                    com.openradar.core.radar.LockoutCategory.MANUAL -> "MANUAL"
+                    com.openradar.core.radar.LockoutCategory.STATIONARY -> if (e.isLockedActive) "LOCKED" else "LEARNING (${e.hitCount})"
+                }
                 Surface(
                     color = Obsidian.Tile,
                     shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, if (e.isLockedActive) Obsidian.Amber.copy(alpha = 0.45f) else Obsidian.Border),
+                    border = BorderStroke(1.dp, if (e.isLockedActive) catColor.copy(alpha = 0.45f) else Obsidian.Border),
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
@@ -1086,16 +1506,24 @@ private fun GpsLockoutsPane(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                "${e.band.name} ${String.format(Locale.US, "%.3f GHz", e.frequencyMhz / 1000.0)} · ${if (e.isLockedActive) "LOCKED" else "LEARNING (${e.hitCount})"}",
-                                color = if (e.isLockedActive) Obsidian.Amber else Obsidian.TextPrimary,
+                                "${e.band.name} ${String.format(Locale.US, "%.3f GHz", e.frequencyMhz / 1000.0)} · $catTag",
+                                color = if (e.isLockedActive) catColor else Obsidian.TextPrimary,
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 11.5.sp,
                                 fontWeight = FontWeight.Bold,
                             )
                             Text(
-                                String.format(Locale.US, "%.5f, %.5f · r=%.0fm · %s", e.lat, e.lon, e.radiusMeters, if (e.manual) "Manual" else "Auto"),
+                                buildString {
+                                    if (e.label.isNotBlank()) {
+                                        append(e.label)
+                                        append(" · ")
+                                    }
+                                    append(String.format(Locale.US, "%.4f, %.4f · r=%.0fm", e.lat, e.lon, e.radiusMeters))
+                                },
                                 color = Obsidian.TextSecondary,
                                 fontSize = 10.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                         IconButton(onClick = { controller.removeLockout(e.id) }, modifier = Modifier.size(30.dp)) {
@@ -1711,6 +2139,63 @@ private fun AudioAndHapticsPane(
             ) { Text("Test Co-Pilot", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, maxLines = 1) }
         }
     }
+
+    ObsidianCollapsibleCard(
+        "Alert Priority & Unique Tone Audition",
+        "Strict single-tone priority — only the highest-priority alert plays; tap any alert to preview its tone",
+        Obsidian.Cyan,
+    ) {
+        Text(
+            "Priority order (highest preempts lower): Laser → Ka Radar → Incident → Police → Aircraft → K/X Radar → Pothole → Camera → Hazard → Nav",
+            color = Obsidian.TextMuted,
+            fontSize = 10.5.sp,
+            lineHeight = 14.sp,
+        )
+        val auditionRows = listOf(
+            listOf(
+                AlertSoundCategory.LASER to "Laser",
+                AlertSoundCategory.RADAR_KA to "Ka Radar",
+                AlertSoundCategory.ROAD_INCIDENT to "Accident",
+            ),
+            listOf(
+                AlertSoundCategory.POLICE to "Police",
+                AlertSoundCategory.AIRCRAFT to "Aircraft",
+                AlertSoundCategory.RADAR_KX to "K/X Radar",
+            ),
+            listOf(
+                AlertSoundCategory.POTHOLE to "Pothole",
+                AlertSoundCategory.CAMERA_ALPR to "Camera",
+                AlertSoundCategory.WORK_ZONE_HAZARD to "Hazard",
+            ),
+            listOf(
+                AlertSoundCategory.NAVIGATION_URGENT to "Urgent Nav",
+                AlertSoundCategory.NAVIGATION_ADVISORY to "Navigation",
+                AlertSoundCategory.UI_FEEDBACK to "Voice Pip",
+            ),
+        )
+        auditionRows.forEach { rowItems ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                rowItems.forEach { (cat, label) ->
+                    OutlinedButton(
+                        onClick = { controller.previewAlertTone(cat) },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(
+                            label,
+                            color = Obsidian.TextPrimary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -2103,10 +2588,36 @@ private fun NavigationAndRallyPane(
 
         ObsidianToggleRow(
             title = "Automatic Off-Route Recalculation",
-            subtitle = "Recalculates via OSRM if > 65 m off route for 4 seconds",
+            subtitle = if (controller.isGoogleMapsEngineActive(settings)) {
+                "Recalculates via Google Routes (Traffic-Aware) if > 65 m off route for 4 seconds"
+            } else {
+                "Recalculates via OSRM if > 65 m off route for 4 seconds"
+            },
             checked = nav.autoRerouteEnabled,
             accent = Obsidian.Cyan,
         ) { on -> controller.updateSettings { it.copy(navigation = it.navigation.copy(autoRerouteEnabled = on)) } }
+
+        HorizontalDivider(color = Obsidian.Border)
+        ObsidianChipSelector(
+            label = "Google Routes Live Traffic Refresh",
+            options = listOf(
+                60 to "1 min",
+                180 to "3 min",
+                300 to "5 min",
+                0 to "Off",
+            ),
+            selected = nav.googleRoutesTrafficRefreshSec,
+            accent = Obsidian.Emerald,
+        ) { sec ->
+            controller.updateSettings {
+                it.copy(navigation = it.navigation.copy(googleRoutesTrafficRefreshSec = sec))
+            }
+        }
+        Text(
+            text = "When Google Maps engine is active, destination search uses Google Places and routing uses Google Routes v2 (TRAFFIC_AWARE_OPTIMAL + traffic-colored polylines).",
+            color = Obsidian.TextSecondary,
+            fontSize = 10.5.sp,
+        )
 
         HorizontalDivider(color = Obsidian.Border)
         OutlinedTextField(

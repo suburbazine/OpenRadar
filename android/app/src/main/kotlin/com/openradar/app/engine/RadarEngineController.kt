@@ -2,11 +2,18 @@ package com.openradar.app.engine
 
 import android.content.ComponentName
 import android.content.Context
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.os.SystemClock
+import android.util.Log
 import com.openradar.app.BuildConfig
 import com.openradar.app.navigation.CarPlayHudBridge
 import com.openradar.app.offline.OfflineDownloadProgress
 import com.openradar.app.offline.OfflineMapRegionManager
+import com.openradar.app.ui.map.GoogleMapsAvailability
+import com.openradar.app.ui.map.GoogleMapsCapability
 import com.openradar.app.update.ApkUpdateManager
 import com.openradar.app.voice.HandsFreeVoiceListener
 import com.openradar.app.voice.VoiceListenMode
@@ -29,6 +36,7 @@ import com.openradar.core.data.sabre.SabrePluginClient
 import com.openradar.core.data.sabre.SabrePluginState
 import com.openradar.core.data.sabre.SabreReportType
 import com.openradar.core.data.settings.SettingsRepository
+import com.openradar.core.data.storage.LearnedPotholeStore
 import com.openradar.core.data.update.GitHubReleaseUpdater
 import com.openradar.core.data.update.UpdateState
 import com.openradar.core.data.weather.ResolvedWeatherTiles
@@ -43,6 +51,7 @@ import com.openradar.core.engine.model.MILE_TO_METERS
 import com.openradar.core.engine.model.ThreatKind
 import com.openradar.core.engine.model.ThreatSeverity
 import com.openradar.core.engine.navigation.ActiveNavigationState
+import com.openradar.core.engine.navigation.NavRoute
 import com.openradar.core.engine.navigation.NavigationGuidanceEngine
 import com.openradar.core.engine.navigation.SearchPlaceResult
 import com.openradar.core.engine.rally.RallyCopilotState
@@ -56,6 +65,8 @@ import com.openradar.core.engine.settings.DetectorDriverMode
 import com.openradar.core.engine.settings.DrivingMode
 import com.openradar.core.engine.settings.FrequencyRule
 import com.openradar.core.engine.settings.LocalSightingRecord
+import com.openradar.core.engine.settings.GoogleMapLayerMode
+import com.openradar.core.engine.settings.MapEngineMode
 import com.openradar.core.engine.settings.OpenRadarSettings
 import com.openradar.core.engine.settings.SavedDestination
 import com.openradar.core.engine.settings.ThemeMode
@@ -67,6 +78,9 @@ import com.openradar.core.engine.threat.AutoPoliceReporter
 import com.openradar.core.engine.threat.CrowdsourcedAlertRecord
 import com.openradar.core.engine.threat.DetectorBogeyInput
 import com.openradar.core.engine.threat.FixedCameraRecord
+import com.openradar.core.engine.threat.PotholeAutoMapEngine
+import com.openradar.core.engine.threat.PotholeAutoMapTelemetry
+import com.openradar.core.engine.threat.PotholeEventKind
 import com.openradar.core.engine.threat.ThreatFusionEngine
 import com.openradar.core.engine.time.AstronomicalThemeSolver
 import com.openradar.core.engine.voice.VoiceCommand
@@ -79,14 +93,20 @@ import com.openradar.core.radar.DetectorConnectionState
 import com.openradar.core.radar.DetectorStatus
 import com.openradar.core.radar.FrequencyRuleEngine
 import com.openradar.core.radar.GpsLockoutStore
+import com.openradar.core.radar.LockoutCategory
 import com.openradar.core.radar.LockoutEntry
 import com.openradar.core.radar.MuteReason
 import com.openradar.core.radar.RadarBand
 import com.openradar.core.radar.RadarBogey
 import com.openradar.core.radar.RadarDetectorDriver
 import com.openradar.core.radar.RadarDirection
+import com.openradar.core.radar.RadarFilterContext
+import com.openradar.core.radar.SmartRadarFilterEngine
 import com.openradar.core.radar.StandaloneDetectorDriver
+import com.openradar.core.radar.TemporaryRadarLockout
 import com.openradar.core.radar.UnidenBleDriver
+import com.openradar.core.radar.UnidenHardwareSettingsState
+import com.openradar.core.radar.UnidenSettingsCodec
 import com.openradar.core.radar.ValentineV1G2BleDriver
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -118,12 +138,14 @@ class RadarEngineController(private val appContext: Context) {
     val audioRouter = PriorityAudioRouter(appContext)
     val interpolator = KinematicInterpolator()
     val lockoutStore = GpsLockoutStore(File(appContext.filesDir, "gps_lockouts.json"))
+    private val smartFilterEngine = SmartRadarFilterEngine(lockoutStore)
 
     private val overpassClient = OverpassClient()
     val offlinePackStore = OfflineRegionPackStore(File(appContext.filesDir, "offline_regions"), overpassClient)
     val offlineMapManager = OfflineMapRegionManager(appContext, offlinePackStore)
 
     private val arbitrator = HybridGpsArbitrator()
+    private val gpsArbLock = Any()
     private val roadsAndCamerasProvider = RoadsAndCamerasProvider(
         offlinePackStore = offlinePackStore,
         overpassClient = overpassClient,
@@ -154,6 +176,45 @@ class RadarEngineController(private val appContext: Context) {
     )
     private val rallyPacenoteEngine = RallyPacenoteEngine()
     private val carPlayHudBridge = CarPlayHudBridge(appContext)
+    @Volatile private var lastOsmSpeedLimitMps: Double? = null
+    @Volatile private var lastOsmSpeedLimitExplicit: Boolean = false
+    @Volatile private var lastOsmSpeedLimitConfirmedAtMs: Long = 0L
+    @Volatile private var lastOsmSpeedLimitCarriedOver: Boolean = false
+    @Volatile private var lastOsmStreetName: String? = null
+    @Volatile private var lastLoggedRoadPslKey: String? = null
+
+    // Permanent IMU Pothole Auto-Mapping Engine (RaceBox 25 Hz IMU primary + Android accelerometer fallback)
+    private val learnedPotholeStore = LearnedPotholeStore(appContext)
+    private val potholeAutoMapEngine = PotholeAutoMapEngine(learnedPotholeStore.load())
+    private val _potholeTelemetry = MutableStateFlow(potholeAutoMapEngine.telemetrySnapshot())
+    val potholeTelemetry: StateFlow<PotholeAutoMapTelemetry> = _potholeTelemetry.asStateFlow()
+    @Volatile private var lastRaceBoxImuMs: Long = 0L
+    @Volatile private var lastPotholeUiPushMs: Long = 0L
+    private val sensorManager: SensorManager? =
+        appContext.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+    private var deviceAccelRegistered = false
+    private val deviceAccelListener = object : SensorEventListener {
+        override fun onSensorChanged(event: SensorEvent) {
+            if (_simulationEnabled.value) return
+            val nowMs = System.currentTimeMillis()
+            // Defer cleanly to 25 Hz RaceBox IMU whenever RaceBox IMU is actively streaming
+            if ((nowMs - lastRaceBoxImuMs) <= 1_500L) return
+            if (event.values.size < 3) return
+            val axG = event.values[0].toDouble() / 9.80665
+            val ayG = event.values[1].toDouble() / 9.80665
+            val azG = event.values[2].toDouble() / 9.80665
+            processImuSample(
+                axG = axG,
+                ayG = ayG,
+                azG = azG,
+                sampleNanos = event.timestamp,
+                nowMs = nowMs,
+                pose = _engineState.value.pose,
+                imuSource = "DEVICE IMU",
+            )
+        }
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+    }
 
     private val standaloneDriver = StandaloneDetectorDriver()
     private val unidenDriver = UnidenBleDriver(
@@ -178,6 +239,17 @@ class RadarEngineController(private val appContext: Context) {
 
     private val _detectorStatus = MutableStateFlow(DetectorStatus())
     val detectorStatus: StateFlow<DetectorStatus> = _detectorStatus.asStateFlow()
+
+    val unidenHardwareSettings: StateFlow<UnidenHardwareSettingsState> = unidenDriver.hardwareSettings
+
+    private val _activeTempLockouts = MutableStateFlow<List<TemporaryRadarLockout>>(emptyList())
+    val activeTempLockouts: StateFlow<List<TemporaryRadarLockout>> = _activeTempLockouts.asStateFlow()
+
+    private val _smartFilterSafetyOverride = MutableStateFlow(false)
+    val smartFilterSafetyOverride: StateFlow<Boolean> = _smartFilterSafetyOverride.asStateFlow()
+
+    private val detectorFilterLock = Any()
+    @Volatile private var lastRawDetectorStatus: DetectorStatus = DetectorStatus()
 
     private val _lockoutEntries = MutableStateFlow(lockoutStore.allEntries())
     val lockoutEntries: StateFlow<List<LockoutEntry>> = _lockoutEntries.asStateFlow()
@@ -234,6 +306,8 @@ class RadarEngineController(private val appContext: Context) {
     val sabreState: StateFlow<SabrePluginState> = sabreClient.state
     val voiceState: StateFlow<VoiceListenerState> = voiceListener.state
     val ttsState: StateFlow<TtsEngineState> = audioRouter.ttsState
+    private val _liveAircraftTracks = MutableStateFlow<List<AircraftTrack>>(emptyList())
+    val liveAircraftTracks: StateFlow<List<AircraftTrack>> = _liveAircraftTracks.asStateFlow()
     private val _sabreFeedback = MutableStateFlow<Pair<Long, String>?>(null)
     val sabreFeedback: StateFlow<Pair<Long, String>?> = _sabreFeedback.asStateFlow()
 
@@ -243,7 +317,13 @@ class RadarEngineController(private val appContext: Context) {
     private var searchJob: Job? = null
 
     @Volatile private var liveRallyCorridor: RallyCorridorData = RallyCorridorData("Standby", emptyList(), emptyList())
+    val googleMapsCapability: GoogleMapsCapability = GoogleMapsAvailability.check(appContext)
+
+    fun isGoogleMapsEngineActive(cfg: OpenRadarSettings = settings.value): Boolean =
+        cfg.display.mapEngine == MapEngineMode.GOOGLE_MAPS && googleMapsCapability.isReady
+
     @Volatile private var lastNavRallyEvalMs: Long = 0L
+    @Volatile private var lastTrafficRefreshMs: Long = 0L
 
     // Cached live feed records for deterministic ThreatFusionEngine execution
     @Volatile private var livePmTilesCameras: List<FixedCameraRecord> = emptyList()
@@ -290,15 +370,20 @@ class RadarEngineController(private val appContext: Context) {
         applySettingsToSubsystems(settingsRepository.settings.value, initial = true)
 
         // Restore cached active route across quick ignition-off pit stops (< 4h old)
+        // Enforce Google Maps Platform ToS §15.2: never restore a Google route onto MapLibre!
         navigationRepository.loadCachedRoute()?.let { cached ->
-            if ((System.currentTimeMillis() - cached.createdAtMs) < 4 * 3_600_000L) {
+            val ageOk = (System.currentTimeMillis() - cached.createdAtMs) < 4 * 3_600_000L
+            val tosCompliant = cached.provider != NavRoute.PROVIDER_GOOGLE || isGoogleMapsEngineActive()
+            if (ageOk && tosCompliant) {
                 navigationGuidance.startRoute(cached)
+                lastTrafficRefreshMs = cached.createdAtMs
                 _navigationState.value = ActiveNavigationState(
                     route = cached,
                     currentStep = cached.steps.getOrNull(1) ?: cached.steps.firstOrNull(),
                     nextStep = cached.steps.getOrNull(2),
                     remainingRouteMeters = cached.totalDistanceMeters,
                     remainingDurationSeconds = cached.totalDurationSeconds,
+                    trafficDelaySeconds = (cached.totalDurationSeconds - cached.staticDurationSeconds).coerceAtLeast(0.0),
                     etaEpochMs = System.currentTimeMillis() + (cached.totalDurationSeconds * 1000.0).toLong(),
                 )
             }
@@ -451,6 +536,7 @@ class RadarEngineController(private val appContext: Context) {
         if (started) return
         started = true
         systemLocationSource.start()
+        startDeviceAccelerometerFallback()
         if (settings.value.automation.directRaceBoxBleEnabled && !_externalBridgeDetected.value) {
             raceBoxBleClient.start()
         }
@@ -490,6 +576,7 @@ class RadarEngineController(private val appContext: Context) {
         simJob?.cancel()
         simJob = null
         systemLocationSource.stop()
+        stopDeviceAccelerometerFallback()
         raceBoxBleClient.stop()
         unidenDriver.stop()
         v1g2Driver.stop()
@@ -499,6 +586,22 @@ class RadarEngineController(private val appContext: Context) {
         sabreClient.stop(sendShutdownBroadcast = true)
         voiceListener.stop()
         carPlayHudBridge.clear(settings.value.navigation.autoNaviBroadcastEnabled)
+    }
+
+    private fun refreshSpeedLimitFreshness(nowMs: Long) {
+        val st = _engineState.value
+        val curPsl = st.postedSpeedLimitMps ?: return
+        val nextSource = com.openradar.core.engine.model.SpeedLimitSourceEvaluator.resolve(
+            postedSpeedLimitMps = curPsl,
+            mapConfirmedAtMs = lastOsmSpeedLimitConfirmedAtMs,
+            mapCarriedOverWithoutMatch = lastOsmSpeedLimitCarriedOver || (lastOsmSpeedLimitMps == null),
+            nowMs = nowMs,
+        )
+        if (st.speedLimitSource != nextSource) {
+            _engineState.update { cur ->
+                cur.copy(speedLimitSource = nextSource)
+            }
+        }
     }
 
     // =========================================================================
@@ -545,7 +648,23 @@ class RadarEngineController(private val appContext: Context) {
         searchJob = scope.launch(Dispatchers.IO) {
             _searchBusy.value = true
             _searchError.value = null
-            val res = navigationRepository.searchPlaces(trimmed, _engineState.value.pose?.position)
+            val pos = _engineState.value.pose?.position
+            val res = if (isGoogleMapsEngineActive()) {
+                val googleRes = navigationRepository.searchPlacesGoogle(
+                    query = trimmed,
+                    near = pos,
+                    apiKey = BuildConfig.GOOGLE_MAPS_API_KEY,
+                    androidPackage = appContext.packageName,
+                    androidCertSha1 = googleMapsCapability.signingCertSha1Hex,
+                )
+                if (googleRes.isSuccess && !googleRes.getOrNull().isNullOrEmpty()) {
+                    googleRes
+                } else {
+                    navigationRepository.searchPlaces(trimmed, pos)
+                }
+            } else {
+                navigationRepository.searchPlaces(trimmed, pos)
+            }
             res.onSuccess { list ->
                 _searchResults.value = list
                 if (list.isEmpty()) _searchError.value = "No matches found for \"$trimmed\""
@@ -563,10 +682,17 @@ class RadarEngineController(private val appContext: Context) {
         _searchBusy.value = false
     }
 
-    fun startNavigationTo(destination: GeoPoint, name: String, subtitle: String = "") {
+    fun startNavigationTo(
+        destination: GeoPoint,
+        name: String,
+        subtitle: String = "",
+        silentRefresh: Boolean = false,
+        placeId: String? = null,
+    ) {
         if (!destination.isValid()) return
         navRouteJob?.cancel()
 
+        val cleanPlaceId = placeId?.trim()?.takeIf { it.isNotEmpty() }
         // Persist in recent saved destinations list
         val entry = SavedDestination(
             id = "${(destination.lat * 1e4).roundToInt()}_${(destination.lon * 1e4).roundToInt()}",
@@ -575,29 +701,56 @@ class RadarEngineController(private val appContext: Context) {
             lat = destination.lat,
             lon = destination.lon,
             lastUsedMs = System.currentTimeMillis(),
+            googlePlaceId = cleanPlaceId,
         )
-        updateSettings { cfg ->
-            val updated = (listOf(entry) + cfg.navigation.savedDestinations.filterNot { it.id == entry.id }).take(12)
-            val nextMode = if (cfg.rally.enabled) DrivingMode.NAV_AND_RALLY else DrivingMode.NAVIGATION
-            cfg.copy(navigation = cfg.navigation.copy(drivingMode = nextMode, savedDestinations = updated))
+        if (!silentRefresh) {
+            updateSettings { cfg ->
+                val updated = (
+                    listOf(entry) + cfg.navigation.savedDestinations.filterNot {
+                        it.id == entry.id ||
+                            (cleanPlaceId != null && it.googlePlaceId == cleanPlaceId) ||
+                            (it.name.equals(entry.name, ignoreCase = true) && it.subtitle.equals(entry.subtitle, ignoreCase = true))
+                    }
+                    ).take(12)
+                val nextMode = if (cfg.rally.enabled) DrivingMode.NAV_AND_RALLY else DrivingMode.NAVIGATION
+                cfg.copy(navigation = cfg.navigation.copy(drivingMode = nextMode, savedDestinations = updated))
+            }
         }
 
         val origin = _engineState.value.pose?.position?.takeIf { it.isValid() }
             ?: GeoPoint(39.9612, -82.9988) // Fallback if no GPS lock yet
+        val useGoogle = isGoogleMapsEngineActive()
         val osrmBase = settings.value.navigation.osrmBaseUrl
+        val metric = settings.value.display.unitSystem == UnitSystem.METRIC
 
         navRouteJob = scope.launch(Dispatchers.IO) {
-            _navigationState.update { it.copy(isRouting = true, errorMessage = null, arrived = false) }
-            val res = navigationRepository.fetchDrivingRoute(
-                origin = origin,
-                destination = destination,
-                destinationName = entry.name,
-                destinationSubtitle = subtitle,
-                osrmBaseUrl = osrmBase,
-            )
+            if (!silentRefresh) {
+                _navigationState.update { it.copy(isRouting = true, errorMessage = null, arrived = false) }
+            }
+            val res = if (useGoogle) {
+                navigationRepository.fetchGoogleDrivingRoute(
+                    origin = origin,
+                    destination = destination,
+                    destinationName = entry.name,
+                    destinationSubtitle = subtitle,
+                    apiKey = BuildConfig.GOOGLE_MAPS_API_KEY,
+                    unitMetric = metric,
+                    androidPackage = appContext.packageName,
+                    androidCertSha1 = googleMapsCapability.signingCertSha1Hex,
+                    destinationPlaceId = cleanPlaceId,
+                )
+            } else {
+                navigationRepository.fetchDrivingRoute(
+                    origin = origin,
+                    destination = destination,
+                    destinationName = entry.name,
+                    destinationSubtitle = subtitle,
+                    osrmBaseUrl = osrmBase,
+                )
+            }
             res.onSuccess { route ->
+                lastTrafficRefreshMs = System.currentTimeMillis()
                 navigationGuidance.startRoute(route)
-                val metric = settings.value.display.unitSystem == UnitSystem.METRIC
                 val firstUpdate = navigationGuidance.onPositionUpdate(
                     pos = origin,
                     speedMps = _engineState.value.pose?.speedMps ?: 0.0,
@@ -611,14 +764,16 @@ class RadarEngineController(private val appContext: Context) {
                     bridgeEnabled = navCfg.carPlayHudBridgeEnabled,
                     autoNaviBroadcastEnabled = navCfg.autoNaviBroadcastEnabled,
                 )
-                if (navCfg.voiceGuidanceEnabled) {
+                if (!silentRefresh && navCfg.voiceGuidanceEnabled) {
                     val distStr = NavigationGuidanceEngine.formatSpokenDistance(route.totalDistanceMeters, metric)
                     val firstInstr = firstUpdate.state.currentStep?.instruction.orEmpty()
                     audioRouter.speakGuidance("Route to ${route.destinationName}, $distStr. $firstInstr", urgent = false)
                 }
             }.onFailure { err ->
-                _navigationState.update {
-                    it.copy(isRouting = false, errorMessage = err.message ?: "Unable to calculate route")
+                if (!silentRefresh) {
+                    _navigationState.update {
+                        it.copy(isRouting = false, errorMessage = err.message ?: "Unable to calculate route")
+                    }
                 }
             }
         }
@@ -776,6 +931,31 @@ class RadarEngineController(private val appContext: Context) {
         rebuildMergedCrowdsourced()
         _engineState.value.pose?.let { p ->
             recomputeThreatFusion(p.position, p.bearingDeg, force = true)
+            val nowMs = System.currentTimeMillis()
+            val sabreFused = _engineState.value.activeThreats.filter { it.sabreAlertId != null }
+            val inPathCnt = sabreFused.count { it.inPathOfTravel }
+            val nearest = alerts.minByOrNull { p.position.distanceMetersTo(it.position) }
+            val nearestTxt = if (nearest != null) {
+                val distMi = p.position.distanceMetersTo(nearest.position) / MILE_TO_METERS
+                val ageMin = (nowMs - nearest.timestampMs) / 60_000L
+                "${nearest.kind.name}@${String.format(Locale.US, "%.1f", distMi)}mi(${ageMin}m)"
+            } else {
+                "none"
+            }
+            val cfgA = settings.value.alerts
+            val maxRangeM = cfgA.policeRangeMiles * MILE_TO_METERS
+            val maxAgeMs = cfgA.maxReportAgeMinutes * 60_000L
+            val inRange = alerts.count { p.position.distanceMetersTo(it.position) <= maxRangeM }
+            val freshInRange = alerts.count {
+                p.position.distanceMetersTo(it.position) <= maxRangeM &&
+                    (it.timestampMs <= 0L || (nowMs - it.timestampMs) <= maxAgeMs)
+            }
+            Log.i(
+                "SabrePlugin",
+                "SABRE fusion: raw=${alerts.size} inRange(${cfgA.policeRangeMiles}mi)=$inRange " +
+                    "fresh(<=${cfgA.maxReportAgeMinutes}m)=$freshInRange fused=${sabreFused.size} " +
+                    "inPath=$inPathCnt nearest=$nearestTxt",
+            )
         }
     }
 
@@ -816,13 +996,25 @@ class RadarEngineController(private val appContext: Context) {
     }
 
     fun executeVoiceQuery(rawSpeech: String, fallbackToNavigation: Boolean = false): Boolean {
+        val navActive = _navigationState.value.isActive
         val parsed = VoiceCommandParser.parse(rawSpeech)
-            ?: if (fallbackToNavigation && rawSpeech.trim().length >= 2) {
+            ?: if (fallbackToNavigation && VoiceCommandParser.isSafeNavigationFallback(rawSpeech, hasActiveNavigation = navActive)) {
                 VoiceCommand.NavigateTo(rawSpeech.trim())
             } else {
-                emitSabreFeedback("Didn't catch command: \"$rawSpeech\"")
+                Log.i("VoiceCmd", "Unrecognized voice input (manual=$fallbackToNavigation, navActive=$navActive): \"$rawSpeech\"")
+                val hint = if (navActive) {
+                    "Didn't catch \"$rawSpeech\" — say Police, Accident, or Navigate to..."
+                } else {
+                    "Didn't catch command: \"$rawSpeech\""
+                }
+                emitSabreFeedback(hint)
+                if (fallbackToNavigation) {
+                    voiceListener.pauseForTts(2_000L)
+                    audioRouter.speakGuidance("Didn't catch that", urgent = false, nowMs = System.currentTimeMillis())
+                }
                 return false
             }
+        Log.i("VoiceCmd", "Dispatching voice command for \"$rawSpeech\" -> $parsed")
         return executeVoiceCommand(parsed)
     }
 
@@ -838,10 +1030,18 @@ class RadarEngineController(private val appContext: Context) {
                 val rType = SabreReportType.entries.firstOrNull { it.name == cmd.reportTypeName }
                     ?: SabreReportType.POLICE_VISIBLE
                 val ok = submitSabreReport(rType, isOpposite = cmd.isOpposite)
+                Log.i("VoiceCmd", "Voice report: type=${rType.name} opp=${cmd.isOpposite} ok=$ok")
+                voiceListener.pauseForTts(2_400L)
                 if (ok) {
                     val oppTxt = if (cmd.isOpposite) " opposite side" else ""
-                    voiceListener.pauseForTts(2_400L)
                     audioRouter.speakGuidance("Reported ${rType.label}$oppTxt", urgent = false, nowMs = nowMs)
+                } else {
+                    val reason = if (_engineState.value.pose?.position?.isValid() != true) {
+                        "Waiting for GPS lock"
+                    } else {
+                        "Report failed, check Sabre"
+                    }
+                    audioRouter.speakGuidance(reason, urgent = false, nowMs = nowMs)
                 }
                 ok
             }
@@ -964,18 +1164,53 @@ class RadarEngineController(private val appContext: Context) {
         searchJob?.cancel()
         searchJob = scope.launch(Dispatchers.IO) {
             val bias = _engineState.value.pose?.position
-            val best = navigationRepository.searchPlaces(trimmed, bias).getOrNull()?.firstOrNull()
+            val candidates: List<SearchPlaceResult> = if (isGoogleMapsEngineActive()) {
+                val googleRes = navigationRepository.searchPlacesGoogle(
+                    query = trimmed,
+                    near = bias,
+                    apiKey = BuildConfig.GOOGLE_MAPS_API_KEY,
+                    androidPackage = appContext.packageName,
+                    androidCertSha1 = googleMapsCapability.signingCertSha1Hex,
+                )
+                if (googleRes.isSuccess) {
+                    val list = googleRes.getOrNull().orEmpty()
+                    Log.i("NavSearch", "Voice Google query=\"$trimmed\" count=${list.size} top=${list.firstOrNull()?.let { "${it.name}|${it.subtitle}|${it.lat},${it.lon}|premise=${it.isExactPremise}|pid=${it.googlePlaceId}" } ?: "none"}")
+                    list
+                } else {
+                    Log.w("NavSearch", "Voice Google search failed for \"$trimmed\": ${googleRes.exceptionOrNull()?.message}; falling back to OSM")
+                    navigationRepository.searchPlaces(trimmed, bias).getOrNull().orEmpty()
+                }
+            } else {
+                navigationRepository.searchPlaces(trimmed, bias).getOrNull().orEmpty()
+            }
+            _searchResults.value = candidates
+            val best = candidates.firstOrNull()
             if (best == null) {
                 emitSabreFeedback("No destination found for \"$trimmed\"")
                 voiceListener.pauseForTts(2_200L)
                 audioRouter.speakGuidance("No destination found for $trimmed", urgent = false, nowMs = System.currentTimeMillis())
             } else {
-                startNavigationTo(GeoPoint(best.lat, best.lon), best.name, best.subtitle)
-                emitSabreFeedback("Navigating to ${best.name}")
-                voiceListener.pauseForTts(2_200L)
-                audioRouter.speakGuidance("Navigating to ${best.name}", urgent = false, nowMs = System.currentTimeMillis())
+                val spokenDest = formatSpokenDestination(best.name, best.subtitle)
+                startNavigationTo(
+                    destination = GeoPoint(best.lat, best.lon),
+                    name = best.name,
+                    subtitle = best.subtitle,
+                    placeId = best.googlePlaceId,
+                )
+                emitSabreFeedback("Navigating to $spokenDest")
+                voiceListener.pauseForTts(2_600L)
+                audioRouter.speakGuidance("Navigating to $spokenDest", urgent = false, nowMs = System.currentTimeMillis())
             }
         }
+    }
+
+    private fun formatSpokenDestination(name: String, subtitle: String): String {
+        val cleanName = name.trim()
+        val parts = subtitle.split(",").map { it.trim() }.filter { it.isNotEmpty() && !it.equals("USA", ignoreCase = true) && !it.equals("United States", ignoreCase = true) }
+        val cityPart = parts.firstOrNull { p ->
+            !p.equals(cleanName, ignoreCase = true) && !cleanName.contains(p, ignoreCase = true) && !p.all { it.isDigit() || it == '-' }
+        }
+        return if (cityPart != null) "$cleanName, $cityPart" else cleanName
     }
 
     private fun refreshRallyCorridorAsync(forceRefresh: Boolean = true) {
@@ -1001,6 +1236,60 @@ class RadarEngineController(private val appContext: Context) {
     fun setDetectorDarkMode(dark: Boolean) {
         updateSettings { it.copy(detector = it.detector.copy(v1DarkModeOnConnect = dark)) }
         activeDriver.setDarkMode(dark)
+    }
+
+    fun refreshDetectorHardwareSettings() {
+        activeDriver.refreshHardwareSettings()
+    }
+
+    fun writeDetectorHardwareSetting(writeIndex: Int, value: Int): Boolean {
+        val ok = activeDriver.writeHardwareSetting(writeIndex, value)
+        if (ok) {
+            Log.i("RadarEngineController", "Sent Uniden HW setting BTreqSETC:$writeIndex=$value")
+        }
+        return ok
+    }
+
+    fun writeUnidenUserKBlock(
+        slot1To5: Int,
+        minFreqMhz: Int,
+        maxFreqMhz: Int,
+        direction: Int = 0,
+        mode: Int = 3,
+    ): Boolean {
+        val updates = UnidenSettingsCodec.buildUserKBlockUpdates(
+            slot1To5 = slot1To5,
+            minFreqMhz = minFreqMhz,
+            maxFreqMhz = maxFreqMhz,
+            direction = direction,
+            mode = mode,
+        )
+        val ok = activeDriver.writeHardwareSettingsBatch(updates)
+        if (ok) {
+            Log.i("RadarEngineController", "Programmed Uniden User K Block #$slot1To5: $minFreqMhz..$maxFreqMhz MHz mode=$mode dir=$direction")
+        }
+        return ok
+    }
+
+    fun removeTemporaryLockout(id: String) {
+        smartFilterEngine.removeTemporaryLockout(id)
+        _activeTempLockouts.value = smartFilterEngine.activeTemporaryLockouts()
+        if (lastRawDetectorStatus.activeBogeys.isNotEmpty()) {
+            applyDetectorStatus(lastRawDetectorStatus)
+        }
+    }
+
+    fun clearTemporaryLockouts() {
+        smartFilterEngine.clearTemporaryLockouts()
+        _activeTempLockouts.value = emptyList()
+        if (lastRawDetectorStatus.activeBogeys.isNotEmpty()) {
+            applyDetectorStatus(lastRawDetectorStatus)
+        }
+    }
+
+    fun clearTrafficSensorLockouts() {
+        lockoutStore.clearByCategory(LockoutCategory.TRAFFIC_SENSOR)
+        refreshLockoutFlows()
     }
 
     fun acknowledgeThreat(threatId: String) {
@@ -1087,11 +1376,10 @@ class RadarEngineController(private val appContext: Context) {
     }
 
     fun toggleDarkTheme() {
-        val currentlyDark = _engineState.value.darkTheme
         updateSettings {
             it.copy(
                 display = it.display.copy(
-                    themeMode = if (currentlyDark) ThemeMode.DAY else ThemeMode.NIGHT,
+                    themeMode = it.display.themeMode.nextCycle(),
                 ),
             )
         }
@@ -1106,6 +1394,65 @@ class RadarEngineController(private val appContext: Context) {
     fun toggleTerrainOverlay() {
         updateSettings {
             it.copy(display = it.display.copy(terrainOverlayEnabled = !it.display.terrainOverlayEnabled))
+        }
+    }
+
+    /**
+     * Cycles active map presentation mode from the bottom-right Layers button:
+     * Google 3D Terrain -> Google Satellite Hybrid -> MapLibre 3D Terrain -> Google 3D Terrain
+     * (or MapLibre 3D Terrain <-> MapLibre Standard when Google Maps is unavailable).
+     */
+    fun cycleMapMode() {
+        val d = settings.value.display
+        if (googleMapsCapability.isReady) {
+            when {
+                d.mapEngine == MapEngineMode.GOOGLE_MAPS && d.googleMapLayerMode == GoogleMapLayerMode.TERRAIN -> {
+                    updateSettings {
+                        it.copy(
+                            display = it.display.copy(
+                                mapEngine = MapEngineMode.GOOGLE_MAPS,
+                                googleMapLayerMode = GoogleMapLayerMode.SATELLITE,
+                            ),
+                        )
+                    }
+                    emitSabreFeedback("Map: Google Satellite")
+                }
+                d.mapEngine == MapEngineMode.GOOGLE_MAPS -> {
+                    updateSettings {
+                        it.copy(
+                            display = it.display.copy(
+                                mapEngine = MapEngineMode.MAPLIBRE,
+                                terrainOverlayEnabled = true,
+                            ),
+                        )
+                    }
+                    emitSabreFeedback("Map: MapLibre 3D Terrain")
+                }
+                else -> {
+                    updateSettings {
+                        it.copy(
+                            display = it.display.copy(
+                                mapEngine = MapEngineMode.GOOGLE_MAPS,
+                                googleMapLayerMode = GoogleMapLayerMode.TERRAIN,
+                                terrainOverlayEnabled = true,
+                            ),
+                        )
+                    }
+                    emitSabreFeedback("Map: Google 3D Terrain")
+                }
+            }
+        } else {
+            val nextTerrain = !d.terrainOverlayEnabled
+            updateSettings {
+                it.copy(display = it.display.copy(terrainOverlayEnabled = nextTerrain))
+            }
+            emitSabreFeedback(if (nextTerrain) "Map: MapLibre 3D Terrain" else "Map: MapLibre Standard")
+        }
+    }
+
+    fun toggleTrafficOverlay() {
+        updateSettings {
+            it.copy(display = it.display.copy(trafficOverlayEnabled = !it.display.trafficOverlayEnabled))
         }
     }
 
@@ -1140,6 +1487,10 @@ class RadarEngineController(private val appContext: Context) {
         }
     }
 
+    fun previewAlertTone(category: com.openradar.core.audio.AlertSoundCategory) {
+        audioRouter.previewCategoryTone(category)
+    }
+
     fun testCopilotVoice(): Boolean {
         voiceListener.pauseForTts(4_000L)
         return audioRouter.playTestCopilotCallout()
@@ -1161,11 +1512,17 @@ class RadarEngineController(private val appContext: Context) {
         if (!enabled) {
             livePmTilesCameras = emptyList()
             liveAircraft = emptyList()
+            _liveAircraftTracks.value = emptyList()
             liveHttpCrowdsourced = emptyList()
             rebuildMergedCrowdsourced()
             applyDetectorStatus(activeDriver.status.value)
             _engineState.update {
-                it.copy(activeThreats = emptyList(), postedSpeedLimitMps = null, currentStreetName = null)
+                it.copy(
+                    activeThreats = emptyList(),
+                    postedSpeedLimitMps = null,
+                    speedLimitSource = com.openradar.core.engine.model.SpeedLimitSource.NONE,
+                    currentStreetName = null,
+                )
             }
             return
         }
@@ -1261,8 +1618,13 @@ class RadarEngineController(private val appContext: Context) {
                             cumulativeTurnDeg = 270.0,
                         ),
                     )
+                    _liveAircraftTracks.value = liveAircraft
                     _engineState.update {
-                        it.copy(postedSpeedLimitMps = 29.06, currentStreetName = "I-71 N · Demo 25 Hz")
+                        it.copy(
+                            postedSpeedLimitMps = 29.06,
+                            speedLimitSource = com.openradar.core.engine.model.SpeedLimitSource.MAP_FRESH,
+                            currentStreetName = "I-71 N · Demo 25 Hz",
+                        )
                     }
                     recomputeThreatFusion(pos, heading, force = true)
                 }
@@ -1373,6 +1735,7 @@ class RadarEngineController(private val appContext: Context) {
                 buildings3dEnabled = cfg.display.buildings3dEnabled,
                 weatherOverlayEnabled = cfg.display.weatherOverlayEnabled,
                 heatmapOverlayEnabled = cfg.display.heatmapOverlayEnabled,
+                trafficOverlayEnabled = cfg.display.trafficOverlayEnabled,
                 showRangeRings = cfg.display.showRangeRings,
                 showRiskScoreGauge = cfg.display.showRiskScoreGauge,
                 unitMetric = cfg.display.unitSystem == UnitSystem.METRIC,
@@ -1383,6 +1746,34 @@ class RadarEngineController(private val appContext: Context) {
 
         if (pose != null) {
             recomputeThreatFusion(pose.position, pose.bearingDeg, force = true)
+        }
+
+        // Enforce Google Maps Platform ToS §15.2 on live map-engine toggle:
+        // Never draw a Google route on MapLibre; upgrade OSRM -> Google when switching to Google Maps!
+        if (!initial) {
+            val activeNav = _navigationState.value
+            val activeRoute = activeNav.route
+            if (activeNav.isActive && activeRoute != null && navRouteJob?.isActive != true) {
+                val googleNow = isGoogleMapsEngineActive(cfg)
+                if (!googleNow && activeRoute.provider == NavRoute.PROVIDER_GOOGLE) {
+                    // Immediately strip Google geometry/traffic from state and re-route via OSRM
+                    navigationGuidance.clearRoute()
+                    _navigationState.update { it.copy(route = null, isRouting = true) }
+                    startNavigationTo(
+                        destination = activeRoute.destination,
+                        name = activeRoute.destinationName,
+                        subtitle = activeRoute.destinationSubtitle,
+                        silentRefresh = true,
+                    )
+                } else if (googleNow && activeRoute.provider != NavRoute.PROVIDER_GOOGLE) {
+                    startNavigationTo(
+                        destination = activeRoute.destination,
+                        name = activeRoute.destinationName,
+                        subtitle = activeRoute.destinationSubtitle,
+                        silentRefresh = true,
+                    )
+                }
+            }
         }
     }
 
@@ -1421,9 +1812,98 @@ class RadarEngineController(private val appContext: Context) {
         _lockoutCount.value = lockoutStore.activeLockouts().size
     }
 
-    private fun applyDetectorStatus(rawDs: DetectorStatus) {
+    private fun buildRadarFilterContext(): RadarFilterContext {
+        val st = _engineState.value
+        val pose = st.pose
+        val pos = pose?.position?.takeIf { it.isValid() }
+        val speedMph = pose?.speedMph ?: 0.0
+
+        val nearestPoliceMeters = st.activeThreats
+            .filter { it.kind == ThreatKind.POLICE }
+            .minOfOrNull { it.distanceMeters }
+
+        var nearestSignalMeters: Double? = null
+        var nearestSignalLabel: String? = null
+        if (pos != null) {
+            for (sign in liveRallyCorridor.signs) {
+                if (sign.kind == RallySignKind.TRAFFIC_SIGNAL) {
+                    val d = pos.distanceMetersTo(sign.position)
+                    if (nearestSignalMeters == null || d < nearestSignalMeters) {
+                        nearestSignalMeters = d
+                        nearestSignalLabel = sign.label?.takeIf { it.isNotBlank() } ?: "Traffic Signal"
+                    }
+                }
+            }
+            for (sigPt in roadsAndCamerasProvider.nearbyTrafficSignals()) {
+                val d = pos.distanceMetersTo(sigPt)
+                if (nearestSignalMeters == null || d < nearestSignalMeters) {
+                    nearestSignalMeters = d
+                    nearestSignalLabel = "Traffic Signal"
+                }
+            }
+        }
+
+        return RadarFilterContext(
+            driverPos = pos,
+            driverSpeedMph = speedMph,
+            nearbyPoliceThreatMeters = nearestPoliceMeters,
+            nearbyTrafficSignalMeters = nearestSignalMeters,
+            nearbyTrafficSignalLabel = nearestSignalLabel,
+            streetName = st.currentStreetName,
+        )
+    }
+
+    private fun applyDetectorStatus(rawDs: DetectorStatus) = synchronized(detectorFilterLock) {
+        lastRawDetectorStatus = rawDs
+        val nowMs = System.currentTimeMillis()
+        val detCfg = settings.value.detector
         val speedMph = _engineState.value.pose?.speedMph ?: 0.0
-        val processedBogeys = FrequencyRuleEngine.apply(rawDs.activeBogeys, settings.value.detector, speedMph)
+        val ruleBogeys = FrequencyRuleEngine.apply(rawDs.activeBogeys, detCfg, speedMph)
+        val filterCtx = buildRadarFilterContext()
+        val smartRes = smartFilterEngine.evaluate(
+            bogeys = ruleBogeys,
+            settings = detCfg,
+            ctx = filterCtx,
+            nowMs = nowMs,
+        )
+        val processedBogeys = smartRes.bogeys
+
+        val alreadyHardwareMuted = rawDs.activeBogeys.isNotEmpty() && rawDs.activeBogeys.all {
+            it.muteReason == MuteReason.USER_MUTED ||
+                it.muteReason == MuteReason.MUTE_MEMORY ||
+                it.muteReason == MuteReason.AUTO_MUTE_MEMORY ||
+                it.muteReason == MuteReason.QUIET_RIDE_MUTE
+        }
+        if (smartRes.shouldMuteHardwareSpeaker && !alreadyHardwareMuted && !_simulationEnabled.value) {
+            Log.i("SmartRadarFilter", "Auto-muting hardware detector speaker: ${smartRes.hardwareMuteReason}")
+            activeDriver.requestMute(true)
+        } else if (smartRes.shouldUnmuteHardwareSpeaker && !_simulationEnabled.value) {
+            Log.i("SmartRadarFilter", "Unmuting hardware detector speaker on strong signal breakout")
+            activeDriver.requestMute(false)
+        }
+
+        // Optional: promote recurring BSD K-band channel into a free Uniden hardware User K Block slot
+        smartRes.bsdHardwareBlockCandidateMhz?.let { candMhz ->
+            if (detCfg.bsdPromoteToHardwareBlock && detCfg.driverMode == DetectorDriverMode.UNIDEN_BLE && !_simulationEnabled.value) {
+                val hw = unidenDriver.hardwareSettings.value
+                if (hw.loaded && !hw.hasActiveHardwareKBlockCovering(candMhz)) {
+                    val freeSlot = hw.findFreeUserKBlockSlot()
+                    if (freeSlot != null) {
+                        writeUnidenUserKBlock(
+                            slot1To5 = freeSlot,
+                            minFreqMhz = (candMhz - 4).coerceIn(23_900, 24_250),
+                            maxFreqMhz = (candMhz + 4).coerceIn(23_900, 24_250),
+                            direction = 0,
+                            mode = 3, // Mute
+                        )
+                    }
+                }
+            }
+        }
+
+        _activeTempLockouts.value = smartRes.activeTempLockouts
+        _smartFilterSafetyOverride.value = smartRes.safetyOverrideActive
+
         val ds = rawDs.copy(
             activeBogeys = processedBogeys,
             detectorMuted = processedBogeys.isNotEmpty() && processedBogeys.all { it.muted },
@@ -1467,6 +1947,7 @@ class RadarEngineController(private val appContext: Context) {
                 strength = b.signalStrength,
                 directionLabel = b.direction.name,
                 muted = b.muted,
+                audioDucked = b.duckGain < 0.95f,
                 prioritized = b.prioritized,
             )
         }
@@ -1547,13 +2028,29 @@ class RadarEngineController(private val appContext: Context) {
             else -> emptyList()
         }
 
-        val fused = ThreatFusionEngine.fuse(
+        val potholeCfg = cfg.potholeAutoMap
+        val learnedPotholeAlerts = if (potholeCfg.enabled) {
+            potholeAutoMapEngine.toActiveAlertRecords(
+                driverPos = pos,
+                nowMs = nowMs,
+                maxRangeMeters = potholeCfg.alertRangeMeters.coerceAtLeast(1_500.0),
+            )
+        } else {
+            emptyList()
+        }
+        val combinedCrowdsourced = if (learnedPotholeAlerts.isEmpty()) {
+            liveCrowdsourced
+        } else {
+            liveCrowdsourced + learnedPotholeAlerts
+        }
+
+        val fusedRaw = ThreatFusionEngine.fuse(
             driverPos = pos,
             driverBearingDeg = bearingDeg,
             detectorBogeys = bogeyInputs,
             cameras = allCameras,
             aircraft = liveAircraft,
-            crowdsourced = liveCrowdsourced,
+            crowdsourced = combinedCrowdsourced,
             filters = cfg.alerts,
             driverSpeedMph = speedMph,
             acknowledgedIds = acknowledgedThreatIds,
@@ -1561,6 +2058,17 @@ class RadarEngineController(private val appContext: Context) {
             nowMs = nowMs,
             forwardPath = forwardPath,
         )
+        val fused = if (!potholeCfg.audioAlertsEnabled) {
+            fusedRaw.map { t ->
+                if (t.kind == ThreatKind.POTHOLE && t.id.startsWith("cs_${PotholeAutoMapEngine.LEARNED_POTHOLE_ID_PREFIX}")) {
+                    t.copy(muted = true)
+                } else {
+                    t
+                }
+            }
+        } else {
+            fusedRaw
+        }
 
         // Record local sightings & alert session log for unmuted enforcement threats
         if (!_simulationEnabled.value) {
@@ -1594,8 +2102,8 @@ class RadarEngineController(private val appContext: Context) {
             nowEpochMs = nowMs,
         )
 
-        // Trigger critical edge flash when an unmuted CRITICAL threat is present
-        val hasCritical = fused.any { !it.muted && !it.acknowledged && it.severity == ThreatSeverity.CRITICAL }
+        // Trigger critical edge flash when an unmuted, non-ducked CRITICAL threat is present
+        val hasCritical = fused.any { !it.muted && !it.audioDucked && !it.acknowledged && it.severity == ThreatSeverity.CRITICAL }
         val nextFlashMs = if (hasCritical && cfg.audio.visualScreenFlashOnCritical) nowMs else _engineState.value.criticalFlashEpochMs
 
         val autoDark = resolveIsDarkTheme(cfg.display.themeMode, pos)
@@ -1613,7 +2121,18 @@ class RadarEngineController(private val appContext: Context) {
 
     private fun handleRawFix(raw: RawGpsFix) {
         val nowNanos = SystemClock.elapsedRealtimeNanos()
-        val result = arbitrator.onFix(raw, nowNanos)
+        val (result, sampled) = synchronized(gpsArbLock) {
+            val res = arbitrator.onFix(raw, nowNanos)
+            val acc = res.acceptedSample
+            val smp = if (acc != null) {
+                interpolator.onSample(acc, res.health)
+                interpolator.sampleAt(nowNanos)
+            } else {
+                interpolator.updateHealth(res.health)
+                null
+            }
+            res to smp
+        }
 
         if (result.externalBridgeDetected != _externalBridgeDetected.value) {
             _externalBridgeDetected.value = result.externalBridgeDetected
@@ -1626,8 +2145,6 @@ class RadarEngineController(private val appContext: Context) {
 
         val accepted = result.acceptedSample
         if (accepted != null) {
-            interpolator.onSample(accepted, result.health)
-            val sampled = interpolator.sampleAt(nowNanos)
             _engineState.update { st ->
                 st.copy(
                     pose = sampled ?: st.pose,
@@ -1641,7 +2158,6 @@ class RadarEngineController(private val appContext: Context) {
                 evaluateNavigationAndRally(sampled, force = false)
             }
         } else {
-            interpolator.updateHealth(result.health)
             _engineState.update { st ->
                 st.copy(
                     health = result.health,
@@ -1650,18 +2166,130 @@ class RadarEngineController(private val appContext: Context) {
                 )
             }
         }
+
+        // Feed 25 Hz RaceBox 3-axis IMU (from StingerLauncher bridge or direct RaceBox BLE) into Pothole Auto-Mapper
+        if (raw.hasImu && !_simulationEnabled.value) {
+            val nowMs = System.currentTimeMillis()
+            lastRaceBoxImuMs = nowMs
+            val poseForImu = _engineState.value.pose
+            processImuSample(
+                axG = raw.accelXG,
+                ayG = raw.accelYG,
+                azG = raw.accelZG,
+                sampleNanos = raw.elapsedRealtimeNanos,
+                nowMs = nowMs,
+                pose = poseForImu,
+                imuSource = if (raw.source == GpsSourceKind.RACEBOX_BLE) "RACEBOX BLE" else "RACEBOX 25Hz",
+            )
+        }
+    }
+
+    fun clearLearnedPotholes() {
+        potholeAutoMapEngine.clearAll()
+        _potholeTelemetry.value = potholeAutoMapEngine.telemetrySnapshot()
+        scope.launch(Dispatchers.IO) {
+            learnedPotholeStore.clear()
+        }
+        _engineState.value.pose?.let { p ->
+            recomputeThreatFusion(p.position, p.bearingDeg, force = true)
+        }
+    }
+
+    private fun startDeviceAccelerometerFallback() {
+        if (deviceAccelRegistered) return
+        val sm = sensorManager ?: return
+        val accel = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) ?: return
+        val ok = runCatching {
+            sm.registerListener(deviceAccelListener, accel, SensorManager.SENSOR_DELAY_GAME)
+        }.getOrDefault(false)
+        deviceAccelRegistered = ok
+    }
+
+    private fun stopDeviceAccelerometerFallback() {
+        if (!deviceAccelRegistered) return
+        deviceAccelRegistered = false
+        runCatching { sensorManager?.unregisterListener(deviceAccelListener) }
+    }
+
+    private fun processImuSample(
+        axG: Double,
+        ayG: Double,
+        azG: Double,
+        sampleNanos: Long,
+        nowMs: Long,
+        pose: KinematicPose?,
+        imuSource: String,
+    ) {
+        val cfg = settings.value.potholeAutoMap
+        val events = potholeAutoMapEngine.onImuSample(
+            accelXG = axG,
+            accelYG = ayG,
+            accelZG = azG,
+            sampleNanos = sampleNanos,
+            nowMs = nowMs,
+            pose = pose,
+            settings = cfg,
+            imuSourceLabel = imuSource,
+        )
+        handlePotholeEvents(events, nowMs, pose)
+    }
+
+    private fun handlePotholeEvents(
+        events: List<com.openradar.core.engine.threat.PotholeEvent>,
+        nowMs: Long,
+        pose: KinematicPose?,
+    ) {
+        if (events.isNotEmpty() || (nowMs - lastPotholeUiPushMs) >= 200L) {
+            lastPotholeUiPushMs = nowMs
+            _potholeTelemetry.value = potholeAutoMapEngine.telemetrySnapshot(nowMs)
+        }
+        if (events.isNotEmpty()) {
+            val dbSnapshot = potholeAutoMapEngine.exportDatabase()
+            scope.launch(Dispatchers.IO) {
+                learnedPotholeStore.save(dbSnapshot)
+            }
+            for (ev in events) {
+                Log.i(
+                    "PotholeAutoMap",
+                    "${ev.kind}: id=${ev.pothole.id} @ ${ev.pothole.lat},${ev.pothole.lon} " +
+                        "vertG=${"%.2f".format(ev.measuredVertG)} hits=${ev.pothole.hitCount} " +
+                        "reopened=${ev.pothole.reopenedCount} clear=${ev.pothole.passClearCount}",
+                )
+            }
+            if (pose != null && events.any { it.kind != PotholeEventKind.CONFIRMED }) {
+                recomputeThreatFusion(pose.position, pose.bearingDeg, force = true)
+            }
+        }
     }
 
     private fun startDynamicBeeperLoop() {
         beeperJob?.cancel()
         beeperJob = scope.launch(Dispatchers.Default) {
+            var lastFilterTickMs = 0L
             while (isActive) {
+                val nowMs = System.currentTimeMillis()
+                // Periodically re-evaluate time-based SmartRadarFilterEngine rules (Auto-Mute / Auto-Duck /
+                // BSD timers) even when BLE StateFlow deduplicates steady identical bogey readings!
+                val rawDs = lastRawDetectorStatus
+                if (rawDs.activeBogeys.isNotEmpty() && (nowMs - lastFilterTickMs) >= 250L) {
+                    lastFilterTickMs = nowMs
+                    applyDetectorStatus(rawDs)
+                }
                 val bogeys = _detectorStatus.value.activeBogeys.filter { !it.muted }
                 if (bogeys.isNotEmpty() && settings.value.audio.dynamicBeeperEnabled && !settings.value.audio.masterMuted) {
-                    val top = bogeys.maxByOrNull { it.signalStrength }
+                    // Always prioritize highest-threat radar band first (Laser > Ka > MRCD > K > X),
+                    // then strongest signal within that band so a strong K-band false never masks Ka.
+                    val top = bogeys.maxWithOrNull(
+                        compareBy<com.openradar.core.radar.RadarBogey> { mapRadarBeepBand(it.band).bandPriority }
+                            .thenBy { it.signalStrength },
+                    )
                     if (top != null) {
-                        val crit = top.band == RadarBand.LASER || top.band == RadarBand.KA || top.band == RadarBand.KA_POP
-                        audioRouter.onRadarStrengthTick(top.signalStrength, crit, System.currentTimeMillis())
+                        audioRouter.onRadarStrengthTick(
+                            maxUnmutedStrength = top.signalStrength,
+                            band = mapRadarBeepBand(top.band),
+                            nowMs = nowMs,
+                            gainMultiplier = top.duckGain,
+                        )
                     }
                 }
                 delay(120L)
@@ -1669,13 +2297,24 @@ class RadarEngineController(private val appContext: Context) {
         }
     }
 
+    private fun mapRadarBeepBand(band: RadarBand): com.openradar.core.audio.RadarBeepBand = when (band) {
+        RadarBand.LASER -> com.openradar.core.audio.RadarBeepBand.LASER
+        RadarBand.KA, RadarBand.KA_POP -> com.openradar.core.audio.RadarBeepBand.KA
+        RadarBand.MRCD, RadarBand.MRCT, RadarBand.GATSO -> com.openradar.core.audio.RadarBeepBand.MRCD
+        RadarBand.K, RadarBand.K_POP -> com.openradar.core.audio.RadarBeepBand.K
+        RadarBand.X, RadarBand.UNKNOWN -> com.openradar.core.audio.RadarBeepBand.X
+    }
+
     private fun startHealthWatchdog() {
         watchdogJob?.cancel()
         watchdogJob = scope.launch {
             while (isActive) {
                 delay(1_000L)
-                val res = arbitrator.evaluateHealthAt(SystemClock.elapsedRealtimeNanos())
-                interpolator.updateHealth(res.health)
+                val res = synchronized(gpsArbLock) {
+                    val r = arbitrator.evaluateHealthAt(SystemClock.elapsedRealtimeNanos())
+                    interpolator.updateHealth(r.health)
+                    r
+                }
                 _engineState.update { st ->
                     if (st.health == res.health && st.activeSource == res.activeSource) st
                     else st.copy(
@@ -1699,20 +2338,77 @@ class RadarEngineController(private val appContext: Context) {
                     if (pose != null && pose.position.isValid()) {
                         // Run each data feed independently so a slow Overpass or Rally call
                         // NEVER blocks ADS-B, WzSabre, Cameras, or Roads while parked or driving!
-                        if (tick % 2 == 0 && roadsFetchJob?.isActive != true) {
+                        if (roadsFetchJob?.isActive != true) {
                             roadsFetchJob = launch(Dispatchers.IO) {
-                                val road = roadsAndCamerasProvider.queryRoadContext(pose.position)
-                                livePmTilesCameras = roadsAndCamerasProvider.queryNearbyCameras(pose.position)
+                                val nowMs = System.currentTimeMillis()
+                                val queryHeading = if (pose.speedMps >= 1.8 && pose.bearingDeg.isFinite()) {
+                                    pose.bearingDeg
+                                } else {
+                                    null
+                                }
+                                val road = roadsAndCamerasProvider.queryRoadContext(
+                                    pos = pose.position,
+                                    nowMs = nowMs,
+                                    headingDeg = queryHeading,
+                                    preferredRoadName = lastOsmStreetName,
+                                )
+                                if (tick % 2 == 0) {
+                                    livePmTilesCameras = roadsAndCamerasProvider.queryNearbyCameras(pose.position)
+                                }
                                 if (road != null) {
-                                    _engineState.update {
-                                        it.copy(
-                                            currentStreetName = road.streetName ?: it.currentStreetName,
-                                            postedSpeedLimitMps = road.postedSpeedLimitMps ?: it.postedSpeedLimitMps,
+                                    val newStreet = road.streetName?.takeIf { it.isNotBlank() }
+                                    val prevPsl = lastOsmSpeedLimitMps
+                                    val prevExplicitFresh = prevPsl != null &&
+                                        lastOsmSpeedLimitExplicit &&
+                                        (nowMs - lastOsmSpeedLimitConfirmedAtMs) <= 45_000L
+                                    val suppressEstimatedJump = road.isEstimatedDefault && (
+                                        (prevExplicitFresh && (road.distanceMeters > 24.0 || pose.accuracyM > 20.0)) ||
+                                            (prevPsl == null && road.distanceMeters > 35.0 && pose.speedMps < 11.2)
+                                        )
+                                    val confirmedPsl = if (suppressEstimatedJump) null else road.postedSpeedLimitMps
+                                    if (confirmedPsl != null && confirmedPsl.isFinite() && confirmedPsl > 0.0) {
+                                        lastOsmSpeedLimitMps = confirmedPsl
+                                        lastOsmSpeedLimitExplicit = !road.isEstimatedDefault
+                                        lastOsmSpeedLimitConfirmedAtMs = nowMs
+                                        lastOsmSpeedLimitCarriedOver = false
+                                    } else {
+                                        lastOsmSpeedLimitCarriedOver = true
+                                    }
+                                    if (newStreet != null && !suppressEstimatedJump) {
+                                        lastOsmStreetName = newStreet
+                                    }
+                                    val resolvedPsl = lastOsmSpeedLimitMps ?: _engineState.value.postedSpeedLimitMps
+                                    val resolvedSource = com.openradar.core.engine.model.SpeedLimitSourceEvaluator.resolve(
+                                        postedSpeedLimitMps = resolvedPsl,
+                                        mapConfirmedAtMs = lastOsmSpeedLimitConfirmedAtMs,
+                                        mapCarriedOverWithoutMatch = lastOsmSpeedLimitCarriedOver || (lastOsmSpeedLimitMps == null),
+                                        nowMs = nowMs,
+                                    )
+                                    val dbMphLog = resolvedPsl?.times(com.openradar.core.engine.model.MPS_TO_MPH)?.toInt() ?: -1
+                                    val logKey = "${newStreet ?: "?"}|$dbMphLog|${road.isEstimatedDefault}|${resolvedSource.name}|$suppressEstimatedJump"
+                                    if (logKey != lastLoggedRoadPslKey) {
+                                        lastLoggedRoadPslKey = logKey
+                                        Log.i(
+                                            "RoadPsl",
+                                            "street=${newStreet ?: "?"} dbMph=$dbMphLog " +
+                                                "est=${road.isEstimatedDefault} src=${resolvedSource.name} " +
+                                                "guard=$suppressEstimatedJump dist=${"%.1f".format(road.distanceMeters)}m acc=${"%.0f".format(pose.accuracyM)}m",
                                         )
                                     }
+                                    _engineState.update {
+                                        it.copy(
+                                            currentStreetName = (if (!suppressEstimatedJump) newStreet else null) ?: it.currentStreetName,
+                                            postedSpeedLimitMps = resolvedPsl,
+                                            speedLimitSource = resolvedSource,
+                                        )
+                                    }
+                                } else {
+                                    refreshSpeedLimitFreshness(nowMs)
                                 }
                                 recomputeThreatFusion(pose.position, pose.bearingDeg, force = true)
                             }
+                        } else {
+                            refreshSpeedLimitFreshness(System.currentTimeMillis())
                         }
 
                         val adsbPeriodTicks = (manifest.aircraft.pollIntervalSec / 2).coerceAtLeast(2)
@@ -1721,6 +2417,7 @@ class RadarEngineController(private val appContext: Context) {
                             if (tick % adsbPeriodTicks == 0) {
                                 adsbProvider.ensureWebSocket(wsUrl, pose.position) { tracks ->
                                     liveAircraft = tracks
+                                    _liveAircraftTracks.value = tracks
                                     _engineState.value.pose?.let { p ->
                                         recomputeThreatFusion(p.position, p.bearingDeg, force = true)
                                     }
@@ -1731,6 +2428,7 @@ class RadarEngineController(private val appContext: Context) {
                             if (tick % adsbPeriodTicks == 0 && adsbFetchJob?.isActive != true) {
                                 adsbFetchJob = launch(Dispatchers.IO) {
                                     liveAircraft = adsbProvider.fetchSnapshot(manifest.aircraft, pose.position)
+                                    _liveAircraftTracks.value = liveAircraft
                                     recomputeThreatFusion(pose.position, pose.bearingDeg, force = true)
                                 }
                             }
@@ -1815,7 +2513,28 @@ class RadarEngineController(private val appContext: Context) {
                 nowMs = nowMs,
             )
             if (res.shouldReroute && cfg.navigation.autoRerouteEnabled) {
-                startNavigationTo(activeRoute.destination, activeRoute.destinationName, activeRoute.destinationSubtitle)
+                startNavigationTo(
+                    destination = activeRoute.destination,
+                    name = activeRoute.destinationName,
+                    subtitle = activeRoute.destinationSubtitle,
+                    placeId = activeRoute.destinationPlaceId,
+                )
+            } else if (
+                isGoogleMapsEngineActive(cfg) &&
+                activeRoute.provider == NavRoute.PROVIDER_GOOGLE &&
+                cfg.navigation.googleRoutesTrafficRefreshSec > 0 &&
+                !res.state.offRoute &&
+                navRouteJob?.isActive != true &&
+                (nowMs - lastTrafficRefreshMs) >= cfg.navigation.googleRoutesTrafficRefreshSec * 1_000L
+            ) {
+                lastTrafficRefreshMs = nowMs
+                startNavigationTo(
+                    destination = activeRoute.destination,
+                    name = activeRoute.destinationName,
+                    subtitle = activeRoute.destinationSubtitle,
+                    silentRefresh = true,
+                    placeId = activeRoute.destinationPlaceId,
+                )
             }
         }
 

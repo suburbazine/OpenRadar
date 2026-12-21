@@ -58,6 +58,7 @@ data class OpenRadarManifest(
             terrainHillshade = TerrainSource(
                 type = "raster_dem_terrarium",
                 urlTemplate = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png",
+                satelliteUrlTemplate = TerrainSource.DEFAULT_SATELLITE_TERRAIN_URL,
             ),
             heatmap = null,
             riskMap = null,
@@ -108,7 +109,14 @@ data class WeatherSource(
 data class TerrainSource(
     val type: String = "raster_dem_terrarium",
     val urlTemplate: String,
-)
+    val satelliteUrlTemplate: String? = DEFAULT_SATELLITE_TERRAIN_URL,
+) {
+    companion object {
+        /** Open CC-BY-4.0 global 10 m cloudless Sentinel-2 natural-color satellite terrain imagery. */
+        const val DEFAULT_SATELLITE_TERRAIN_URL =
+            "https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2024_3857/default/g/{z}/{y}/{x}.jpg"
+    }
+}
 
 @Serializable
 data class XyzOverlaySource(
@@ -154,6 +162,12 @@ object ManifestCodec {
             pollIntervalSec = custom.aircraft.pollIntervalSec.coerceIn(2, 60),
         ),
         weather = custom.weather ?: defaults.weather,
-        terrainHillshade = custom.terrainHillshade ?: defaults.terrainHillshade,
+        terrainHillshade = (custom.terrainHillshade ?: defaults.terrainHillshade)?.let { t ->
+            if (t.satelliteUrlTemplate.isNullOrBlank()) {
+                t.copy(satelliteUrlTemplate = TerrainSource.DEFAULT_SATELLITE_TERRAIN_URL)
+            } else {
+                t
+            }
+        },
     )
 }

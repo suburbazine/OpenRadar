@@ -192,27 +192,107 @@ class OfflineRegionPackStore(
 
     /**
      * Offline road name + Posted Speed Limit lookup for [RoadsAndCamerasProvider].
+     * Uses heading-aligned on-road priority (<= 20 m) and distance+heading scoring off-road (20..55 m)
+     * so GPS drift or parking lots never hijack onto a farther parallel trunk/motorway.
      */
-    fun findNearestRoad(pos: GeoPoint): RoadMatchResult? {
+    fun findNearestRoad(
+        pos: GeoPoint,
+        headingDeg: Double? = null,
+        preferredRoadName: String? = null,
+    ): RoadMatchResult? {
         if (!pos.isValid()) return null
         val pack = findLoadedPackCovering(pos) ?: return null
-        var best: RoadMatchResult? = null
-        var bestDist = 45.0
 
+        data class OfflineCandidate(
+            val name: String?,
+            val explicit: Double?,
+            val resolved: Double?,
+            val distM: Double,
+            val headingDiffDeg: Double?,
+            val rank: Int,
+            val matchesPreferred: Boolean,
+        ) {
+            val onRoad: Boolean get() = distM <= 20.0
+            val majorTier: Int
+                get() = when {
+                    rank >= 5 -> 3
+                    rank >= 3 -> 2
+                    else -> 1
+                }
+            val hasExplicit: Boolean get() = explicit != null
+            val headingAligned: Boolean get() = headingDiffDeg == null || headingDiffDeg <= 40.0
+            val headingPerpendicular: Boolean get() = headingDiffDeg != null && headingDiffDeg >= 55.0
+            val bucket: Int
+                get() = when {
+                    onRoad && !headingPerpendicular -> 0
+                    !onRoad && headingAligned && distM <= 35.0 -> 1
+                    onRoad && headingPerpendicular -> 2
+                    else -> 3
+                }
+            val offRoadScore: Double
+                get() = distM +
+                    (headingDiffDeg ?: 0.0) * 0.35 -
+                    (if (matchesPreferred) 8.0 else 0.0) -
+                    (if (hasExplicit) 3.0 else 0.0)
+        }
+
+        val comparator = Comparator<OfflineCandidate> { a, b ->
+            if (a.bucket != b.bucket) return@Comparator a.bucket.compareTo(b.bucket)
+            if (a.bucket == 1 || a.bucket == 3) {
+                return@Comparator a.offRoadScore.compareTo(b.offRoadScore)
+            }
+            if (a.majorTier != b.majorTier) return@Comparator b.majorTier.compareTo(a.majorTier)
+            if (a.hasExplicit != b.hasExplicit) return@Comparator if (a.hasExplicit) -1 else 1
+            if (a.rank != b.rank) return@Comparator b.rank.compareTo(a.rank)
+            if (a.matchesPreferred != b.matchesPreferred) return@Comparator if (a.matchesPreferred) -1 else 1
+            val aHasAny = a.resolved != null
+            val bHasAny = b.resolved != null
+            if (aHasAny != bHasAny) return@Comparator if (aHasAny) -1 else 1
+            a.distM.compareTo(b.distM)
+        }
+
+        var best: OfflineCandidate? = null
         for (road in pack.roads) {
+            if (MvtTileDecoder.isNonDrivableHighway(road.highway)) continue
             val name = road.name ?: road.ref
-            if (name == null && road.maxSpeedMps == null) continue
-            val d = minDistanceToPolyline(pos, road.points)
-            if (d < bestDist) {
-                bestDist = d
-                best = RoadMatchResult(
-                    streetName = name,
-                    postedSpeedLimitMps = road.maxSpeedMps,
-                    distanceMeters = d,
+            val explicit = road.maxSpeedMps
+            val inferred = if (explicit == null) {
+                MvtTileDecoder.inferStatutorySpeedLimitMps(
+                    buildMap {
+                        put("highway", road.highway)
+                        road.ref?.let { put("ref", it) }
+                    },
                 )
+            } else null
+            val resolved = explicit ?: inferred
+            if (name == null && resolved == null) continue
+
+            val snap = MvtTileDecoder.snapToPolyline(pos, road.points) ?: continue
+            if (snap.distanceMeters > 55.0) continue
+
+            val cand = OfflineCandidate(
+                name = name,
+                explicit = explicit,
+                resolved = resolved,
+                distM = snap.distanceMeters,
+                headingDiffDeg = MvtTileDecoder.headingDiffForRoad(headingDeg, snap.tangentBearingDeg),
+                rank = MvtTileDecoder.highwayClassRank(road.highway),
+                matchesPreferred = !preferredRoadName.isNullOrBlank() &&
+                    name != null &&
+                    name.equals(preferredRoadName, ignoreCase = true),
+            )
+            if (best == null || comparator.compare(cand, best) < 0) {
+                best = cand
             }
         }
-        return best
+        return best?.let {
+            RoadMatchResult(
+                streetName = it.name,
+                postedSpeedLimitMps = it.resolved,
+                distanceMeters = it.distM,
+                isEstimatedDefault = (it.explicit == null && it.resolved != null),
+            )
+        }
     }
 
     /**
@@ -455,15 +535,6 @@ class OfflineRegionPackStore(
                 }
             }
             return roads to signs
-        }
-
-        private fun minDistanceToPolyline(pos: GeoPoint, pts: List<GeoPoint>): Double {
-            if (pts.isEmpty()) return Double.MAX_VALUE
-            var best = Double.MAX_VALUE
-            for (pt in pts) {
-                best = min(best, pos.distanceMetersTo(pt))
-            }
-            return best
         }
     }
 }

@@ -10,6 +10,7 @@ import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import android.util.Log
 import androidx.core.content.ContextCompat
 import com.openradar.core.engine.voice.VoiceCommandParser
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -235,11 +236,19 @@ class HandsFreeVoiceListener(
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, appContext.packageName)
-            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, preferOffline)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1_300L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 900L)
+            // Keep passive background wake-word standby offline, but allow cloud ASR during
+            // active command / manual destination dictation so street names & numbers transcribe accurately.
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, if (awaitingCmd) false else preferOffline)
+            putExtra(
+                RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
+                if (awaitingCmd) 1_900L else 1_300L,
+            )
+            putExtra(
+                RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
+                if (awaitingCmd) 1_400L else 900L,
+            )
         }
 
         runCatching {
@@ -303,8 +312,8 @@ class HandsFreeVoiceListener(
 
                 if (awaitingCmd) {
                     activeCommandWindowUntilMs = 0L
-                    // Pick the first candidate that parses cleanly, else fall back to top transcription
-                    val best = matches.firstOrNull { VoiceCommandParser.parse(it) != null } ?: top
+                    val best = VoiceCommandParser.selectBestCandidate(matches) ?: top
+                    Log.i("VoiceCmd", "ASR results (manual=$wasManual): $matches -> chosen=\"$best\"")
                     onCommandText(best, wasManual)
                 } else {
                     val matchedWake = matches.firstNotNullOfOrNull { VoiceCommandParser.matchWakePhrase(it, wakePhrase) }

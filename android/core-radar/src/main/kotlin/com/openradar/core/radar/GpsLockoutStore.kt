@@ -8,6 +8,13 @@ import java.util.UUID
 import kotlin.math.abs
 
 @Serializable
+enum class LockoutCategory {
+    STATIONARY,
+    TRAFFIC_SENSOR,
+    MANUAL,
+}
+
+@Serializable
 data class LockoutEntry(
     val id: String,
     val lat: Double,
@@ -19,6 +26,8 @@ data class LockoutEntry(
     val manual: Boolean = false,
     val autoLocked: Boolean = false,
     val lastSeenEpochMs: Long = 0L,
+    val category: LockoutCategory = LockoutCategory.STATIONARY,
+    val label: String = "",
 ) {
     val isLockedActive: Boolean get() = manual || autoLocked
     fun center(): GeoPoint = GeoPoint(lat, lon)
@@ -101,7 +110,15 @@ class GpsLockoutStore(
                 saveToDisk()
             }
             return if (updated.isLockedActive) {
-                bogey.copy(lockedOut = true, muteReason = MuteReason.GPS_LOCKOUT)
+                val reason = if (updated.category == LockoutCategory.TRAFFIC_SENSOR) {
+                    MuteReason.TRAFFIC_SENSOR_LOCKOUT
+                } else {
+                    MuteReason.GPS_LOCKOUT
+                }
+                val detail = updated.label.ifBlank {
+                    if (updated.category == LockoutCategory.TRAFFIC_SENSOR) "Traffic Signal K" else "GPS Lockout"
+                }
+                bogey.copy(lockedOut = true, muteReason = reason, muteDetail = detail)
             } else {
                 bogey
             }
@@ -126,6 +143,60 @@ class GpsLockoutStore(
         return bogey
     }
 
+    /**
+     * Permanently records and optionally 1-pass fast-locks a confirmed K-band Traffic Signal Sensor
+     * (Wavetronix / SmartSensor / radar-actuated intersection) so future passes stay silent.
+     * Strictly refuses Ka, Ka POP, and Laser.
+     */
+    @Synchronized
+    fun learnTrafficSignalSensor(
+        band: RadarBand,
+        frequencyMhz: Double,
+        driverPos: GeoPoint,
+        label: String = "Traffic Signal Sensor",
+        fastLearn: Boolean = true,
+        nowEpochMs: Long = System.currentTimeMillis(),
+    ): LockoutEntry? {
+        if (!driverPos.isValid()) return null
+        if (band != RadarBand.K && band != RadarBand.X) return null
+        val sensorRadius = defaultRadiusMeters.coerceAtLeast(220.0)
+        val matchIdx = findMatchingIndex(driverPos, band, frequencyMhz)
+        val entry = if (matchIdx >= 0) {
+            val existing = entries[matchIdx]
+            val nextHits = if (nowEpochMs - existing.lastSeenEpochMs >= minPassSeparationMs) {
+                existing.hitCount + 1
+            } else {
+                existing.hitCount
+            }
+            val shouldLock = fastLearn || existing.autoLocked || nextHits >= autoLockThreshold
+            existing.copy(
+                radiusMeters = maxOf(existing.radiusMeters, sensorRadius),
+                hitCount = if (fastLearn) maxOf(nextHits, autoLockThreshold) else nextHits,
+                autoLocked = shouldLock,
+                lastSeenEpochMs = nowEpochMs,
+                category = LockoutCategory.TRAFFIC_SENSOR,
+                label = label.ifBlank { existing.label.ifBlank { "Traffic Signal Sensor" } },
+            ).also { entries[matchIdx] = it }
+        } else {
+            LockoutEntry(
+                id = UUID.randomUUID().toString(),
+                lat = driverPos.lat,
+                lon = driverPos.lon,
+                band = band,
+                frequencyMhz = frequencyMhz,
+                radiusMeters = sensorRadius,
+                hitCount = if (fastLearn) autoLockThreshold else 1,
+                manual = false,
+                autoLocked = fastLearn,
+                lastSeenEpochMs = nowEpochMs,
+                category = LockoutCategory.TRAFFIC_SENSOR,
+                label = label.ifBlank { "Traffic Signal Sensor" },
+            ).also { entries.add(it) }
+        }
+        saveToDisk()
+        return entry
+    }
+
     /** Manually locks out a signal immediately at [driverPos] (still refuses Laser for safety). */
     @Synchronized
     fun addManualLockout(
@@ -141,6 +212,7 @@ class GpsLockoutStore(
                 manual = true,
                 autoLocked = true,
                 lastSeenEpochMs = nowEpochMs,
+                category = LockoutCategory.MANUAL,
             ).also { entries[matchIdx] = it }
         } else {
             LockoutEntry(
@@ -154,10 +226,21 @@ class GpsLockoutStore(
                 manual = true,
                 autoLocked = true,
                 lastSeenEpochMs = nowEpochMs,
+                category = LockoutCategory.MANUAL,
+                label = "Manual Lockout",
             ).also { entries.add(it) }
         }
         saveToDisk()
         return entry
+    }
+
+    @Synchronized
+    fun clearByCategory(category: LockoutCategory): Int {
+        val before = entries.size
+        entries.removeAll { it.category == category }
+        val removed = before - entries.size
+        if (removed > 0) saveToDisk()
+        return removed
     }
 
     @Synchronized

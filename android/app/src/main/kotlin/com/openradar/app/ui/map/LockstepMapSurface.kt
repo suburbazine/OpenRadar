@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.view.Choreographer
+import android.view.View
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -62,6 +63,7 @@ fun LockstepMapSurface(
     layoutSpec: HudLayoutSpec,
     styleUri: String,
     terrainUrl: String?,
+    satelliteTerrainUrl: String? = null,
     weatherTileUrl: String?,
     weatherMaxZoom: Int,
     weatherOpacity: Float = 0.60f,
@@ -76,6 +78,7 @@ fun LockstepMapSurface(
     rallyCallouts: List<RallyCallout> = emptyList(),
     manualZoomDelta: Float,
     recenterNonce: Int,
+    renderPaused: Boolean = false,
     onFreePanChanged: (Boolean) -> Unit,
     onMapLongPress: (GeoPoint) -> Unit = {},
     modifier: Modifier = Modifier,
@@ -88,6 +91,7 @@ fun LockstepMapSurface(
     val latestLayout by rememberUpdatedState(layoutSpec)
     val latestZoomDelta by rememberUpdatedState(manualZoomDelta)
     val latestTerrainUrl by rememberUpdatedState(terrainUrl)
+    val latestSatelliteTerrainUrl by rememberUpdatedState(satelliteTerrainUrl)
     val latestWeatherUrl by rememberUpdatedState(weatherTileUrl)
     val latestWeatherMaxZoom by rememberUpdatedState(weatherMaxZoom)
     val latestWeatherOpacity by rememberUpdatedState(weatherOpacity)
@@ -101,6 +105,7 @@ fun LockstepMapSurface(
     val latestRallyPath by rememberUpdatedState(rallyPathPoints)
     val latestRallyCallouts by rememberUpdatedState(rallyCallouts)
     val latestOnMapLongPress by rememberUpdatedState(onMapLongPress)
+    val latestRenderPaused by rememberUpdatedState(renderPaused)
 
     var mapLibreMap by remember { mutableStateOf<MapLibreMap?>(null) }
     var freePanMode by remember { mutableStateOf(false) }
@@ -120,6 +125,58 @@ fun LockstepMapSurface(
         }
     }
 
+    var hostStarted by remember {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+    }
+    var hostResumed by remember {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+    val lifecycleGate = remember {
+        object {
+            var started = false
+            var resumed = false
+            var destroyed = false
+
+            fun sync(targetStart: Boolean, targetResume: Boolean, hideView: Boolean) {
+                if (destroyed) return
+                val wantStart = targetStart
+                val wantResume = targetStart && targetResume
+                if (!wantResume && resumed) {
+                    runCatching { mapView.onPause() }
+                    resumed = false
+                }
+                if (!wantStart && started) {
+                    runCatching { mapView.onStop() }
+                    started = false
+                }
+                val desiredVisibility = if (hideView) View.INVISIBLE else View.VISIBLE
+                if (mapView.visibility != desiredVisibility) {
+                    mapView.visibility = desiredVisibility
+                }
+                if (wantStart && !started) {
+                    runCatching { mapView.onStart() }
+                    started = true
+                }
+                if (wantResume && !resumed) {
+                    runCatching { mapView.onResume() }
+                    resumed = true
+                    lastPuckSig = ""
+                    lastRingsSig = ""
+                    lastThreatsSig = ""
+                    lastRallySig = ""
+                    lastCamSig = ""
+                }
+            }
+
+            fun destroy() {
+                if (destroyed) return
+                sync(targetStart = false, targetResume = false, hideView = true)
+                destroyed = true
+                runCatching { mapView.onDestroy() }
+            }
+        }
+    }
+
     LaunchedEffect(recenterNonce) {
         if (recenterNonce > 0) {
             freePanMode = false
@@ -127,20 +184,50 @@ fun LockstepMapSurface(
         }
     }
 
+    LaunchedEffect(renderPaused, hostStarted, hostResumed) {
+        val active = !renderPaused
+        lifecycleGate.sync(
+            targetStart = hostStarted && active,
+            targetResume = hostResumed && active,
+            hideView = renderPaused,
+        )
+    }
+
     DisposableEffect(lifecycleOwner, mapView) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_START -> mapView.onStart()
-                Lifecycle.Event.ON_RESUME -> mapView.onResume()
-                Lifecycle.Event.ON_PAUSE -> mapView.onPause()
-                Lifecycle.Event.ON_STOP -> mapView.onStop()
-                Lifecycle.Event.ON_DESTROY -> mapView.onDestroy()
+                Lifecycle.Event.ON_START -> {
+                    hostStarted = true
+                    val active = !latestRenderPaused
+                    lifecycleGate.sync(active, hostResumed && active, latestRenderPaused)
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    hostStarted = true
+                    hostResumed = true
+                    val active = !latestRenderPaused
+                    lifecycleGate.sync(active, active, latestRenderPaused)
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    hostResumed = false
+                    lifecycleGate.sync(hostStarted && !latestRenderPaused, false, latestRenderPaused)
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    hostResumed = false
+                    hostStarted = false
+                    lifecycleGate.sync(false, false, latestRenderPaused)
+                }
+                Lifecycle.Event.ON_DESTROY -> {
+                    hostResumed = false
+                    hostStarted = false
+                    lifecycleGate.destroy()
+                }
                 else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
+            lifecycleGate.destroy()
         }
     }
 
@@ -148,17 +235,23 @@ fun LockstepMapSurface(
     // (Weather radar hot-swaps in-place without tearing down the GL style!)
     LaunchedEffect(
         mapLibreMap,
+        renderPaused,
         styleUri,
+        engineState.darkTheme,
         engineState.terrainOverlayEnabled,
         terrainUrl,
+        satelliteTerrainUrl,
         engineState.heatmapOverlayEnabled,
         heatmapUrl,
     ) {
+        if (renderPaused) return@LaunchedEffect
         val map = mapLibreMap ?: return@LaunchedEffect
         val targetKey = listOf(
             styleUri,
+            engineState.darkTheme,
             engineState.terrainOverlayEnabled,
             terrainUrl,
+            satelliteTerrainUrl,
             engineState.heatmapOverlayEnabled,
             heatmapUrl,
         ).joinToString("|")
@@ -174,6 +267,7 @@ fun LockstepMapSurface(
                 darkTheme = latestState.darkTheme,
                 terrainEnabled = latestState.terrainOverlayEnabled,
                 terrainUrl = latestTerrainUrl,
+                satelliteTerrainUrl = latestSatelliteTerrainUrl,
                 weatherEnabled = latestState.weatherOverlayEnabled,
                 weatherUrl = latestWeatherUrl,
                 weatherMaxZoom = latestWeatherMaxZoom,
@@ -201,11 +295,13 @@ fun LockstepMapSurface(
     // always fetches & repaints updated radar frames even while completely parked!
     LaunchedEffect(
         mapLibreMap,
+        renderPaused,
         styleReadyNonce,
         engineState.weatherOverlayEnabled,
         weatherTileUrl,
         weatherMaxZoom,
     ) {
+        if (renderPaused) return@LaunchedEffect
         val map = mapLibreMap ?: return@LaunchedEffect
         val st = map.style ?: return@LaunchedEffect
         if (!st.isFullyLoaded) return@LaunchedEffect
@@ -221,7 +317,8 @@ fun LockstepMapSurface(
     }
 
     // Update Navigation route polyline & destination pin live on GPU
-    LaunchedEffect(mapLibreMap, navRoutePoints, navDestination, navDestinationName) {
+    LaunchedEffect(mapLibreMap, renderPaused, navRoutePoints, navDestination, navDestinationName) {
+        if (renderPaused) return@LaunchedEffect
         val st = mapLibreMap?.style ?: return@LaunchedEffect
         if (!st.isFullyLoaded) return@LaunchedEffect
         st.getSourceAs<GeoJsonSource>(SRC_NAV_ROUTE)
@@ -231,7 +328,8 @@ fun LockstepMapSurface(
     }
 
     // Update Rally Co-Pilot forward corridor & pure speed-colored turn-angle arrows live on GPU
-    LaunchedEffect(mapLibreMap, styleReadyNonce, rallyPathPoints, rallyCallouts, navRoutePoints.isEmpty()) {
+    LaunchedEffect(mapLibreMap, renderPaused, styleReadyNonce, rallyPathPoints, rallyCallouts, navRoutePoints.isEmpty()) {
+        if (renderPaused) return@LaunchedEffect
         val st = mapLibreMap?.style ?: return@LaunchedEffect
         if (!st.isFullyLoaded) return@LaunchedEffect
         st.getSourceAs<GeoJsonSource>(SRC_RALLY_PATH)
@@ -243,23 +341,25 @@ fun LockstepMapSurface(
     }
 
     // Toggle 3D buildings visibility live without reloading the entire GL style
-    LaunchedEffect(mapLibreMap, engineState.buildings3dEnabled) {
+    LaunchedEffect(mapLibreMap, renderPaused, engineState.buildings3dEnabled) {
+        if (renderPaused) return@LaunchedEffect
         mapLibreMap?.style?.getLayer(LAYER_BUILDINGS_3D)?.setProperties(
             PropertyFactory.visibility(if (engineState.buildings3dEnabled) Property.VISIBLE else Property.NONE),
         )
     }
 
     // Adjust live weather radar opacity without reloading the entire GL style
-    LaunchedEffect(mapLibreMap, weatherOpacity) {
+    LaunchedEffect(mapLibreMap, renderPaused, weatherOpacity) {
+        if (renderPaused) return@LaunchedEffect
         mapLibreMap?.style?.getLayer(LAYER_WEATHER)?.setProperties(
             PropertyFactory.rasterOpacity(weatherOpacity.coerceIn(0.15f, 0.95f)),
         )
     }
 
-    // Single-clock 60 FPS Choreographer lockstep loop
-    DisposableEffect(mapLibreMap, mapView) {
+    // Single-clock 60 FPS Choreographer lockstep loop (completely suspended while map is occluded)
+    DisposableEffect(mapLibreMap, mapView, renderPaused) {
         val map = mapLibreMap
-        if (map == null) {
+        if (map == null || renderPaused) {
             onDispose { }
         } else {
             val choreographer = Choreographer.getInstance()
@@ -307,14 +407,15 @@ fun LockstepMapSurface(
                         style.getSourceAs<GeoJsonSource>(SRC_RANGE_RINGS)?.setGeoJson(ringsGeoJson)
                     }
 
-                    // 3. Update GPU Threats layer only when threat list changes
-                    val sig = state.activeThreats.joinToString("|") {
+                    // 3. Update GPU Threats layer only when spatial threat list changes (exclude ego-pinned radar/laser bogeys)
+                    val spatialThreats = state.activeThreats.filter { it.isSpatialMapThreat }
+                    val sig = spatialThreats.joinToString("|") {
                         "${it.id}:${it.position.lat}:${it.position.lon}:${it.severity}:${it.muted}"
                     }
                     if (sig != lastThreatsSig) {
                         lastThreatsSig = sig
                         style.getSourceAs<GeoJsonSource>(SRC_THREATS)
-                            ?.setGeoJson(HudGeoJsonBuilder.buildThreatsGeoJson(state.activeThreats))
+                            ?.setGeoJson(HudGeoJsonBuilder.buildThreatsGeoJson(spatialThreats))
                     }
 
                     // 3b. Recolor Rally Co-Pilot turn arrows live as vehicle speed changes vs corner entry speed
@@ -423,6 +524,7 @@ private fun installHudLayers(
     darkTheme: Boolean,
     terrainEnabled: Boolean,
     terrainUrl: String?,
+    satelliteTerrainUrl: String?,
     weatherEnabled: Boolean,
     weatherUrl: String?,
     weatherMaxZoom: Int,
@@ -430,7 +532,45 @@ private fun installHudLayers(
     heatmapUrl: String?,
     heatmapOpacity: Float,
 ): String? {
-    // 1. Optional 3D Terrain Hillshade (AWS Terrarium DEM) placed beneath roads
+    val roadAnchorLayer = when {
+        style.getLayer("road-minor-casing") != null -> "road-minor-casing"
+        style.getLayer("road-minor") != null -> "road-minor"
+        else -> null
+    }
+    val terrainAnchorLayer = when {
+        style.getLayer("water") != null -> "water"
+        roadAnchorLayer != null -> roadAnchorLayer
+        else -> null
+    }
+
+    // 1a. Natural-color satellite terrain imagery (Sentinel-2 Cloudless) blended beneath water & roads
+    // so topography carries real earth/forest/valley colors instead of flat white/black.
+    if (terrainEnabled && !satelliteTerrainUrl.isNullOrBlank()) {
+        runCatching {
+            val satTileSet = TileSet("2.1.0", satelliteTerrainUrl).apply {
+                minZoom = 0f
+                maxZoom = 14f
+            }
+            style.addSource(RasterSource(SRC_TERRAIN_SATELLITE, satTileSet, 256))
+            val satLayer = RasterLayer(LAYER_TERRAIN_SATELLITE, SRC_TERRAIN_SATELLITE).withProperties(
+                PropertyFactory.rasterOpacity(if (darkTheme) 0.72f else 0.68f),
+                PropertyFactory.rasterBrightnessMin(if (darkTheme) 0.02f else 0.32f),
+                PropertyFactory.rasterBrightnessMax(if (darkTheme) 0.38f else 0.96f),
+                PropertyFactory.rasterContrast(if (darkTheme) 0.05f else -0.18f),
+                PropertyFactory.rasterSaturation(if (darkTheme) 0.18f else 0.10f),
+                PropertyFactory.rasterFadeDuration(150f),
+                PropertyFactory.rasterResampling(Property.RASTER_RESAMPLING_LINEAR),
+            )
+            if (terrainAnchorLayer != null) {
+                style.addLayerBelow(satLayer, terrainAnchorLayer)
+            } else {
+                style.addLayer(satLayer)
+            }
+        }
+    }
+
+    // 1b. Optional 3D Terrain Relief Hillshade (AWS Terrarium DEM) sculpted with natural warm/pine tones
+    // instead of monochrome white/black so mountain ridges never blend with minor roadways.
     if (terrainEnabled && !terrainUrl.isNullOrBlank()) {
         runCatching {
             val demTileSet = TileSet("2.1.0", terrainUrl).apply {
@@ -440,11 +580,13 @@ private fun installHudLayers(
             }
             style.addSource(RasterDemSource(SRC_TERRAIN_DEM, demTileSet, 256))
             val hillshade = HillshadeLayer(LAYER_HILLSHADE, SRC_TERRAIN_DEM).withProperties(
-                PropertyFactory.hillshadeExaggeration(if (darkTheme) 0.35f else 0.45f),
-                PropertyFactory.hillshadeAccentColor(if (darkTheme) "#1E293B" else "#64748B"),
+                PropertyFactory.hillshadeExaggeration(if (darkTheme) 0.34f else 0.42f),
+                PropertyFactory.hillshadeHighlightColor(arrayOf(if (darkTheme) "#3F5947" else "#FFF8E1")),
+                PropertyFactory.hillshadeShadowColor(arrayOf(if (darkTheme) "#050A07" else "#1E2E22")),
+                PropertyFactory.hillshadeAccentColor(if (darkTheme) "#1C2E24" else "#4E634D"),
             )
-            if (style.getLayer("road-minor") != null) {
-                style.addLayerBelow(hillshade, "road-minor")
+            if (terrainAnchorLayer != null) {
+                style.addLayerBelow(hillshade, terrainAnchorLayer)
             } else {
                 style.addLayer(hillshade)
             }
@@ -636,8 +778,13 @@ private fun syncWeatherLayer(
                 if (isSmoothed) Property.RASTER_RESAMPLING_LINEAR else Property.RASTER_RESAMPLING_NEAREST,
             ),
         )
-        if (style.getLayer("road-minor") != null) {
-            style.addLayerBelow(wxLayer, "road-minor")
+        val roadAnchor = when {
+            style.getLayer("road-minor-casing") != null -> "road-minor-casing"
+            style.getLayer("road-minor") != null -> "road-minor"
+            else -> null
+        }
+        if (roadAnchor != null) {
+            style.addLayerBelow(wxLayer, roadAnchor)
         } else {
             style.addLayer(wxLayer)
         }
@@ -681,6 +828,8 @@ private fun createDriverArrowBitmap(): Bitmap {
 }
 
 private const val LAYER_BUILDINGS_3D = "building-3d"
+private const val SRC_TERRAIN_SATELLITE = "openradar-terrain-satellite"
+private const val LAYER_TERRAIN_SATELLITE = "openradar-terrain-satellite-layer"
 private const val SRC_TERRAIN_DEM = "openradar-terrain-dem"
 private const val LAYER_HILLSHADE = "openradar-hillshade"
 private const val SRC_WEATHER = "openradar-weather-src"

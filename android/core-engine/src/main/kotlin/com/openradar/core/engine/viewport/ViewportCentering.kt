@@ -92,17 +92,21 @@ object ViewportCenteringSolver {
         }
 
         // Wide landscape & split-screen (includes Kia 800x480, 600x480, 560x480, 480x480, 800x320)
+        // Uses symmetric narrow edge control ribbons (left + right) and a slim bottom HUD dock
+        // so the full-bleed map owns the maximum possible screen area with zero skew.
         if (aspect >= 1.05f || safeH < 430f) {
-            // Clamp rail width to [136dp, 176dp] AND never exceed 32% of window width
-            val railW = (safeW * 0.28f).coerceIn(136f, 176f).coerceAtMost(safeW * 0.34f)
+            val compact = safeH < 360f || safeW < 520f
+            val ribbonW = if (compact) 40f else 44f
+            val dockH = if (compact) 44f else 48f
             return HudLayoutSpec(
                 mode = HudLayoutMode.SIDE_RAIL_LEFT,
-                leftInsetDp = railW + 6f,
+                leftInsetDp = ribbonW + 6f,
                 topInsetDp = 8f,
-                rightInsetDp = 54f, // compact zoom/recenter buttons column
-                bottomInsetDp = 8f,
-                railWidthDp = railW,
-                denseTypography = safeH < 360f || safeW < 520f,
+                rightInsetDp = ribbonW + 6f,
+                bottomInsetDp = 16f, // Keep camera center low so vehicle puck stays in the lower third
+                railWidthDp = ribbonW,
+                bottomCardHeightDp = dockH,
+                denseTypography = compact,
             )
         }
 
@@ -183,11 +187,17 @@ object ViewportCenteringSolver {
             min(zoomVert, zoomHoriz).coerceIn(config.minZoom, config.maxZoom)
         }
 
-        // Compute forward look-ahead shift so the car puck lands at ~68% down the safe vertical span
-        // (giving ~2x more view ahead than behind) while remaining EXACTLY horizontally centered in safeW!
+        // Compute forward look-ahead shift so the car puck lands firmly in the lower third (~63–68% down)
+        // even under deep 3D cockpit tilt (compensating for perspective foreshortening at high tilt angles)
+        // while remaining EXACTLY horizontally centered in safeW!
         val desiredLookAheadFrac = ((frontM - backM) / (2.0 * totalLongitudinalM)).coerceIn(0.0, 0.25)
         val mPerDp = GeoPoint.metersPerDpPixel(pose.position.lat, zoom)
-        val forwardShiftMeters = desiredLookAheadFrac * safeHDp * mPerDp
+        val tiltShiftBoost = if (effectiveTiltDeg > 15.0) {
+            (1.0 / cos(Math.toRadians(effectiveTiltDeg * 0.65))).coerceIn(1.0, 1.45)
+        } else {
+            1.0
+        }
+        val forwardShiftMeters = desiredLookAheadFrac * safeHDp * mPerDp * tiltShiftBoost
 
         val cameraTarget = pose.position.offsetBy(forwardShiftMeters, pose.bearingDeg)
 

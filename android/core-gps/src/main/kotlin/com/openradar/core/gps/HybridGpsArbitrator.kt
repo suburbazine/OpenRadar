@@ -19,6 +19,10 @@ data class RawGpsFix(
     val altitudeM: Double = 0.0,
     val elapsedRealtimeNanos: Long,
     val fixValid: Boolean = true,
+    val hasImu: Boolean = false,
+    val accelXG: Double = 0.0,
+    val accelYG: Double = 0.0,
+    val accelZG: Double = 0.0,
 )
 
 data class ArbitrationResult(

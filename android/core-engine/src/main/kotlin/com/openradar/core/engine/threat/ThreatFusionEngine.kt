@@ -12,6 +12,7 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -62,6 +63,7 @@ data class DetectorBogeyInput(
     val strength: Int,
     val directionLabel: String,
     val muted: Boolean,
+    val audioDucked: Boolean = false,
     val prioritized: Boolean = false,
 )
 
@@ -175,11 +177,16 @@ object ThreatFusionEngine {
                     severity = sev,
                     position = driverPos,
                     title = title,
-                    subtitle = "Signal ${b.strength}/8" + if (b.muted) " · Muted" else "",
+                    subtitle = buildString {
+                        append("Signal ${b.strength}/8")
+                        if (b.muted) append(" · Muted")
+                        else if (b.audioDucked) append(" · Ducked")
+                    },
                     distanceMeters = 0.0,
                     relativeBearingDeg = 0.0,
                     active = true,
                     muted = b.muted || ack,
+                    audioDucked = b.audioDucked && !b.muted && !ack,
                     acknowledged = ack,
                     severityDots = dots,
                 ),
@@ -209,13 +216,15 @@ object ThreatFusionEngine {
             )
 
             val isOpposite = pathEval.isOpposite
+            val isLearnedPothole = cs.kind == ThreatKind.POTHOLE &&
+                cs.id.startsWith(PotholeAutoMapEngine.LEARNED_POTHOLE_ID_PREFIX)
             if (filters != null) {
-                if (cs.timestampMs > 0L && (nowMs - cs.timestampMs) > maxAgeMs) continue
+                if (!isLearnedPothole && cs.timestampMs > 0L && (nowMs - cs.timestampMs) > maxAgeMs) continue
                 val allowed = when (cs.kind) {
                     ThreatKind.POLICE -> filters.alertPolice && (!isOpposite || filters.alertPoliceOpposite)
                     ThreatKind.ACCIDENT -> filters.alertAccidents
                     ThreatKind.ANIMAL -> filters.alertAnimals
-                    ThreatKind.POTHOLE -> filters.alertPotholes
+                    ThreatKind.POTHOLE -> isLearnedPothole || filters.alertPotholes
                     ThreatKind.STOPPED_VEHICLE, ThreatKind.OBJECT_ON_ROAD, ThreatKind.HAZARD -> filters.alertHazards
                     ThreatKind.CAMERA -> filters.alertCameras
                     ThreatKind.ALPR -> filters.alertAlprCameras
@@ -225,14 +234,20 @@ object ThreatFusionEngine {
             }
 
             val inPath = pathEval.inPathOfTravel
-            // Keep off-path / parked alerts only as quiet nearby map markers; drop far behind-you clutter while moving
-            if (!inPath && !parked && (abs(relBearing) > 105.0 || dist > 1.2 * MILE_TO_METERS)) continue
+            // Keep off-path / parked alerts as quiet map markers within configured radius (closer cutoff behind)
+            // while keeping inPathOfTravel=false & muted=true so they never trigger audio or tactical rail banners.
+            val offPathMaxDist = if (abs(relBearing) > 120.0) 1.0 * MILE_TO_METERS else min(effPoliceRange, 4.0 * MILE_TO_METERS)
+            if (!inPath && !parked && dist > offPathMaxDist) continue
+            // Learned potholes on opposite side of divided roads should never alert
+            if (isLearnedPothole && isOpposite) continue
 
             val id = "cs_${cs.id}"
             val ack = id in acknowledgedIds
             val sev = when {
                 cs.kind == ThreatKind.POLICE && inPath && dist <= 1.2 * MILE_TO_METERS -> ThreatSeverity.HIGH
                 cs.kind == ThreatKind.POLICE && inPath -> ThreatSeverity.MEDIUM
+                isLearnedPothole && inPath && dist <= 350.0 && cs.confidence >= 3 -> ThreatSeverity.HIGH
+                isLearnedPothole && inPath && dist <= 650.0 -> ThreatSeverity.MEDIUM
                 cs.kind == ThreatKind.ACCIDENT && inPath && dist <= 1.0 * MILE_TO_METERS -> ThreatSeverity.MEDIUM
                 else -> ThreatSeverity.ADVISORY
             }
@@ -240,6 +255,8 @@ object ThreatFusionEngine {
                 cs.kind == ThreatKind.POLICE && inPath && dist <= 0.8 * MILE_TO_METERS -> 5
                 cs.kind == ThreatKind.POLICE && inPath && dist <= 2.0 * MILE_TO_METERS -> 4
                 cs.kind == ThreatKind.POLICE && inPath -> 3
+                isLearnedPothole && inPath && dist <= 350.0 -> 4
+                isLearnedPothole && inPath -> 3
                 cs.kind == ThreatKind.ACCIDENT && inPath -> 3
                 else -> (cs.confidence.coerceIn(1, 2))
             }
@@ -247,7 +264,11 @@ object ThreatFusionEngine {
             val sub = buildString {
                 append(baseSub)
                 if (isOpposite && cs.kind == ThreatKind.POLICE) append(" · Opp")
-                if (cs.confirmations > 0) append(" · ${cs.confirmations}👍")
+                if (isLearnedPothole) {
+                    append(" · ${cs.confirmations.coerceAtLeast(1)}×")
+                } else if (cs.confirmations > 0) {
+                    append(" · ${cs.confirmations}👍")
+                }
             }
             out.add(
                 MapThreat(
@@ -454,10 +475,17 @@ object ThreatFusionEngine {
                 val isOpp = explicitOpposite || (localHeadingDiff != null && localHeadingDiff >= 130.0)
                 val isPerpendicular = localHeadingDiff != null && localHeadingDiff in 50.0..130.0
 
-                // Must be ahead along our route/road (not behind us), inside the 55 m road corridor,
-                // not on a crossing street, and either same-direction or allowed opposite-side police
+                // Must be ahead along our route/road (not behind us), inside the road corridor,
+                // not on a crossing street, and either same-direction or allowed opposite-side police.
+                // Divided interstates often separate opposing carriageways by 60–110 m, so allow a wider
+                // lateral corridor specifically for opposite-side police when alertPoliceOpposite is enabled.
                 val aheadAlongPath = proj.alongPathMeters >= 15.0 && !(proj.alongPathMeters < 80.0 && absRel > 95.0)
-                val onRoadCorridor = proj.distToPathMeters <= ROUTE_CORRIDOR_WIDTH_METERS
+                val corridorWidth = if (isOpp && allowOpposite) {
+                    OPPOSITE_POLICE_CORRIDOR_WIDTH_METERS
+                } else {
+                    ROUTE_CORRIDOR_WIDTH_METERS
+                }
+                val onRoadCorridor = proj.distToPathMeters <= corridorWidth
                 val directionOk = !isPerpendicular && (!isOpp || allowOpposite)
                 return PathEvalResult(
                     inPathOfTravel = aheadAlongPath && onRoadCorridor && directionOk,
@@ -547,7 +575,8 @@ object ThreatFusionEngine {
         } else null
     }
 
-    private const val ROUTE_CORRIDOR_WIDTH_METERS = 55.0
+    private const val ROUTE_CORRIDOR_WIDTH_METERS = 65.0
+    private const val OPPOSITE_POLICE_CORRIDOR_WIDTH_METERS = 115.0
 
     private fun formatDistance(meters: Double, metric: Boolean): String {
         return if (metric) {

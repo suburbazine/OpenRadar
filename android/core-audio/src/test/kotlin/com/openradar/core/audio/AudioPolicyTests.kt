@@ -201,6 +201,126 @@ class AudioPolicyTests {
         )
     }
 
+    @Test
+    fun priorityArbiter_blocksLowerPriority_andImmediatelyPreemptsOnHigherPriority() {
+        val arbiter = AudioPriorityArbiter()
+
+        // Start a low-priority navigation announcement
+        val navGrant = arbiter.tryAcquire(AlertSoundCategory.NAVIGATION_ADVISORY, 3_000L, nowMs = 1_000L)
+        assertNotNull(navGrant)
+        assertEquals(false, navGrant!!.preemptedPrevious)
+
+        // UI Feedback (20) is lower than Navigation Advisory (30) -> suppressed!
+        assertNull(arbiter.tryAcquire(AlertSoundCategory.UI_FEEDBACK, 500L, nowMs = 1_100L))
+
+        // Pothole (56) > Navigation Advisory (30) -> immediately preempts navigation!
+        val potholeGrant = arbiter.tryAcquire(AlertSoundCategory.POTHOLE, 1_200L, nowMs = 1_200L)
+        assertNotNull(potholeGrant)
+        assertTrue(potholeGrant!!.preemptedPrevious)
+        assertEquals(AlertSoundCategory.NAVIGATION_ADVISORY, potholeGrant.preemptedCategory)
+
+        // Stale completion of preempted nav token MUST NOT release pothole's slot
+        arbiter.markCompleted(navGrant.token, nowMs = 1_250L)
+        assertEquals(potholeGrant.token, arbiter.currentToken())
+        assertNull(arbiter.tryAcquire(AlertSoundCategory.CAMERA_ALPR, 800L, nowMs = 1_300L))
+
+        // Critical Laser (96) preempts Pothole (56) immediately!
+        val laserGrant = arbiter.tryAcquire(AlertSoundCategory.LASER, 2_000L, nowMs = 1_350L)
+        assertNotNull(laserGrant)
+        assertTrue(laserGrant!!.preemptedPrevious)
+        assertEquals(AlertSoundCategory.POTHOLE, laserGrant.preemptedCategory)
+
+        // During Laser playback & tail guard, Ka (88), Police (70), and Ka Beeper (64) are suppressed
+        assertNull(arbiter.tryAcquire(AlertSoundCategory.RADAR_KA, 1_500L, nowMs = 1_600L))
+        assertNull(arbiter.tryAcquire(AlertSoundCategory.RADAR_BEEP_CRITICAL, 250L, nowMs = 1_700L))
+
+        // After Laser finishes at t=2_500ms, its 1_400ms tail guard still blocks lower alerts until t=3_900ms
+        arbiter.markCompleted(laserGrant.token, nowMs = 2_500L)
+        assertNull(arbiter.tryAcquire(AlertSoundCategory.POTHOLE, 1_000L, nowMs = 3_200L))
+        // Once tail guard expires, Police (70) is cleanly granted
+        val policeGrant = arbiter.tryAcquire(AlertSoundCategory.POLICE, 1_200L, nowMs = 4_000L)
+        assertNotNull(policeGrant)
+        assertEquals(false, policeGrant!!.preemptedPrevious)
+    }
+
+    @Test
+    fun priorityArbiter_allowsKaBeeperPromptlyAfterKaVoiceCompletes_andSupportsForcePreempt() {
+        val arbiter = AudioPriorityArbiter()
+
+        val kaGrant = arbiter.tryAcquire(AlertSoundCategory.RADAR_KA, 2_000L, nowMs = 1_000L)
+        assertNotNull(kaGrant)
+        // While RADAR_KA speech is actively playing, Ka beeper MUST NOT talk over it
+        assertNull(arbiter.tryAcquire(AlertSoundCategory.RADAR_BEEP_CRITICAL, 220L, nowMs = 1_400L))
+
+        // Once RADAR_KA playback completes, Ka/Laser beeper resumes immediately while lower alerts stay blocked
+        arbiter.markCompleted(kaGrant!!.token, nowMs = 2_200L)
+        assertNull(arbiter.tryAcquire(AlertSoundCategory.POTHOLE, 900L, nowMs = 2_300L))
+        val beepGrant = arbiter.tryAcquire(AlertSoundCategory.RADAR_BEEP_CRITICAL, 220L, nowMs = 2_350L)
+        assertNotNull(beepGrant)
+
+        // Manual Settings preview (forcePreempt = true) always preempts cleanly
+        val previewGrant = arbiter.tryAcquire(
+            AlertSoundCategory.UI_FEEDBACK,
+            600L,
+            nowMs = 2_400L,
+            forcePreempt = true,
+        )
+        assertNotNull(previewGrant)
+    }
+
+    @Test
+    fun uniqueAlertTones_produceDistinctSignaturesAndCleanSynthesizedPcm() {
+        val audited = listOf(
+            AlertSoundCategory.LASER,
+            AlertSoundCategory.RADAR_KA,
+            AlertSoundCategory.ROAD_INCIDENT,
+            AlertSoundCategory.POLICE,
+            AlertSoundCategory.AIRCRAFT,
+            AlertSoundCategory.RADAR_KX,
+            AlertSoundCategory.POTHOLE,
+            AlertSoundCategory.CAMERA_ALPR,
+            AlertSoundCategory.WORK_ZONE_HAZARD,
+            AlertSoundCategory.UI_FEEDBACK,
+        )
+
+        val signatures = HashSet<String>()
+        for (cat in audited) {
+            val tones = AlertAudioPolicy.buildTonesForCategory(
+                cat,
+                com.openradar.core.engine.settings.ToneProfile.TACTICAL,
+                gainScale = 1.0f,
+            )
+            assertTrue("Expected non-empty tone motif for $cat", tones.isNotEmpty())
+            val sig = tones.joinToString("|") { "${it.freqHz.toInt()}->${it.freqEndHz.toInt()}:${it.durationMs}" }
+            assertTrue("Duplicate acoustic signature for $cat ($sig)", signatures.add(sig))
+
+            // Verify glide + harmonic PCM synthesis produces audible, non-clipping audio
+            val pcm = PriorityAudioRouter.synthesizePcm(tones, 22_050)
+            assertTrue("Expected PCM samples for $cat", pcm.size > 1_000)
+            val peak = pcm.maxOf { abs(it.toInt()) }
+            assertTrue("Expected audible peak (> 4000) for $cat, got $peak", peak > 4_000)
+            assertTrue("Expected no hard clipping for $cat, got $peak", peak <= Short.MAX_VALUE)
+        }
+
+        // Verify band-specific dynamic beeper pitch hierarchy (Laser > Ka > MRCD > K > X)
+        val policy = AlertAudioPolicy()
+        val cfg = AudioSettings(dynamicBeeperEnabled = true, toneProfile = com.openradar.core.engine.settings.ToneProfile.TACTICAL)
+        val laser = policy.planDynamicBeep(5, RadarBeepBand.LASER, 1_000L, cfg)!!
+        val ka = policy.planDynamicBeep(5, RadarBeepBand.KA, 2_000L, cfg)!!
+        val mrcd = policy.planDynamicBeep(5, RadarBeepBand.MRCD, 3_000L, cfg)!!
+        val k = policy.planDynamicBeep(5, RadarBeepBand.K, 4_000L, cfg)!!
+        val x = policy.planDynamicBeep(5, RadarBeepBand.X, 5_000L, cfg)!!
+        assertTrue(laser.freqHz > ka.freqHz && ka.freqHz > mrcd.freqHz && mrcd.freqHz > k.freqHz && k.freqHz > x.freqHz)
+
+        // Verify suppressed threat cooldown rollback lets it alert once channel frees up
+        val pothole = MapThreat("ph_1", ThreatKind.POTHOLE, ThreatSeverity.MEDIUM, GeoPoint(40.0, -83.0), "Pothole Ahead", distanceMeters = 180.0)
+        val p1 = policy.planForThreat(pothole, muted = false, nowMs = 10_000L)
+        assertNotNull(p1)
+        assertEquals(AlertSoundCategory.POTHOLE, p1!!.category)
+        policy.revertAnnouncement(pothole.id, 10_000L)
+        assertNotNull(policy.planForThreat(pothole, muted = false, nowMs = 11_000L))
+    }
+
     private fun activeRms(samples: ShortArray): Double {
         var sumSq = 0.0
         var count = 0
@@ -253,5 +373,34 @@ class AudioPolicyTests {
         out.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(payload.size).array())
         out.write(payload)
         return out.toByteArray()
+    }
+
+    @Test
+    fun autoDuckedKaThreatSuppressesRepeatFullVolumeThreatAnnouncementsUntilBreakout() {
+        val policy = AlertAudioPolicy()
+        val kaThreat = MapThreat(
+            id = "radar_ka_34720",
+            kind = ThreatKind.RADAR,
+            severity = ThreatSeverity.HIGH,
+            position = GeoPoint(33.45, -88.81),
+            title = "KA 34.720 GHz (FRONT)",
+            subtitle = "Signal 4/8",
+            active = true,
+            muted = false,
+            audioDucked = false,
+        )
+
+        // Initial un-ducked Ka announces normally at full priority
+        val initialPlan = policy.planForThreat(kaThreat, muted = false, nowMs = 1_000L)
+        assertNotNull("Initial Ka threat must announce at full volume", initialPlan)
+        assertEquals(AlertSoundCategory.RADAR_KA, initialPlan!!.category)
+
+        // Once auto-ducked after delay, even after cooldown expires (10s later), do NOT re-blast full siren + TTS!
+        val duckedPlan = policy.planForThreat(kaThreat.copy(audioDucked = true), muted = false, nowMs = 11_000L)
+        assertNull("Auto-ducked Ka threat must NOT re-blast full-volume siren/TTS after cooldown", duckedPlan)
+
+        // If signal breaks out (audioDucked = false), full-volume announcement immediately resumes
+        val breakoutPlan = policy.planForThreat(kaThreat.copy(audioDucked = false), muted = false, nowMs = 12_000L)
+        assertNotNull("Breakout from auto-duck must immediately resume full-volume Ka alert", breakoutPlan)
     }
 }

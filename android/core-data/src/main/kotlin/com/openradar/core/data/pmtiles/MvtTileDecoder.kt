@@ -3,15 +3,21 @@ package com.openradar.core.data.pmtiles
 import com.openradar.core.engine.model.GeoPoint
 import com.openradar.core.engine.model.MPS_TO_KPH
 import com.openradar.core.engine.model.MPS_TO_MPH
+import com.openradar.core.engine.model.normalizeBearingDeg
+import com.openradar.core.engine.model.normalizeSignedDeltaDeg
 import com.openradar.core.engine.threat.FixedCameraRecord
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.atan
+import kotlin.math.atan2
+import kotlin.math.min
 import kotlin.math.sinh
 
 data class RoadMatchResult(
     val streetName: String?,
     val postedSpeedLimitMps: Double?,
     val distanceMeters: Double,
+    val isEstimatedDefault: Boolean = false,
 )
 
 /**
@@ -49,35 +55,54 @@ object MvtTileDecoder {
         }
     }
 
+    data class PolylineSnap(
+        val distanceMeters: Double,
+        val tangentBearingDeg: Double?,
+    )
+
     fun findNearestRoad(
         mvtBytes: ByteArray,
         z: Int,
         x: Int,
         y: Int,
         driverPos: GeoPoint,
-        maxSnapMeters: Double = 60.0,
+        maxSnapMeters: Double = 55.0,
+        headingDeg: Double? = null,
+        preferredRoadName: String? = null,
     ): RoadMatchResult? {
         val features = decodeLayer(mvtBytes, "roads_psl", z, x, y)
+        var bestScore = Double.POSITIVE_INFINITY
         var bestDist = maxSnapMeters
         var bestName: String? = null
         var bestSpeedMps: Double? = null
+        var bestEstimated = false
 
         for (f in features) {
             if (f.points.isEmpty()) continue
-            var minDist = Double.MAX_VALUE
-            for (pt in f.points) {
-                val d = driverPos.distanceMetersTo(pt)
-                if (d < minDist) minDist = d
-            }
-            if (minDist < bestDist) {
+            if (isNonDrivableHighway(f.tags["highway"])) continue
+            val snap = snapToPolyline(driverPos, f.points) ?: continue
+            val minDist = snap.distanceMeters
+            if (minDist > maxSnapMeters) continue
+            val explicit = parseExplicitMaxSpeedMps(f.tags)
+            val inferred = if (explicit == null) inferStatutorySpeedLimitMps(f.tags) else null
+            val name = f.tags["name"]?.takeIf { it.isNotBlank() }
+                ?: f.tags["ref"]?.takeIf { it.isNotBlank() }
+            if (name == null && explicit == null && inferred == null) continue
+            val hdgDiff = headingDiffForRoad(headingDeg, snap.tangentBearingDeg, f.tags["oneway"])
+            val perpPenalty = if (hdgDiff != null && hdgDiff >= 55.0) 35.0 else 0.0
+            val prefBonus = if (!preferredRoadName.isNullOrBlank() && name != null && name.equals(preferredRoadName, ignoreCase = true)) 6.0 else 0.0
+            val explicitBonus = if (explicit != null) 3.0 else 0.0
+            val score = minDist + (hdgDiff ?: 0.0) * 0.35 + perpPenalty - prefBonus - explicitBonus
+            if (score < bestScore) {
+                bestScore = score
                 bestDist = minDist
-                bestName = f.tags["name"]?.takeIf { it.isNotBlank() }
-                    ?: f.tags["ref"]?.takeIf { it.isNotBlank() }
-                bestSpeedMps = parseOsmMaxSpeedMps(f.tags["maxspeed"])
+                bestName = name
+                bestSpeedMps = explicit ?: inferred
+                bestEstimated = (explicit == null && inferred != null)
             }
         }
         return if (bestName != null || bestSpeedMps != null) {
-            RoadMatchResult(bestName, bestSpeedMps, bestDist)
+            RoadMatchResult(bestName, bestSpeedMps, bestDist, isEstimatedDefault = bestEstimated)
         } else null
     }
 
@@ -103,6 +128,11 @@ object MvtTileDecoder {
     fun parseOsmMaxSpeedMps(raw: String?): Double? {
         if (raw.isNullOrBlank()) return null
         val s = raw.trim().lowercase()
+        when (s) {
+            "us:interstate", "us:motorway" -> return 70.0 / MPS_TO_MPH
+            "us:rural" -> return 55.0 / MPS_TO_MPH
+            "us:urban" -> return 25.0 / MPS_TO_MPH
+        }
         val match = Regex("""(\d+(?:\.\d+)?)""").find(s) ?: return null
         val value = match.groupValues[1].toDoubleOrNull() ?: return null
         if (value <= 0.0 || value > 250.0) return null
@@ -113,6 +143,153 @@ object MvtTileDecoder {
             value / MPS_TO_KPH
         }
     }
+
+    /** Parses explicit `maxspeed` (or `maxspeed:forward` on one-way roads) from OSM tags. */
+    fun parseExplicitMaxSpeedMps(tags: Map<String, String>): Double? {
+        parseOsmMaxSpeedMps(tags["maxspeed"])?.let { return it }
+        if (tags["oneway"].equals("yes", ignoreCase = true)) {
+            parseOsmMaxSpeedMps(tags["maxspeed:forward"])?.let { return it }
+        }
+        return null
+    }
+
+    fun isNonDrivableHighway(highway: String?): Boolean {
+        val hw = highway?.trim()?.lowercase() ?: return false
+        return hw in NON_DRIVABLE_HIGHWAYS
+    }
+
+    fun highwayClassRank(highway: String?): Int {
+        val hw = highway?.trim()?.lowercase() ?: return 3
+        if (hw in NON_DRIVABLE_HIGHWAYS) return 0
+        return when (hw) {
+            "motorway" -> 6
+            "trunk" -> 5
+            "primary" -> 4
+            "secondary" -> 3
+            "tertiary" -> 2
+            "unclassified", "residential", "living_street", "road",
+            "motorway_link", "trunk_link", "primary_link", "secondary_link", "tertiary_link",
+            -> 1
+            else -> 0
+        }
+    }
+
+    /**
+     * Conservative US statutory speed-limit fallback when an OSM road segment has no `maxspeed` tag
+     * (common on rural unreviewed TIGER ways such as state expressways and highways).
+     * Always lower priority than explicit OSM `maxspeed`.
+     */
+    fun inferStatutorySpeedLimitMps(tags: Map<String, String>): Double? {
+        val hw = tags["highway"]?.trim()?.lowercase() ?: return null
+        if (hw in NON_DRIVABLE_HIGHWAYS) return null
+        val lanes = tags["lanes"]?.trim()?.toIntOrNull()
+        // Only infer 65 mph expressway speed on `highway=trunk` when explicitly tagged as an expressway,
+        // dual carriageway, or motorroad — NOT merely `oneway=yes` or `lanes>=4`, which commonly tag
+        // urban 35-45 mph commercial parkways and split intersections.
+        val isExpresswayTrunk = tags["expressway"].equals("yes", ignoreCase = true) ||
+            tags["dual_carriageway"].equals("yes", ignoreCase = true) ||
+            tags["motorroad"].equals("yes", ignoreCase = true)
+        val sidewalk = tags["sidewalk"]?.trim()?.lowercase()
+        val hasUrbanSidewalk = sidewalk in setOf("both", "left", "right", "yes") ||
+            !tags["cycleway"].isNullOrBlank()
+        val ref = tags["ref"]?.trim()?.uppercase().orEmpty()
+        val mph = when (hw) {
+            "motorway" -> if (
+                ref.startsWith("I ") || ref.startsWith("I-") ||
+                ref.startsWith("US ") || ref.startsWith("US-") ||
+                (lanes != null && lanes >= 2)
+            ) 70.0 else 65.0
+            "trunk" -> when {
+                isExpresswayTrunk -> 65.0
+                hasUrbanSidewalk -> 45.0
+                else -> 55.0
+            }
+            "primary" -> 55.0
+            "secondary" -> 45.0
+            "tertiary", "unclassified", "road" -> 35.0
+            "residential", "living_street" -> 25.0
+            "motorway_link", "trunk_link" -> 45.0
+            "primary_link", "secondary_link" -> 35.0
+            "tertiary_link" -> 30.0
+            else -> null
+        } ?: return null
+        return mph / MPS_TO_MPH
+    }
+
+    /** Computes perpendicular distance and closest-segment tangent bearing (0..360 deg clockwise from North). */
+    fun snapToPolyline(pos: GeoPoint, pts: List<GeoPoint>): PolylineSnap? {
+        if (pts.isEmpty()) return null
+        if (pts.size == 1) return PolylineSnap(pos.distanceMetersTo(pts[0]), tangentBearingDeg = null)
+        val metersPerDegLat = 111_320.0
+        val metersPerDegLon = 111_320.0 * kotlin.math.cos(Math.toRadians(pos.lat)).coerceAtLeast(0.1)
+        var bestDist = Double.MAX_VALUE
+        var bestTangent: Double? = null
+        for (i in 0 until pts.size - 1) {
+            val a = pts[i]
+            val b = pts[i + 1]
+            val ax = (a.lon - pos.lon) * metersPerDegLon
+            val ay = (a.lat - pos.lat) * metersPerDegLat
+            val bx = (b.lon - pos.lon) * metersPerDegLon
+            val by = (b.lat - pos.lat) * metersPerDegLat
+            val abx = bx - ax
+            val aby = by - ay
+            val abLenSq = abx * abx + aby * aby
+            val t = if (abLenSq <= 1e-6) 0.0 else ((-ax * abx - ay * aby) / abLenSq).coerceIn(0.0, 1.0)
+            val cx = ax + t * abx
+            val cy = ay + t * aby
+            val d = kotlin.math.hypot(cx, cy)
+            if (d < bestDist) {
+                bestDist = d
+                bestTangent = if (abLenSq > 1e-4) normalizeBearingDeg(Math.toDegrees(atan2(abx, aby))) else bestTangent
+            }
+        }
+        return if (bestDist < Double.MAX_VALUE) PolylineSnap(bestDist, bestTangent) else null
+    }
+
+    /** Computes angular alignment error (deg) between vehicle heading and road segment tangent, respecting `oneway`. */
+    fun headingDiffForRoad(
+        headingDeg: Double?,
+        tangentBearingDeg: Double?,
+        onewayTag: String? = null,
+    ): Double? {
+        if (headingDeg == null || !headingDeg.isFinite() || tangentBearingDeg == null || !tangentBearingDeg.isFinite()) {
+            return null
+        }
+        val normH = normalizeBearingDeg(headingDeg)
+        val normT = normalizeBearingDeg(tangentBearingDeg)
+        val ow = onewayTag?.trim()?.lowercase()
+        return when (ow) {
+            "yes", "1", "true" -> abs(normalizeSignedDeltaDeg(normH, normT))
+            "-1", "reverse" -> abs(normalizeSignedDeltaDeg(normH, normalizeBearingDeg(normT + 180.0)))
+            else -> {
+                val fwd = abs(normalizeSignedDeltaDeg(normH, normT))
+                val rev = abs(normalizeSignedDeltaDeg(normH, normalizeBearingDeg(normT + 180.0)))
+                min(fwd, rev)
+            }
+        }
+    }
+
+    /** Computes true perpendicular point-to-polyline distance in meters using local equirectangular projection. */
+    fun distanceToPolylineMeters(pos: GeoPoint, pts: List<GeoPoint>): Double =
+        snapToPolyline(pos, pts)?.distanceMeters ?: Double.MAX_VALUE
+
+    private val NON_DRIVABLE_HIGHWAYS = setOf(
+        "service",
+        "track",
+        "footway",
+        "path",
+        "cycleway",
+        "steps",
+        "pedestrian",
+        "bridleway",
+        "construction",
+        "proposed",
+        "corridor",
+        "elevator",
+        "platform",
+        "raceway",
+        "bus_guideway",
+    )
 
     private data class RawFeature(
         val geomType: Int,

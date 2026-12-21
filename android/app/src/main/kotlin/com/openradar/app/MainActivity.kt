@@ -61,7 +61,7 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.StartActivityForResult(),
     ) { res ->
         val matches = res.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS).orEmpty()
-        val spoken = matches.firstOrNull()?.trim().orEmpty()
+        val spoken = com.openradar.core.engine.voice.VoiceCommandParser.selectBestCandidate(matches).orEmpty()
         if (spoken.isNotBlank()) {
             (application as OpenRadarApp).engineController.executeVoiceQuery(spoken, fallbackToNavigation = true)
         }

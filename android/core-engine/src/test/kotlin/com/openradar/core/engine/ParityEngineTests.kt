@@ -13,6 +13,7 @@ import com.openradar.core.engine.settings.SettingsCodec
 import com.openradar.core.engine.settings.SpeedLimitPosition
 import com.openradar.core.engine.settings.SpeedingEvaluator
 import com.openradar.core.engine.settings.SpeedingTier
+import com.openradar.core.engine.settings.ThemeMode
 import com.openradar.core.engine.threat.CrowdsourcedAlertRecord
 import com.openradar.core.engine.threat.DetectorBogeyInput
 import com.openradar.core.engine.threat.FixedCameraRecord
@@ -38,6 +39,13 @@ class ParityEngineTests {
         }
         assertFalse("Midday should be Day", AstronomicalThemeSolver.isNightAt(39.96, -83.00, calDay.timeInMillis))
         assertTrue("Midnight should be Night", AstronomicalThemeSolver.isNightAt(39.96, -83.00, calNight.timeInMillis))
+    }
+
+    @Test
+    fun themeModeCyclesThroughNightAutoAndDay() {
+        assertEquals(ThemeMode.AUTO_SUN, ThemeMode.NIGHT.nextCycle())
+        assertEquals(ThemeMode.DAY, ThemeMode.AUTO_SUN.nextCycle())
+        assertEquals(ThemeMode.NIGHT, ThemeMode.DAY.nextCycle())
     }
 
     @Test

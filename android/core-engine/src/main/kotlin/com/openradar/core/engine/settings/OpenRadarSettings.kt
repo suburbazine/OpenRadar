@@ -1,5 +1,6 @@
 package com.openradar.core.engine.settings
 
+import com.openradar.core.engine.threat.PotholeAutoMapSettings
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
@@ -7,7 +8,14 @@ import kotlinx.serialization.json.Json
 enum class ThemeMode {
     AUTO_SUN,
     NIGHT,
-    DAY,
+    DAY;
+
+    /** Cycles the on-screen Day/Night toggle through Night -> Auto -> Day -> Night. */
+    fun nextCycle(): ThemeMode = when (this) {
+        NIGHT -> AUTO_SUN
+        AUTO_SUN -> DAY
+        DAY -> NIGHT
+    }
 }
 
 @Serializable
@@ -102,7 +110,21 @@ enum class ToneProfile {
 }
 
 @Serializable
+enum class MapEngineMode {
+    MAPLIBRE,
+    GOOGLE_MAPS,
+}
+
+@Serializable
+enum class GoogleMapLayerMode {
+    TERRAIN,
+    SATELLITE,
+}
+
+@Serializable
 data class MapDisplaySettings(
+    val mapEngine: MapEngineMode = MapEngineMode.MAPLIBRE,
+    val googleMapLayerMode: GoogleMapLayerMode = GoogleMapLayerMode.TERRAIN,
     val themeMode: ThemeMode = ThemeMode.NIGHT,
     val unitSystem: UnitSystem = UnitSystem.IMPERIAL,
     val keepScreenOn: Boolean = true,
@@ -121,6 +143,7 @@ data class MapDisplaySettings(
     val buildings3dEnabled: Boolean = true,
     val weatherOverlayEnabled: Boolean = false,
     val heatmapOverlayEnabled: Boolean = true,
+    val trafficOverlayEnabled: Boolean = true, // Live Google Maps traffic layer when Google Maps engine is active
 )
 
 @Serializable
@@ -147,6 +170,13 @@ data class AlertFilterSettings(
 )
 
 @Serializable
+enum class SoftwareAutoMuteMode {
+    OFF,
+    DUCK,
+    FULL_MUTE,
+}
+
+@Serializable
 data class DetectorSettings(
     val driverMode: DetectorDriverMode = DetectorDriverMode.UNIDEN_BLE,
     val quietRideSpeedMph: Int = 25, // Software auto-mute below this speed for non-Laser bogeys
@@ -156,6 +186,22 @@ data class DetectorSettings(
     val v1DarkModeOnConnect: Boolean = false,
     val autoMuteKaLockoutsAllowed: Boolean = false, // Always false by default for safety
     val frequencyRules: List<FrequencyRule> = defaultFrequencyRules(),
+    // Advanced Auto-Mute / Auto-Duck controls (never locks out Laser or Ka; optional post-alert auto-mute on Ka)
+    val softwareAutoMuteEnabled: Boolean = true,
+    val softwareAutoMuteKaEnabled: Boolean = true,
+    val softwareAutoMuteMode: SoftwareAutoMuteMode = SoftwareAutoMuteMode.DUCK,
+    val softwareAutoMuteDelaySec: Int = 4,
+    val softwareAutoDuckGain: Float = 0.30f,
+    val softwareAutoMuteMaxStrength: Int = 5,
+    val rearKMuteEnabled: Boolean = false,
+    val syncHardwareMuteOnFilter: Boolean = true,
+    // BSD / BSM Channel Auto-Lockout controls
+    val bsdAutoLockoutEnabled: Boolean = true,
+    val bsdTempLockoutSeconds: Int = 120,
+    val bsdPromoteToHardwareBlock: Boolean = false,
+    // K-Band Traffic Signal Sensor auto-filter & permanent silencing
+    val trafficSignalKFilterEnabled: Boolean = true,
+    val trafficSignalFastLearnEnabled: Boolean = true,
 ) {
     companion object {
         fun defaultFrequencyRules(): List<FrequencyRule> = listOf(
@@ -266,6 +312,7 @@ data class SavedDestination(
     val lat: Double,
     val lon: Double,
     val lastUsedMs: Long = 0L,
+    val googlePlaceId: String? = null,
 )
 
 @Serializable
@@ -276,6 +323,7 @@ data class NavigationSettings(
     val autoNaviBroadcastEnabled: Boolean = true,
     val autoRerouteEnabled: Boolean = true,
     val osrmBaseUrl: String = "https://router.project-osrm.org",
+    val googleRoutesTrafficRefreshSec: Int = 180, // Periodic live traffic ETA & polyline refresh while navigating in Google Maps mode (0 = off)
     val savedDestinations: List<SavedDestination> = emptyList(),
 )
 
@@ -381,6 +429,7 @@ data class OpenRadarSettings(
     val sabre: SabreSettings = SabreSettings(),
     val voice: VoiceSettings = VoiceSettings(),
     val automation: AutomationSettings = AutomationSettings(),
+    val potholeAutoMap: PotholeAutoMapSettings = PotholeAutoMapSettings(),
     val profiles: List<SettingsProfile> = defaultProfiles(),
 ) {
     companion object {

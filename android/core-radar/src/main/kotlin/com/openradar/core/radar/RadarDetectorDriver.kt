@@ -20,6 +20,9 @@ enum class MuteReason {
     BLOCKED_MUTE,
     QUIET_RIDE_MUTE,
     GPS_LOCKOUT,
+    AUTO_MUTE_TIMER,
+    BSD_AUTO_LOCKOUT,
+    TRAFFIC_SENSOR_LOCKOUT,
 }
 
 data class RadarBogey(
@@ -33,6 +36,8 @@ data class RadarBogey(
     val laserGunName: String? = null,
     val lockedOut: Boolean = false,
     val prioritized: Boolean = false,
+    val muteDetail: String? = null,
+    val duckGain: Float = 1.0f,
 ) {
     val muted: Boolean get() = muteReason != MuteReason.NOT_MUTED || lockedOut
 
@@ -42,6 +47,20 @@ data class RadarBogey(
             band == RadarBand.GATSO -> "GATSO"
             frequencyMhz != null && frequencyMhz > 0.0 -> String.format(java.util.Locale.US, "%.3f GHz", frequencyMhz / 1000.0)
             else -> band.name
+        }
+
+    val muteBadgeLabel: String?
+        get() = when (muteReason) {
+            MuteReason.NOT_MUTED -> if (lockedOut) "LOCKED" else if (duckGain < 0.95f) "DUCKED" else null
+            MuteReason.USER_MUTED -> "MUTED"
+            MuteReason.MUTE_MEMORY -> "HW MUTE"
+            MuteReason.AUTO_MUTE_MEMORY -> "HW AUTO"
+            MuteReason.BLOCKED_MUTE -> "RULE MUTE"
+            MuteReason.QUIET_RIDE_MUTE -> "QUIET RIDE"
+            MuteReason.GPS_LOCKOUT -> "GPS LOCK"
+            MuteReason.AUTO_MUTE_TIMER -> "AUTO MUTE"
+            MuteReason.BSD_AUTO_LOCKOUT -> "BSD LOCK"
+            MuteReason.TRAFFIC_SENSOR_LOCKOUT -> "SIGNAL K"
         }
 }
 
@@ -71,6 +90,8 @@ interface RadarDetectorDriver {
     val driverId: String
     val displayName: String
     val status: StateFlow<DetectorStatus>
+    val hardwareSettings: StateFlow<UnidenHardwareSettingsState>
+        get() = EMPTY_HW_SETTINGS
 
     fun start()
     fun stop()
@@ -78,6 +99,14 @@ interface RadarDetectorDriver {
     fun requestMuteMemory(add: Boolean = true) {}
     fun requestUserMark(add: Boolean = true) {}
     fun setDarkMode(dark: Boolean) {}
+    fun refreshHardwareSettings() {}
+    fun writeHardwareSetting(writeIndex: Int, value: Int): Boolean = false
+    fun writeHardwareSettingsBatch(updates: List<Pair<Int, Int>>): Boolean = false
+
+    companion object {
+        private val EMPTY_HW_SETTINGS: StateFlow<UnidenHardwareSettingsState> =
+            MutableStateFlow(UnidenHardwareSettingsState()).asStateFlow()
+    }
 }
 
 class StandaloneDetectorDriver : RadarDetectorDriver {

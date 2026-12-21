@@ -179,6 +179,7 @@ data class MapThreat(
     val relativeBearingDeg: Double = 0.0,
     val active: Boolean = true,
     val muted: Boolean = false,
+    val audioDucked: Boolean = false,
     val acknowledged: Boolean = false,
     val severityDots: Int = when (severity) {
         ThreatSeverity.CRITICAL -> 5
@@ -190,7 +191,46 @@ data class MapThreat(
     val canVote: Boolean = false,
     val confirmations: Int = 0,
     val inPathOfTravel: Boolean = true,
-)
+) {
+    /**
+     * True for world-localized threats (police, cameras, aircraft, hazards) that have an independent
+     * map coordinate. Hardware detector bogeys ([ThreatKind.RADAR], [ThreatKind.LASER]) only carry
+     * ego GPS position for alert/risk/audio fusion and must not be pinned onto the map.
+     */
+    val isSpatialMapThreat: Boolean
+        get() = kind != ThreatKind.RADAR && kind != ThreatKind.LASER
+}
+
+enum class SpeedLimitSource {
+    NONE,
+    /** Live map / OSM road database confirmed the current road speed limit recently (yellow border). */
+    MAP_FRESH,
+    /** Speed limit is aged or carried over without recent map confirmation (red border). */
+    STALE,
+}
+
+object SpeedLimitSourceEvaluator {
+    const val MAP_FRESH_MS = 45_000L
+
+    fun resolve(
+        postedSpeedLimitMps: Double?,
+        mapConfirmedAtMs: Long,
+        mapCarriedOverWithoutMatch: Boolean,
+        nowMs: Long,
+    ): SpeedLimitSource {
+        if (postedSpeedLimitMps == null || !postedSpeedLimitMps.isFinite() || postedSpeedLimitMps <= 0.0) {
+            return SpeedLimitSource.NONE
+        }
+        if (mapCarriedOverWithoutMatch) {
+            return SpeedLimitSource.STALE
+        }
+        return if (mapConfirmedAtMs > 0L && (nowMs - mapConfirmedAtMs) <= MAP_FRESH_MS) {
+            SpeedLimitSource.MAP_FRESH
+        } else {
+            SpeedLimitSource.STALE
+        }
+    }
+}
 
 data class EngineState(
     val pose: KinematicPose? = null,
@@ -199,6 +239,7 @@ data class EngineState(
     val gpsRateHz: Double = 0.0,
     val activeThreats: List<MapThreat> = emptyList(),
     val postedSpeedLimitMps: Double? = null,
+    val speedLimitSource: SpeedLimitSource = SpeedLimitSource.NONE,
     val currentStreetName: String? = null,
     val detectorConnected: Boolean = false,
     val detectorLabel: String = "Standalone",
@@ -210,6 +251,7 @@ data class EngineState(
     val terrainOverlayEnabled: Boolean = true,
     val buildings3dEnabled: Boolean = true,
     val heatmapOverlayEnabled: Boolean = true,
+    val trafficOverlayEnabled: Boolean = true,
     val showRangeRings: Boolean = true,
     val showRiskScoreGauge: Boolean = true,
     val unitMetric: Boolean = false,
